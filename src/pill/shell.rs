@@ -232,6 +232,34 @@ fn fade_down(painter: &Painter, rect: Rect, ground: Color32, alpha: f32) {
     painter.add(Shape::mesh(mesh));
 }
 
+/// A picture filling `rect`, cropped as [`w::image_fill`] crops it, whole
+/// at the top and fading to nothing at its foot over the same stretch as
+/// [`fade_down`].
+fn fading_picture(painter: &Painter, texture: &eframe::egui::TextureHandle, rect: Rect, tint: Color32) {
+    let uv = w::cover_uv(texture, rect);
+    let clear = Color32::TRANSPARENT;
+    let start = 0.35;
+    let mut mesh = Mesh::with_texture(texture.id());
+    let mut corner = |x: f32, y: f32, colour: Color32| {
+        mesh.vertices.push(eframe::egui::epaint::Vertex {
+            pos: Pos2::new(rect.left() + rect.width() * x, rect.top() + rect.height() * y),
+            uv: Pos2::new(uv.left() + uv.width() * x, uv.top() + uv.height() * y),
+            color: colour,
+        });
+    };
+    corner(0.0, 0.0, tint);
+    corner(1.0, 0.0, tint);
+    corner(1.0, start, tint);
+    corner(0.0, start, tint);
+    corner(1.0, 1.0, clear);
+    corner(0.0, 1.0, clear);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh.add_triangle(3, 2, 4);
+    mesh.add_triangle(3, 4, 5);
+    painter.add(Shape::mesh(mesh));
+}
+
 /// The pane's button: filled with the accent, dark words on it.
 fn action(painter: &Painter, rect: Rect, label: &str, accent: Color32, alpha: f32) {
     let ink = Color32::from_rgb(8, 8, 10).gamma_multiply(alpha);
@@ -440,7 +468,9 @@ fn pane_ground(painter: &Painter, frame: &Frame<'_>, view: &HomeView<'_>, pane: 
         nw: 0,
         ne: 0,
         sw: 0,
-        se: radius::PANEL as u8,
+        // The pane fills the panel's lower right corner, so it takes the
+        // panel's own curve there.
+        se: theme.form.panel_radius as u8,
     };
     painter.rect_filled(pane, corners, frame.c(theme.raised));
     let glow = Color32::from_rgba_unmultiplied(
@@ -478,10 +508,17 @@ fn game_pane(
     pane_ground(painter, frame, view, pane);
     let art = Rect::from_min_size(pane.min, Vec2::new(pane.width(), size::PANE_ART));
     let picture = game.hero.as_deref().or(game.cover.as_deref());
-    if let Some(texture) = picture.and_then(|path| images.get(frame.ui.ctx(), path, 900)) {
-        w::image_fill(painter, &texture, art, 0.0, frame.c(Color32::WHITE));
+    let texture = picture.and_then(|path| images.get(frame.ui.ctx(), path, 900));
+    if theme.raised.a() == u8::MAX {
+        if let Some(texture) = &texture {
+            w::image_fill(painter, texture, art, 0.0, frame.c(Color32::WHITE));
+        }
+        fade_down(painter, art, theme.raised, frame.alpha);
+    } else if let Some(texture) = &texture {
+        // A see-through pane has no solid colour to fade the picture
+        // into, so the picture itself fades out.
+        fading_picture(painter, texture, art, frame.c(Color32::WHITE));
     }
-    fade_down(painter, art, theme.raised, frame.alpha);
     hairline(painter, pane.left_top(), pane.left_bottom(), frame.c(theme.line));
 
     let left = pane.left() + size::PAD;

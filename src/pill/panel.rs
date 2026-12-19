@@ -152,30 +152,64 @@ pub fn ambient(average: [u8; 3]) -> Color32 {
     Color32::from_rgb(channel(r), channel(g), channel(b))
 }
 
-/// The panel itself: the `ground` with a hairline edge in `line`. `open` is
-/// how far open it is, 0 to 1.
+/// The capsule itself, in `rect` with `corners`.
+///
+/// A solid look draws its ground with a hairline edge that comes in as the
+/// panel opens (`open`, 0 to 1). Glass draws, behind the capsule, a shadow
+/// that grows with `amount` (how far the capsule has come out of its resting
+/// sliver, 0 to 1), then the tinted body, thinner when `blurred` says the
+/// blur is showing behind it, then its edge and the light along its top.
 pub fn backdrop(
     painter: &Painter,
     rect: Rect,
-    radius: u8,
-    ground: Color32,
-    line: Color32,
+    corners: eframe::egui::CornerRadius,
+    theme: &crate::ui::theme::Theme,
     open: f32,
+    amount: f32,
+    blurred: bool,
 ) {
-    let corners = eframe::egui::CornerRadius {
-        nw: 0,
-        ne: 0,
-        sw: radius,
-        se: radius,
+    let Some(glass) = theme.glass else {
+        painter.rect_filled(rect, corners, theme.ground);
+        if open > 0.05 {
+            painter.rect_stroke(
+                rect,
+                corners,
+                Stroke::new(1.0, theme.line.gamma_multiply(open)),
+                StrokeKind::Inside,
+            );
+        }
+        return;
     };
-    painter.rect_filled(rect, corners, ground);
-    if open > 0.05 {
+    if amount > 0.0 {
+        // egui blurs the edge of a filled rounded rectangle by feathering
+        // it over the blur's width, half outside the shape: with the drop
+        // below, that reaches exactly the margin's depth.
+        let shadow = eframe::egui::epaint::RectShape::filled(
+            rect.translate(Vec2::new(0.0, glass.shadow_drop * amount)),
+            corners,
+            glass.shadow.gamma_multiply(amount),
+        )
+        .with_blur_width(glass.shadow_blur * amount);
+        painter.add(shadow);
+    }
+    painter.rect_filled(rect, corners, glass.body_color(blurred));
+    if amount > 0.0 {
         painter.rect_stroke(
             rect,
             corners,
-            Stroke::new(1.0, line.gamma_multiply(open)),
+            Stroke::new(1.0, glass.edge.gamma_multiply(amount)),
             StrokeKind::Inside,
         );
+        // The light runs along the straight part of the top edge, just
+        // inside the hairline.
+        let inset = f32::from(corners.nw.max(corners.ne));
+        let y = rect.top() + 1.5;
+        if rect.width() > inset * 2.0 {
+            painter.line_segment(
+                [Pos2::new(rect.left() + inset, y), Pos2::new(rect.right() - inset, y)],
+                Stroke::new(1.0, glass.highlight.gamma_multiply(amount)),
+            );
+        }
     }
 }
 
