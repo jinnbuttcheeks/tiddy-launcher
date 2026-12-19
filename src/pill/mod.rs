@@ -250,6 +250,11 @@ pub struct PillApp {
     desktop_focus: DesktopAction,
     /// Set when a change needs the library read from disk again.
     reload: bool,
+    /// Which games the Library lists, and the games it lists: the
+    /// library's own lists with the filter applied.
+    library_filter: screens::LibraryFilter,
+    shown_games: Vec<Game>,
+    shown_hidden: Vec<Game>,
     /// The control in focus on the Settings screen.
     settings_focus: DesktopAction,
     /// What the Desktop tab says about the icons, or why it cannot tidy.
@@ -359,6 +364,9 @@ impl PillApp {
             tint: [70, 70, 70],
             desktop_focus: DesktopAction::Tidy,
             reload: false,
+            library_filter: screens::LibraryFilter::All,
+            shown_games: Vec::new(),
+            shown_hidden: Vec::new(),
             settings_focus: DesktopAction::Look,
             desktop_summary: String::new(),
             starts_at_sign_in: false,
@@ -389,6 +397,26 @@ impl PillApp {
         self.loading = Some(rx);
     }
 
+    /// Works out the games the Library lists from the filter.
+    fn apply_library_filter(&mut self) {
+        let filter = self.library_filter;
+        let kept = |games: &[Game]| -> Vec<Game> {
+            games.iter().filter(|game| filter.keeps(game)).cloned().collect()
+        };
+        self.shown_games = kept(&self.content.all_games);
+        self.shown_hidden = kept(&self.content.hidden_games);
+    }
+
+    /// Moves the Library on to its next filter.
+    fn next_library_filter(&mut self, now: f64) {
+        self.library_filter = self.library_filter.next();
+        self.apply_library_filter();
+        self.browse.library.focus = 0;
+        self.browse.library.scroll = 0.0;
+        self.browse.library.free = false;
+        self.say(format!("Showing: {}", self.library_filter.title()), now);
+    }
+
     /// Takes in a finished read, keeping the Home focus on the same items
     /// where they still exist.
     fn finish_loading(&mut self) {
@@ -400,6 +428,7 @@ impl PillApp {
         let app = self.content.apps.get(self.home.app).map(|a| a.id.clone());
         self.content = loaded;
         self.loaded = true;
+        self.apply_library_filter();
         self.home.game = game
             .and_then(|id| self.content.games.iter().position(|g| g.id == id))
             .unwrap_or(0);
@@ -779,7 +808,7 @@ impl PillApp {
     fn library_toggle_pin(&mut self, ctx: &egui::Context, now: f64) {
         let focus = self.browse.library.focus;
         let Some(LibraryItem::Game(game)) =
-            screens::library_item(&self.content.all_games, &self.content.hidden_games, focus)
+            screens::library_item(&self.shown_games, &self.shown_hidden, focus)
         else {
             return;
         };
@@ -794,7 +823,7 @@ impl PillApp {
     fn library_change_cover(&mut self, ctx: &egui::Context, now: f64) {
         let focus = self.browse.library.focus;
         let Some(LibraryItem::Game(game) | LibraryItem::Hidden(game)) =
-            screens::library_item(&self.content.all_games, &self.content.hidden_games, focus)
+            screens::library_item(&self.shown_games, &self.shown_hidden, focus)
         else {
             return;
         };
@@ -821,7 +850,7 @@ impl PillApp {
     fn library_own_cover(&mut self, ctx: &egui::Context, now: f64) {
         let focus = self.browse.library.focus;
         let Some(LibraryItem::Game(game) | LibraryItem::Hidden(game)) =
-            screens::library_item(&self.content.all_games, &self.content.hidden_games, focus)
+            screens::library_item(&self.shown_games, &self.shown_hidden, focus)
         else {
             return;
         };
@@ -868,7 +897,7 @@ impl PillApp {
     fn library_move_to_apps(&mut self, ctx: &egui::Context, now: f64) {
         let focus = self.browse.library.focus;
         let Some(LibraryItem::Game(game) | LibraryItem::Hidden(game)) =
-            screens::library_item(&self.content.all_games, &self.content.hidden_games, focus)
+            screens::library_item(&self.shown_games, &self.shown_hidden, focus)
         else {
             return;
         };
@@ -920,7 +949,7 @@ impl PillApp {
     /// Accept on the Library tab: play, show a hidden game again, or add one.
     fn library_accept(&mut self, ctx: &egui::Context, now: f64) {
         let focus = self.browse.library.focus;
-        match screens::library_item(&self.content.all_games, &self.content.hidden_games, focus) {
+        match screens::library_item(&self.shown_games, &self.shown_hidden, focus) {
             Some(LibraryItem::Game(game)) => {
                 let game = game.clone();
                 self.start_game(&game, now);
@@ -935,7 +964,7 @@ impl PillApp {
     fn library_toggle_hidden(&mut self, ctx: &egui::Context, now: f64) {
         let focus = self.browse.library.focus;
         let (id, name, hide) =
-            match screens::library_item(&self.content.all_games, &self.content.hidden_games, focus)
+            match screens::library_item(&self.shown_games, &self.shown_hidden, focus)
             {
                 Some(LibraryItem::Game(game)) => (game.id.clone(), game.name.clone(), true),
                 Some(LibraryItem::Hidden(game)) => (game.id.clone(), game.name.clone(), false),
@@ -1508,7 +1537,7 @@ impl PillApp {
                 _ => {}
             },
             Screen::Library => {
-                let len = screens::library_len(&self.content.all_games, &self.content.hidden_games);
+                let len = screens::library_len(&self.shown_games, &self.shown_hidden);
                 let state = &mut self.browse.library;
                 match nav {
                     _ if directional => state.focus = grid::step(state.focus, len, state.cols, nav),
@@ -1517,6 +1546,7 @@ impl PillApp {
                     Nav::Hide => self.library_toggle_hidden(ctx, now),
                     Nav::Move => self.library_move_to_apps(ctx, now),
                     Nav::Cover => self.library_change_cover(ctx, now),
+                    Nav::Search => self.next_library_filter(now),
                     Nav::Back => self.close(true),
                     _ => {}
                 }
@@ -1751,6 +1781,7 @@ impl PillApp {
                 (Key::F2, Nav::Hide),
                 (Key::F3, Nav::Move),
                 (Key::F4, Nav::Cover),
+                (Key::F5, Nav::Search),
             ] {
                 if i.key_pressed(key) && !(nav == Nav::Cover && own_cover) {
                     actions.push(nav);
@@ -1858,6 +1889,11 @@ impl PillApp {
                     self.go(*screen, ctx);
                 }
             }
+            Some(Target::Filter) => {
+                if clicked {
+                    self.next_library_filter(now);
+                }
+            }
             Some(Target::Game(index)) if touched => {
                 self.home.zone = Zone::Games;
                 self.home.game = index;
@@ -1880,7 +1916,8 @@ impl PillApp {
             },
             _ => {}
         }
-        if target.is_some_and(|target| !matches!(target, Target::Tab(_))) {
+        // A tab and the filter are their own actions, not the focused item's.
+        if target.is_some_and(|target| !matches!(target, Target::Tab(_) | Target::Filter)) {
             if clicked {
                 self.act(Nav::Accept, ctx, now);
             } else if menu_click {
@@ -1959,8 +1996,8 @@ impl PillApp {
             Screen::Library => {
                 let from_apps = matches!(
                     screens::library_item(
-                        &self.content.all_games,
-                        &self.content.hidden_games,
+                        &self.shown_games,
+                        &self.shown_hidden,
                         self.browse.library.focus,
                     ),
                     Some(LibraryItem::Game(game) | LibraryItem::Hidden(game))
@@ -2033,8 +2070,8 @@ impl PillApp {
                 .get(self.home.game)
                 .and_then(|game| game.cover.as_deref()),
             Screen::Library => match screens::library_item(
-                &self.content.all_games,
-                &self.content.hidden_games,
+                &self.shown_games,
+                &self.shown_hidden,
                 self.browse.library.focus,
             ) {
                 Some(LibraryItem::Game(game) | LibraryItem::Hidden(game)) => game.cover.as_deref(),
@@ -2212,10 +2249,11 @@ impl PillApp {
             ),
             Screen::Library => panel::library(
                 &frame,
-                &self.content.all_games,
-                &self.content.hidden_games,
+                &self.shown_games,
+                &self.shown_hidden,
                 &self.content.game_pins,
                 self.settings.small_covers,
+                self.library_filter.title(),
                 &mut self.browse.library,
                 &mut self.images,
                 &mut self.springs,
@@ -2318,7 +2356,7 @@ impl PillApp {
                 Zone::Apps => c.apps.get(self.home.app).map(|a| a.name.clone()),
             },
             Screen::Library => {
-                screens::library_item(&c.all_games, &c.hidden_games, self.browse.library.focus).map(
+                screens::library_item(&self.shown_games, &self.shown_hidden, self.browse.library.focus).map(
                     |item| match item {
                         LibraryItem::Game(game) => game.name.clone(),
                         LibraryItem::Hidden(game) => format!("{} (hidden)", game.name),
@@ -2428,6 +2466,7 @@ impl PillApp {
                             "Hide" => Some(Nav::Hide),
                             "Move" => Some(Nav::Move),
                             "Cover" => Some(Nav::Cover),
+                            "Search" => Some(Nav::Search),
                             "Next" => Some(Nav::Next),
                             "Prev" => Some(Nav::Prev),
                             _ => None,

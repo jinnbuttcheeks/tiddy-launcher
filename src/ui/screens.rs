@@ -92,6 +92,47 @@ pub enum LibraryItem<'a> {
     Add,
 }
 
+/// Which games the Library lists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LibraryFilter {
+    #[default]
+    All,
+    /// Games Steam installed.
+    Steam,
+    /// Everything else: non-Steam shortcuts, Xbox and Store games, and
+    /// games added by hand.
+    Other,
+}
+
+impl LibraryFilter {
+    /// The filter after this one, going round.
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Steam,
+            Self::Steam => Self::Other,
+            Self::Other => Self::All,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Steam => "Steam",
+            Self::Other => "Not Steam",
+        }
+    }
+
+    /// Whether `game` is listed under this filter.
+    pub fn keeps(self, game: &Game) -> bool {
+        let from_steam = game.id.starts_with("steam:");
+        match self {
+            Self::All => true,
+            Self::Steam => from_steam,
+            Self::Other => !from_steam,
+        }
+    }
+}
+
 /// Number of tiles on the Library screen.
 pub fn library_len(games: &[Game], hidden: &[Game]) -> usize {
     games.len() + hidden.len() + 1
@@ -268,6 +309,22 @@ mod tests {
         assert_eq!(Screen::Power.next(), Screen::Home);
         assert_eq!(Screen::Home.previous(), Screen::Power);
         assert_eq!(Screen::Library.previous(), Screen::Home);
+    }
+
+    #[test]
+    fn the_library_filter_tells_steams_own_games_from_the_rest() {
+        let mut steam = game("A");
+        steam.id = "steam:440".to_owned();
+        let mut shortcut = game("B");
+        shortcut.id = "steam-shortcut:123".to_owned();
+        let mut added = game("C");
+        added.id = "manual:1".to_owned();
+        assert!(LibraryFilter::All.keeps(&steam) && LibraryFilter::All.keeps(&added));
+        assert!(LibraryFilter::Steam.keeps(&steam));
+        assert!(!LibraryFilter::Steam.keeps(&shortcut) && !LibraryFilter::Steam.keeps(&added));
+        assert!(LibraryFilter::Other.keeps(&shortcut) && LibraryFilter::Other.keeps(&added));
+        assert!(!LibraryFilter::Other.keeps(&steam));
+        assert_eq!(LibraryFilter::All.next().next().next(), LibraryFilter::All);
     }
 
     #[test]

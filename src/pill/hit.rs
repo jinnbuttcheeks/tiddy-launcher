@@ -13,6 +13,8 @@ pub enum Target {
     App(usize),
     /// A tile or row on another tab, or a search result, by position.
     Item(usize),
+    /// The Library's filter, which a click moves on to the next.
+    Filter,
 }
 
 /// A clickable area, in window points.

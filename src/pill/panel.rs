@@ -513,6 +513,7 @@ pub fn library(
     hidden: &[Game],
     pins: &[String],
     small: bool,
+    filter: &str,
     state: &mut GridState,
     images: &mut Images,
     springs: &mut Springs,
@@ -531,6 +532,19 @@ pub fn library(
         Pos2::new(frame.area.left(), frame.area.top() + 8.0),
         &line,
     );
+    // Which games are listed, at the right; a click moves to the next.
+    let shown = w::text(
+        frame.ui.painter(),
+        Pos2::new(frame.area.right(), frame.area.top() + 8.0),
+        Align2::RIGHT_CENTER,
+        &format!("Showing: {filter}"),
+        w::font(13.0, Weight::Semibold),
+        frame.c(frame.theme.mid),
+    );
+    hits.push(Hit {
+        rect: shown.expand2(Vec2::new(8.0, 6.0)),
+        target: Target::Filter,
+    });
 
     // Six covers across, or eight of the small ones, whatever the width.
     let across = if small { 8.0 } else { 6.0 };
