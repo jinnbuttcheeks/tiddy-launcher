@@ -56,15 +56,19 @@ pub enum Look {
     Dark,
     /// True black, nothing lit that need not be.
     Amoled,
+    /// A capsule of dark glass that floats below the top edge, with what is
+    /// behind it blurred through it.
+    Liquid,
 }
 
 impl Look {
-    pub const ALL: [Self; 2] = [Self::Dark, Self::Amoled];
+    pub const ALL: [Self; 3] = [Self::Dark, Self::Amoled, Self::Liquid];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Dark => "Luxury Dark",
             Self::Amoled => "AMOLED Black",
+            Self::Liquid => "Liquid Glass",
         }
     }
 
@@ -72,14 +76,106 @@ impl Look {
         match self {
             Self::Dark => Theme::DARK,
             Self::Amoled => Theme::AMOLED,
+            Self::Liquid => Theme::LIQUID,
         }
     }
 }
 
+/// How a look sets the pill and the panel on the screen, in points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Form {
+    /// Space between the top of the screen and the capsule once it has
+    /// grown out of the resting sliver. Zero keeps it on the top edge.
+    pub gap: f32,
+    /// See-through room left at the sides of the capsule and below it, so
+    /// its shadow has somewhere to fall.
+    pub margin: f32,
+    /// The open panel's corner radius. A capsule that floats has all four
+    /// corners rounded; one on the top edge only its lower two.
+    pub panel_radius: f32,
+}
+
+impl Form {
+    /// On the top edge, square above and rounded below, with no room
+    /// around it.
+    pub const ATTACHED: Self = Self {
+        gap: 0.0,
+        margin: 0.0,
+        panel_radius: radius::PANEL,
+    };
+
+    /// Below the top edge, rounded all round, with room for a shadow.
+    pub const FLOATING: Self = Self {
+        gap: 8.0,
+        margin: 24.0,
+        panel_radius: radius::CAPSULE,
+    };
+
+    /// True when the capsule leaves the top edge as it grows.
+    pub fn floats(self) -> bool {
+        self.gap > 0.0
+    }
+}
+
+/// The material of a look whose capsule is glass: a tinted body over the
+/// blurred screen behind it, a fine edge, and a shadow.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glass {
+    /// The body's colour, before its opacity is applied.
+    pub body: Color32,
+    /// The body's opacity while the blur is showing behind it.
+    pub over_blur: f32,
+    /// The body's opacity when there is no blur behind it, so what is behind
+    /// stays quiet enough for the text on it to be read.
+    pub alone: f32,
+    /// The hairline all round the capsule.
+    pub edge: Color32,
+    /// The line of light along the inside of the capsule's top edge.
+    pub highlight: Color32,
+    /// The shadow under the capsule.
+    pub shadow: Color32,
+    /// How far the shadow is blurred, in points.
+    pub shadow_blur: f32,
+    /// How far below the capsule the shadow falls, in points.
+    pub shadow_drop: f32,
+}
+
+impl Glass {
+    /// Dark glass: a near-black body, white edges, a soft deep shadow.
+    pub const DARK: Self = Self {
+        body: Color32::from_rgb(22, 22, 26),
+        over_blur: OPACITY_OVER_BLUR,
+        alone: OPACITY_ALONE,
+        // White at 6 % and 14 %, with the alpha multiplied in.
+        edge: Color32::from_rgba_premultiplied(15, 15, 15, 15),
+        highlight: Color32::from_rgba_premultiplied(36, 36, 36, 36),
+        // Black at 43 %.
+        shadow: Color32::from_black_alpha(110),
+        shadow_blur: 28.0,
+        shadow_drop: 10.0,
+    };
+
+    /// The body, at the opacity for whether the blur is behind it.
+    pub fn body_color(&self, blurred: bool) -> Color32 {
+        let opacity = if blurred { self.over_blur } else { self.alone };
+        self.body.gamma_multiply(opacity)
+    }
+}
+
+/// The glass body's opacity while Windows blurs the screen behind it.
+pub const OPACITY_OVER_BLUR: f32 = 0.58;
+/// The glass body's opacity without the blur: over a full-screen program,
+/// or when the blur could not be set up.
+pub const OPACITY_ALONE: f32 = 0.90;
+
 /// The colours of a look.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
-    /// The panel itself.
+    /// Where the capsule sits and how its corners are rounded.
+    pub form: Form,
+    /// The capsule's material when it is glass; `None` is a solid ground.
+    pub glass: Option<Glass>,
+    /// The panel itself. Glass has none of its own: it is see-through.
     pub ground: Color32,
     /// The game pane and other areas set a step above the ground.
     pub raised: Color32,
@@ -99,6 +195,8 @@ pub struct Theme {
 
 impl Theme {
     pub const DARK: Self = Self {
+        form: Form::ATTACHED,
+        glass: None,
         ground: Color32::from_rgb(14, 14, 16),
         raised: Color32::from_rgb(20, 20, 23),
         selected: Color32::from_rgb(30, 30, 34),
@@ -110,6 +208,8 @@ impl Theme {
     };
 
     pub const AMOLED: Self = Self {
+        form: Form::ATTACHED,
+        glass: None,
         ground: Color32::BLACK,
         raised: Color32::BLACK,
         selected: Color32::from_rgb(22, 22, 22),
@@ -118,6 +218,22 @@ impl Theme {
         mid: Color32::from_rgb(154, 154, 154),
         low: Color32::from_rgb(92, 92, 92),
         accent: Color32::from_rgb(242, 242, 242),
+    };
+
+    /// Glass. The areas inside it are veils of white rather than solid
+    /// greys, so the blur keeps showing through them; the text is Dark's.
+    pub const LIQUID: Self = Self {
+        form: Form::FLOATING,
+        glass: Some(Glass::DARK),
+        ground: Color32::TRANSPARENT,
+        // White at 5 %, 10 % and 9 %, with the alpha multiplied in.
+        raised: Color32::from_rgba_premultiplied(13, 13, 13, 13),
+        selected: Color32::from_rgba_premultiplied(26, 26, 26, 26),
+        line: Color32::from_rgba_premultiplied(23, 23, 23, 23),
+        ink: Self::DARK.ink,
+        mid: Self::DARK.mid,
+        low: Self::DARK.low,
+        accent: Self::DARK.accent,
     };
 }
 
@@ -150,6 +266,8 @@ pub mod size {
 pub mod radius {
     /// The panel's lower corners.
     pub const PANEL: f32 = 18.0;
+    /// All four corners of the open panel when it floats as a capsule.
+    pub const CAPSULE: f32 = 30.0;
     /// Rows, buttons, the rail's icons.
     pub const ROW: f32 = 9.0;
     /// Covers and small pictures.
@@ -203,6 +321,27 @@ mod tests {
     fn amoled_is_true_black() {
         assert_eq!(Look::Amoled.theme().ground, Color32::BLACK);
         assert_ne!(Look::Dark.theme().ground, Color32::BLACK);
+    }
+
+    #[test]
+    fn only_liquid_floats_and_is_glass() {
+        assert!(Look::Liquid.theme().form.floats());
+        assert!(Look::Liquid.theme().glass.is_some());
+        for look in [Look::Dark, Look::Amoled] {
+            assert_eq!(look.theme().form, Form::ATTACHED);
+            assert_eq!(look.theme().glass, None);
+        }
+        assert_eq!(Form::FLOATING.gap, 8.0);
+        assert_eq!(Form::FLOATING.margin, 24.0);
+        assert_eq!(serde_json::from_str::<Look>("\"liquid\"").unwrap(), Look::Liquid);
+    }
+
+    #[test]
+    fn the_glass_is_thinner_over_the_blur_than_without_it() {
+        let glass = Glass::DARK;
+        assert!(glass.body_color(true).a() < glass.body_color(false).a());
+        assert!(glass.body_color(false).a().abs_diff(230) <= 1);
+        assert!(glass.body_color(true).a().abs_diff(148) <= 1);
     }
 
     #[test]

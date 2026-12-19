@@ -327,8 +327,12 @@ fn main() -> eframe::Result {
         display,
         welcome,
     };
+    // The window is first made at the size the saved look wants, so a
+    // floating capsule has its room from the start.
+    let saved: tiddy::settings::Settings =
+        tiddy::store::load(&tiddy::store::data_dir(), "settings.json");
     let mut options = eframe::NativeOptions {
-        viewport: tiddy::pill::viewport(display),
+        viewport: tiddy::pill::viewport(display, saved.look.theme().form),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
