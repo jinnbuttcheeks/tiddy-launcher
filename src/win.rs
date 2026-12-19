@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -99,33 +99,53 @@ impl Win {
         }
     }
 
-    /// Leaves the window out of screen captures, or puts it back in. While it
-    /// is left out, a picture of the screen shows what is behind the window,
-    /// which is how the panel photographs its own background.
-    pub fn exclude_from_capture(&self, exclude: bool) {
+    /// Keeps the window's own Windows drawing surface black, so that only
+    /// what the graphics card draws shows. The card's picture is put on
+    /// screen through DirectComposition, above that surface, and Windows
+    /// shows a black surface as fully see-through because the window was
+    /// created transparent. Left alone, the surface would be filled with the
+    /// window class's background and show as an opaque box behind the panel.
+    ///
+    /// It also makes the drawing surface cover the whole window. For a
+    /// window without a title bar, winit keeps one row of pixels at the top
+    /// for Windows' own frame, to get a drop shadow; Windows draws that row
+    /// as an opaque light line across the top of the pill and the panel.
+    pub fn keep_surface_black(&self) {
+        use windows::Win32::UI::Shell::SetWindowSubclass;
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
         };
-        let affinity = if exclude {
-            WDA_EXCLUDEFROMCAPTURE
-        } else {
-            WDA_NONE
-        };
-        // SAFETY: the handle is Tiddy's own window.
+        // SAFETY: the handle is Tiddy's own window, created on this thread,
+        // and the procedure is a plain function that lives for the whole
+        // program.
         unsafe {
-            let _ = SetWindowDisplayAffinity(self.handle(), affinity);
+            let _ = SetWindowSubclass(self.handle(), Some(black_surface_proc), 1, 0);
+            // Has Windows work out the window's frame again, now through
+            // the procedure above.
+            let _ = SetWindowPos(
+                self.handle(),
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            fill_black(self.handle());
         }
     }
 
-    /// Cuts the window to a rounded rectangle, given in pixels from the
-    /// window's corner as `(left, top, right, bottom, corner diameter)`.
-    /// Nothing outside it is drawn or blurred, and clicks there pass through.
-    pub fn set_shape(&self, shape: (i32, i32, i32, i32, i32)) {
-        let (left, top, right, bottom, diameter) = shape;
+    /// Cuts the window to a plain rectangle, given in pixels from the
+    /// window's corner as `(left, top, right, bottom)`. The panel draws its
+    /// own rounded corners, which are see-through outside the curve; the
+    /// rectangle is there so that clicks beside the pill reach whatever is
+    /// underneath.
+    pub fn set_shape(&self, shape: (i32, i32, i32, i32)) {
+        let (left, top, right, bottom) = shape;
         // SAFETY: the region is created here and handed to the window, which
         // owns it from then on.
         unsafe {
-            let region = CreateRoundRectRgn(left, top, right, bottom, diameter, diameter);
+            let region = CreateRectRgn(left, top, right, bottom);
             SetWindowRgn(self.handle(), Some(region), true);
         }
     }
@@ -305,5 +325,73 @@ fn bring_to_front(hwnd: isize) {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Fills the window's Windows drawing surface with black, which shows as
+/// see-through.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window.
+unsafe fn fill_black(hwnd: HWND) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        BLACK_BRUSH, FillRect, GetDC, GetStockObject, HBRUSH, ReleaseDC,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut rect = RECT::default();
+    // SAFETY: the caller promises a live window; the device context is
+    // released before returning, and stock brushes need no freeing.
+    unsafe {
+        if GetClientRect(hwnd, &mut rect).is_err() {
+            return;
+        }
+        let surface = GetDC(Some(hwnd));
+        if surface.is_invalid() {
+            return;
+        }
+        FillRect(surface, &rect, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+        ReleaseDC(Some(hwnd), surface);
+    }
+}
+
+/// Added in front of the window's own message handling by
+/// [`Win::keep_surface_black`]. Windows asks for the background to be
+/// erased, and resizes the surface, at moments of its own choosing; each
+/// time, the surface is filled black again. When Windows asks how much of
+/// the window is frame, the answer is none, so the surface covers it all.
+unsafe extern "system" fn black_surface_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    use windows::Win32::UI::Shell::DefSubclassProc;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsZoomed, WM_ERASEBKGND, WM_NCCALCSIZE, WM_SIZE,
+    };
+    // SAFETY: Windows calls this only for Tiddy's own, live window, and
+    // passes every other message on unchanged.
+    unsafe {
+        match message {
+            // Answering zero, with the proposed rectangle left as it is,
+            // makes the whole window the drawing surface. A maximized
+            // window, which Tiddy's never is, is left to winit.
+            WM_NCCALCSIZE if wparam.0 != 0 && !IsZoomed(hwnd).as_bool() => LRESULT(0),
+            WM_ERASEBKGND => {
+                fill_black(hwnd);
+                // Tells Windows the background has been erased.
+                LRESULT(1)
+            }
+            WM_SIZE => {
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                fill_black(hwnd);
+                result
+            }
+            _ => DefSubclassProc(hwnd, message, wparam, lparam),
+        }
     }
 }

@@ -152,16 +152,8 @@ pub fn ambient(average: [u8; 3]) -> Color32 {
     Color32::from_rgb(channel(r), channel(g), channel(b))
 }
 
-/// How solid the panel's dark body is over its frosted-glass background.
-const GLASS_BODY: f32 = 0.56;
-
-/// The panel itself: the blurred picture of what is behind it (if there is
-/// one) under the `ground`, or the ground alone, and a hairline edge in
-/// `line`. `open` is how far open it is, 0 to 1.
-///
-/// `glass` is the blurred picture with the full-size panel's rectangle, which
-/// the picture covers. As the panel grows it shows more of the picture, so
-/// the blur stays lined up with the desktop behind it.
+/// The panel itself: the `ground` with a hairline edge in `line`. `open` is
+/// how far open it is, 0 to 1.
 pub fn backdrop(
     painter: &Painter,
     rect: Rect,
@@ -169,7 +161,6 @@ pub fn backdrop(
     ground: Color32,
     line: Color32,
     open: f32,
-    glass: Option<(&eframe::egui::TextureHandle, Rect)>,
 ) {
     let corners = eframe::egui::CornerRadius {
         nw: 0,
@@ -177,29 +168,7 @@ pub fn backdrop(
         sw: radius,
         se: radius,
     };
-    match glass {
-        Some((texture, full)) if full.width() > 0.0 && full.height() > 0.0 => {
-            // The part of the picture that lies behind the panel right now.
-            let uv = Rect::from_min_max(
-                Pos2::new(
-                    (rect.left() - full.left()) / full.width(),
-                    (rect.top() - full.top()) / full.height(),
-                ),
-                Pos2::new(
-                    (rect.right() - full.left()) / full.width(),
-                    (rect.bottom() - full.top()) / full.height(),
-                ),
-            );
-            painter.add(
-                eframe::egui::epaint::RectShape::filled(rect, corners, Color32::WHITE)
-                    .with_texture(texture.id(), uv),
-            );
-            painter.rect_filled(rect, corners, ground.gamma_multiply(GLASS_BODY));
-        }
-        _ => {
-            painter.rect_filled(rect, corners, ground);
-        }
-    }
+    painter.rect_filled(rect, corners, ground);
     if open > 0.05 {
         painter.rect_stroke(
             rect,

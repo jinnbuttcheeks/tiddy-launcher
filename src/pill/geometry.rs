@@ -18,8 +18,8 @@ pub const READOUT: Vec2 = Vec2::new(150.0, 16.0);
 /// Size of the open panel, in points.
 pub const PANEL: Vec2 = Vec2::new(860.0, 600.0);
 /// Room left around the open panel, at the sides and below. It is zero: the
-/// window is cut to the panel's exact shape so that the frosted glass behind
-/// it shows only inside the panel, which leaves no room to draw a shadow.
+/// window is cut to the panel's own rectangle, which leaves no room to draw
+/// a shadow.
 pub const SHADOW: f32 = 0.0;
 
 /// The window's rectangle on `display`, closed or open: centred across the
@@ -92,27 +92,21 @@ pub fn shown_rect(window: Rect, rest: Vec2, peek: f32, progress: f32) -> Rect {
     )
 }
 
-/// The shape to cut the window to, in pixels from the window's own corner:
-/// a rounded rectangle given as `(left, top, right, bottom, corner diameter)`.
+/// The rectangle to cut the window to, in pixels from the window's own
+/// corner, as `(left, top, right, bottom)`: the plain bounding rectangle of
+/// what is shown.
 ///
-/// The panel is flush with the top of the screen and rounded only below, so
-/// the rounded rectangle starts one radius above the window. Its top corners
-/// then fall outside the window and only the bottom ones show.
-pub fn window_shape(
-    panel: Rect,
-    window: Rect,
-    radius: f32,
-    scale: f32,
-) -> (i32, i32, i32, i32, i32) {
+/// The panel draws its own rounded corners, and the window is see-through
+/// outside them, so the cut is not what gives the panel its shape. It is
+/// there so that a click beside the pill reaches whatever is underneath.
+pub fn window_shape(panel: Rect, window: Rect, scale: f32) -> (i32, i32, i32, i32) {
     let px = |points: f32| (points * scale).round() as i32;
-    let radius = px(radius).max(1);
     (
         px(panel.left() - window.left()),
-        px(panel.top() - window.top()) - radius,
+        px(panel.top() - window.top()),
         // Region edges are exclusive, so the far edges go one pixel further.
         px(panel.right() - window.left()) + 1,
         px(panel.bottom() - window.top()) + 1,
-        radius * 2,
     )
 }
 
@@ -144,25 +138,35 @@ mod tests {
     }
 
     #[test]
-    fn the_window_shape_is_square_above_and_rounded_below() {
+    fn the_window_shape_is_the_whole_pill_from_the_top_edge() {
         // The closed pill at 150% scale: 236 by 36 points is 354 by 54 pixels.
         let pill = window_rect(display(), false);
-        let (left, top, right, bottom, diameter) = window_shape(pill, pill, 18.0, 1.5);
+        let (left, top, right, bottom) = window_shape(pill, pill, 1.5);
         assert_eq!((left, right, bottom), (0, 355, 55));
-        // The top of the rounded rectangle is one radius above the window.
-        assert_eq!(top, -27);
-        assert_eq!(diameter, 54);
+        // It starts on the window's top row, so the pointer at the very top
+        // of the screen is on the pill.
+        assert_eq!(top, 0);
     }
 
     #[test]
     fn the_window_shape_follows_a_panel_that_is_still_growing() {
         let window = window_rect(display(), true);
         let half = panel_rect(window, 0.5);
-        let (left, top, right, bottom, diameter) = window_shape(half, window, 22.0, 1.0);
+        let (left, top, right, bottom) = window_shape(half, window, 1.0);
         // Half open: 548 wide, centred in an 860 window, 318 tall.
-        assert_eq!((left, right), (156, 705));
-        assert_eq!(bottom, 319);
-        assert_eq!((top, diameter), (-22, 44));
+        assert_eq!((left, top), (156, 0));
+        assert_eq!((right, bottom), (705, 319));
+    }
+
+    #[test]
+    fn beside_the_sliver_the_window_is_cut_away() {
+        // At rest only the sliver is shown, so clicks beside it must not
+        // land on the window.
+        let pill = window_rect(display(), false);
+        let sliver = shown_rect(pill, SLIVER, 0.0, 0.0);
+        let (left, top, right, bottom) = window_shape(sliver, pill, 1.0);
+        assert_eq!((left, top), (82, 0));
+        assert_eq!((right, bottom), (155, 6));
     }
 
     #[test]

@@ -327,10 +327,23 @@ fn main() -> eframe::Result {
         display,
         welcome,
     };
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: tiddy::pill::viewport(display),
+        renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    // DirectX 12 presenting through DirectComposition is the one way found
+    // to give the window real per-pixel transparency on this PC; OpenGL and
+    // a swap chain made for the window itself both came out opaque.
+    {
+        use eframe::egui_wgpu::{WgpuSetup, WgpuSetupCreateNew};
+        use eframe::wgpu;
+        let mut create = WgpuSetupCreateNew::without_display_handle();
+        create.instance_descriptor.backends = wgpu::Backends::DX12;
+        create.instance_descriptor.backend_options.dx12.presentation_system =
+            wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        options.wgpu_options.wgpu_setup = WgpuSetup::CreateNew(create);
+    }
     eframe::run_native(
         "Tiddy",
         options,

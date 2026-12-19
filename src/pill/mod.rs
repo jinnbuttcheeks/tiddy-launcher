@@ -4,7 +4,6 @@
 pub mod fullscreen;
 pub mod geometry;
 pub mod ghost;
-pub mod glass;
 pub mod hit;
 pub mod panel;
 pub mod shell;
@@ -241,13 +240,8 @@ pub struct PillApp {
     wheel_until: f64,
     /// A short message and the time it disappears.
     toast: Option<(String, f64)>,
-    /// The blurred picture of what is behind the open panel.
-    glass: Option<egui::TextureHandle>,
-    /// Frames to wait before taking that picture, while Windows stops
-    /// including Tiddy's own window in captures.
-    glass_wait: Option<u8>,
-    /// The shape the window was last cut to.
-    shape: (i32, i32, i32, i32, i32),
+    /// The rectangle the window was last cut to.
+    shape: (i32, i32, i32, i32),
     /// The colour the panel is washed with, taken from the focused game's
     /// cover. It is kept when the focus moves to something with no cover.
     tint: [u8; 3],
@@ -288,9 +282,12 @@ impl PillApp {
         let (toggle_tx, toggles) = channel();
         let win = Win::new(cc).map(|win| win.with_home_requests(toggle_tx));
         // Windows 11 draws its own border and rounded corners round every
-        // window; the panel cuts its own shape instead.
+        // window; the panel draws its own shape instead. The window's own
+        // surface is kept black, which shows as see-through, so only what
+        // the panel draws is seen.
         if let Some(win) = &win {
             win.remove_system_frame();
+            win.keep_surface_black();
         }
         let (mut pad_input, mut pad_test) = (None, None);
         if let Some(win) = &win {
@@ -364,9 +361,7 @@ impl PillApp {
             pad_last: false,
             wheel_until: 0.0,
             toast: None,
-            glass: None,
-            glass_wait: None,
-            shape: (0, 0, 0, 0, 0),
+            shape: (0, 0, 0, 0),
             tint: [70, 70, 70],
             desktop_focus: DesktopAction::Tidy,
             reload: false,
@@ -574,11 +569,6 @@ impl PillApp {
         self.query.clear();
         self.update_results();
         self.start_loading(ctx);
-        // The looks in use are flat: nothing behind the panel is
-        // photographed or blurred, so opening costs the screen nothing and
-        // is the same over a game as on the desktop.
-        self.glass = None;
-        self.glass_wait = None;
         self.forget_at = None;
         if let Some(win) = &self.win {
             win.set_panel_open(true);
@@ -587,48 +577,6 @@ impl PillApp {
             } else {
                 win.note_foreground();
             }
-        }
-    }
-
-    /// Takes the picture for the frosted background once the wait is over.
-    fn take_glass_picture(&mut self, ctx: &egui::Context) {
-        let Some(wait) = self.glass_wait else {
-            return;
-        };
-        if wait > 0 {
-            self.glass_wait = Some(wait - 1);
-            ctx.request_repaint();
-            return;
-        }
-        self.glass_wait = None;
-        let scale = ctx.pixels_per_point();
-        let card = geometry::card_rect(geometry::window_rect(
-            display_rect(self.launch.display),
-            true,
-        ));
-        let px = |points: f32| (points * scale).round() as i32;
-        // The open window is the panel, wherever it is; without a window
-        // handle it is worked out for the primary display.
-        let area = self
-            .win
-            .as_ref()
-            .and_then(Win::screen_rect)
-            .unwrap_or((
-                px(card.left()),
-                px(card.top()),
-                px(card.width()),
-                px(card.height()),
-            ));
-        if let Some(mut picture) = glass::capture(area) {
-            glass::blur(&mut picture);
-            self.glass = Some(ctx.load_texture(
-                "glass",
-                picture.to_image(),
-                egui::TextureOptions::LINEAR,
-            ));
-        }
-        if let Some(win) = &self.win {
-            win.exclude_from_capture(false);
         }
     }
 
@@ -2142,24 +2090,11 @@ impl PillApp {
         // A notch: flush with the top edge, rounded below.
         let rest_radius = widgets::lerp(rest.y / 2.0, geometry::PILL.y / 2.0, peek);
         let radius = widgets::lerp(rest_radius, PANEL_RADIUS, progress).round() as u8;
-        panel::backdrop(
-            painter,
-            panel_rect,
-            radius,
-            theme.ground,
-            theme.line,
-            progress,
-            self.glass.as_ref().map(|texture| (texture, card)),
-        );
+        panel::backdrop(painter, panel_rect, radius, theme.ground, theme.line, progress);
 
-        // Cut the window to the panel's current shape, so the glass and
-        // everything else stop exactly at its edge while it grows and shrinks.
-        let shape = geometry::window_shape(
-            panel_rect,
-            window,
-            f32::from(radius),
-            ui.ctx().pixels_per_point(),
-        );
+        // Cut the window to the panel's current rectangle while it grows and
+        // shrinks, so clicks beside it reach whatever is underneath.
+        let shape = geometry::window_shape(panel_rect, window, ui.ctx().pixels_per_point());
         if shape != self.shape {
             self.shape = shape;
             if let Some(win) = &self.win {
@@ -2538,8 +2473,7 @@ impl PillApp {
         }
         let c = &self.content;
         let state = format!(
-            "glass={}\ntaskbar_visible={}\nguards_showing={}\ndesktop={}\nframe={}\nphase={:?}\nprogress={progress:.2}\nfocused_window={}\nin_front={}\nhidden={}\nloaded={}\nsettled={}\nscreen={:?}\nfocused={}\nquery={}\nresults={}\ntoast={}\ncounts={} home games, {} home apps, {} games, {} hidden, {} apps\n",
-            self.glass.is_some(),
+            "taskbar_visible={}\nguards_showing={}\ndesktop={}\nframe={}\nphase={:?}\nprogress={progress:.2}\nfocused_window={}\nin_front={}\nhidden={}\nloaded={}\nsettled={}\nscreen={:?}\nfocused={}\nquery={}\nresults={}\ntoast={}\ncounts={} home games, {} home apps, {} games, {} hidden, {} apps\n",
             taskbar::is_visible(),
             taskbar::guards_showing(),
             self.desktop_summary,
@@ -2586,7 +2520,7 @@ impl eframe::App for PillApp {
         raw_input.events.append(&mut self.control_events);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         taskbar::restore_on_exit();
     }
 
@@ -2616,7 +2550,6 @@ impl eframe::App for PillApp {
         self.finish_loading();
         self.look_for_artwork(&ctx);
         self.finish_cover_change(&ctx, now);
-        self.take_glass_picture(&ctx);
         if let Some(answer) = self
             .autostart_check
             .as_ref()
@@ -2647,11 +2580,10 @@ impl eframe::App for PillApp {
         if self.shell.phase() == Phase::Closed
             && self.forget_at.is_some_and(|at| now >= at)
         {
-            // Closed for a while: let go of the covers, the icons and the
-            // glass picture, so they hold no graphics memory during a game.
+            // Closed for a while: let go of the covers and the icons, so
+            // they hold no graphics memory during a game.
             self.forget_at = None;
             self.images.forget();
-            self.glass = None;
         }
 
         // The sliver grows into the pill under the pointer, and whenever

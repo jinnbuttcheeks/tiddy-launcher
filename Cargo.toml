@@ -10,7 +10,10 @@ publish = false
 default-run = "tiddy"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow"] }
+eframe = { version = "0.38", default-features = false, features = ["wgpu_no_default_features"] }
+# Only the DirectX 12 backend: it can present through DirectComposition, which
+# is what gives the window real per-pixel transparency on this kind of PC.
+wgpu = { version = "30", default-features = false, features = ["dx12", "wgsl", "std"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 serde = { version = "1", features = ["derive"] }
 raw-window-handle = "0.6"
