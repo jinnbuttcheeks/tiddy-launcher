@@ -2,6 +2,7 @@
 
 pub mod fonts;
 pub mod grid;
+pub mod icons;
 pub mod optimize;
 pub mod screens;
 pub mod search;

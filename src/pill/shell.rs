@@ -1,0 +1,626 @@
+//! The panel's frame and its Home screen: the search line across the top,
+//! the icon rail down the left, the list of recent games and pinned apps,
+//! and the pane that presents whatever is in focus.
+
+use eframe::egui::{Align2, Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
+
+use super::hit::{Hit, Target};
+use super::panel::{self, Found, Frame, HomeFocus, Zone};
+use crate::content::Content;
+use crate::images::Images;
+use crate::model::{App, Game, Source};
+use crate::ui::icons::{self, Icon};
+use crate::ui::screens::Screen;
+use crate::ui::theme::{Theme, radius, size, type_size};
+use crate::ui::widgets::{self as w, Springs, Weight};
+
+/// The screens the rail shows at its top: the ones used every day.
+const PRIMARY: [Screen; 3] = [Screen::Home, Screen::Library, Screen::Apps];
+/// The ones at its foot: set up once, then seldom opened.
+const UTILITY: [Screen; 3] = [Screen::Desktop, Screen::Optimize, Screen::Power];
+
+fn icon_of(screen: Screen) -> Icon {
+    match screen {
+        Screen::Home => Icon::Home,
+        Screen::Library => Icon::Library,
+        Screen::Apps => Icon::Apps,
+        Screen::Desktop => Icon::Desktop,
+        Screen::Optimize => Icon::Optimize,
+        Screen::Power => Icon::Power,
+    }
+}
+
+/// A hairline, one physical pixel thick whatever the display's scaling.
+fn hairline(painter: &Painter, from: Pos2, to: Pos2, colour: Color32) {
+    painter.line_segment([from, to], Stroke::new(1.0, colour));
+}
+
+/// A label in small capitals, the way sections and units are named.
+fn caps(painter: &Painter, pos: Pos2, anchor: Align2, text: &str, colour: Color32) -> Rect {
+    w::text(
+        painter,
+        pos,
+        anchor,
+        &text.to_uppercase(),
+        w::font(type_size::LABEL, Weight::Semibold),
+        colour,
+    )
+}
+
+/// The search line across the top of the panel. It is a line of text, not
+/// a box: typing anywhere on Home fills it. On the right, the readings
+/// (while a game is running) and the date; the clock sits after them and
+/// is drawn by the caller, since it travels there from the pill.
+pub fn header(
+    painter: &Painter,
+    panel: Rect,
+    theme: &Theme,
+    alpha: f32,
+    query: &str,
+    searching_here: bool,
+    stats: Option<&str>,
+    date: &str,
+) {
+    let c = |colour: Color32| colour.gamma_multiply(alpha);
+    let y = panel.top() + size::HEADER / 2.0;
+    hairline(
+        painter,
+        Pos2::new(panel.left(), panel.top() + size::HEADER),
+        Pos2::new(panel.right(), panel.top() + size::HEADER),
+        c(theme.line),
+    );
+    icons::draw(
+        painter,
+        Icon::Search,
+        Pos2::new(panel.left() + size::RAIL / 2.0, y),
+        19.0,
+        c(if query.is_empty() { theme.low } else { theme.ink }),
+    );
+    let left = Pos2::new(panel.left() + size::RAIL + size::PAD, y);
+    if query.is_empty() {
+        let hint = if searching_here {
+            "Search games and apps"
+        } else {
+            "Tiddy"
+        };
+        w::text(
+            painter,
+            left,
+            Align2::LEFT_CENTER,
+            hint,
+            w::font(type_size::SEARCH, Weight::Regular),
+            c(theme.low),
+        );
+    } else {
+        let drawn = w::text(
+            painter,
+            left,
+            Align2::LEFT_CENTER,
+            query,
+            w::font(type_size::SEARCH, Weight::Regular),
+            c(theme.ink),
+        );
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(drawn.right() + 2.0, y - 10.0), Vec2::new(1.5, 20.0)),
+            0.0,
+            c(theme.ink),
+        );
+    }
+    // Right to left from where the clock begins.
+    let mut right = panel.right() - size::PAD - 78.0;
+    let date = w::text(
+        painter,
+        Pos2::new(right, y),
+        Align2::RIGHT_CENTER,
+        date,
+        w::font(type_size::SMALL, Weight::Regular),
+        c(theme.low),
+    );
+    right = date.left() - 16.0;
+    if let Some(stats) = stats {
+        w::text(
+            painter,
+            Pos2::new(right, y),
+            Align2::RIGHT_CENTER,
+            stats,
+            w::font(type_size::SMALL, Weight::Semibold),
+            c(theme.mid),
+        );
+    }
+}
+
+/// The icon rail: the everyday screens at the top, the seldom-used ones at
+/// the foot. The current screen's icon sits on a lifted square.
+pub fn rail(
+    painter: &Painter,
+    panel: Rect,
+    theme: &Theme,
+    alpha: f32,
+    current: Screen,
+    hits: &mut Vec<Hit>,
+) {
+    let c = |colour: Color32| colour.gamma_multiply(alpha);
+    let x = panel.left() + size::RAIL / 2.0;
+    let top = panel.top() + size::HEADER;
+    hairline(
+        painter,
+        Pos2::new(panel.left() + size::RAIL, top),
+        Pos2::new(panel.left() + size::RAIL, panel.bottom()),
+        c(theme.line),
+    );
+    let step = size::RAIL_ICON + 4.0;
+    let mut button = |screen: Screen, y: f32| {
+        let rect = Rect::from_center_size(Pos2::new(x, y), Vec2::splat(size::RAIL_ICON));
+        let on = screen == current;
+        if on {
+            painter.rect_filled(rect, radius::ROW, c(theme.selected));
+        }
+        icons::draw(
+            painter,
+            icon_of(screen),
+            rect.center(),
+            18.0,
+            c(if on { theme.ink } else { theme.low }),
+        );
+        if let Some(index) = Screen::ALL.iter().position(|s| *s == screen) {
+            hits.push(Hit {
+                rect,
+                target: Target::Tab(index),
+            });
+        }
+    };
+    for (index, screen) in PRIMARY.into_iter().enumerate() {
+        button(screen, top + 12.0 + size::RAIL_ICON / 2.0 + index as f32 * step);
+    }
+    let foot = panel.bottom() - 12.0 - size::RAIL_ICON / 2.0;
+    for (index, screen) in UTILITY.into_iter().rev().enumerate() {
+        button(screen, foot - index as f32 * step);
+    }
+}
+
+/// Where a game came from, in a word or two.
+pub fn source_label(game: &Game) -> &'static str {
+    if game.id.starts_with("steam-shortcut:") {
+        "Steam shortcut"
+    } else if game.id.starts_with("app:") {
+        "App"
+    } else {
+        match game.source {
+            Source::Steam => "Steam",
+            Source::Manual => "Added by you",
+            Source::App => "App",
+        }
+    }
+}
+
+/// How long ago `then` was, seen from `now` (both seconds since 1970), in
+/// the coarsest words that are still true.
+pub fn ago(now: u64, then: u64) -> String {
+    let seconds = now.saturating_sub(then);
+    let (minute, hour, day) = (60, 3600, 86_400);
+    match seconds {
+        s if s < 2 * minute => "just now".to_owned(),
+        s if s < hour => format!("{} min ago", s / minute),
+        s if s < day => format!("{} h ago", s / hour),
+        s if s < 2 * day => "yesterday".to_owned(),
+        s if s < 14 * day => format!("{} days ago", s / day),
+        s if s < 60 * day => format!("{} weeks ago", s / (7 * day)),
+        s => format!("{} months ago", s / (30 * day)),
+    }
+}
+
+fn meta(game: &Game, now: u64) -> String {
+    match game.last_played.filter(|played| *played > 0) {
+        Some(played) => format!("{} \u{b7} {}", source_label(game), ago(now, played)),
+        None => source_label(game).to_owned(),
+    }
+}
+
+/// A picture that fades into the ground at its foot.
+fn fade_down(painter: &Painter, rect: Rect, ground: Color32, alpha: f32) {
+    let clear = Color32::from_rgba_unmultiplied(ground.r(), ground.g(), ground.b(), 0);
+    let solid = ground.gamma_multiply(alpha);
+    let top = rect.top() + rect.height() * 0.35;
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(Pos2::new(rect.left(), top), clear);
+    mesh.colored_vertex(Pos2::new(rect.right(), top), clear);
+    mesh.colored_vertex(rect.right_bottom(), solid);
+    mesh.colored_vertex(rect.left_bottom(), solid);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// The pane's button: filled with the accent, dark words on it.
+fn action(painter: &Painter, rect: Rect, label: &str, accent: Color32, alpha: f32) {
+    let ink = Color32::from_rgb(8, 8, 10).gamma_multiply(alpha);
+    painter.rect_filled(rect, radius::ROW, accent.gamma_multiply(alpha));
+    let words = w::text(
+        painter,
+        rect.center() + Vec2::new(9.0, 0.0),
+        Align2::CENTER_CENTER,
+        label,
+        w::font(13.5, Weight::Semibold),
+        ink,
+    );
+    icons::draw(painter, Icon::Play, Pos2::new(words.left() - 12.0, rect.center().y), 15.0, ink);
+}
+
+/// One line of the pane: what it is on the left, how it stands or which
+/// key changes it on the right, a hairline above.
+fn fact(painter: &Painter, left: f32, right: f32, y: f32, name: &str, value: &str, theme: &Theme, alpha: f32) {
+    hairline(
+        painter,
+        Pos2::new(left, y - 17.0),
+        Pos2::new(right, y - 17.0),
+        theme.line.gamma_multiply(alpha),
+    );
+    w::text(
+        painter,
+        Pos2::new(left, y),
+        Align2::LEFT_CENTER,
+        name,
+        w::font(type_size::SMALL, Weight::Regular),
+        theme.mid.gamma_multiply(alpha),
+    );
+    caps(painter, Pos2::new(right, y), Align2::RIGHT_CENTER, value, theme.ink.gamma_multiply(alpha));
+}
+
+/// What the Home screen needs beyond the frame.
+pub struct HomeView<'a> {
+    pub theme: &'a Theme,
+    /// The colour the focused game lends, or the theme's own.
+    pub accent: Color32,
+    /// The whole panel, which the pane is laid out against.
+    pub panel: Rect,
+    pub content: &'a Content,
+    pub loaded: bool,
+    pub focus: HomeFocus,
+    pub query: &'a str,
+    pub results: &'a [Found],
+    pub result_focus: usize,
+    /// Seconds since 1970, for "2 h ago".
+    pub now: u64,
+    /// True when a controller was used last, so its buttons are named.
+    pub pad: bool,
+}
+
+/// The pane's rectangle: the right of the panel, under the search line.
+pub fn pane_rect(panel: Rect) -> Rect {
+    Rect::from_min_max(
+        Pos2::new(panel.right() - size::PANE, panel.top() + size::HEADER),
+        panel.max,
+    )
+}
+
+/// The Home screen: recent games as rows, pinned apps as a grid of bare
+/// icons, and the pane. With something typed, the matches instead.
+pub fn home(
+    frame: &Frame<'_>,
+    view: &HomeView<'_>,
+    images: &mut Images,
+    springs: &mut Springs,
+    hits: &mut Vec<Hit>,
+) {
+    let painter = frame.clipped();
+    let theme = view.theme;
+    if !view.query.is_empty() {
+        return panel::search_results(
+            frame,
+            &painter,
+            view.content,
+            frame.area.top() + 6.0,
+            view.results,
+            view.result_focus,
+            images,
+            springs,
+            hits,
+        );
+    }
+    let pane = pane_rect(view.panel);
+    let left = frame.area.left();
+    let right = pane.left() - 12.0;
+    let mut y = frame.area.top() + 12.0;
+
+    caps(&painter, Pos2::new(left, y), Align2::LEFT_CENTER, "Continue", frame.c(theme.low));
+    y += 16.0;
+    if view.content.games.is_empty() && view.loaded {
+        w::text(
+            &painter,
+            Pos2::new(left, y + 24.0),
+            Align2::LEFT_CENTER,
+            "No games found yet. Games installed through Steam appear here.",
+            w::font(type_size::BODY, Weight::Regular),
+            frame.c(theme.mid),
+        );
+        y += size::ROW;
+    }
+    for (index, game) in view.content.games.iter().enumerate() {
+        let focused = view.focus.zone == Zone::Games && index == view.focus.game;
+        let row = Rect::from_min_max(Pos2::new(left - 10.0, y), Pos2::new(right, y + size::ROW));
+        if focused {
+            painter.rect_filled(row, radius::ROW, frame.c(theme.selected));
+            painter.rect_stroke(
+                row,
+                radius::ROW,
+                Stroke::new(1.0, frame.c(view.accent).gamma_multiply(0.42)),
+                StrokeKind::Inside,
+            );
+        }
+        let thumb = Rect::from_min_size(Pos2::new(left, row.center().y - 19.5), Vec2::new(26.0, 39.0));
+        panel::cover(&painter, frame, images, game, thumb, if focused { 1.0 } else { 0.82 });
+        let mut end = row.right() - 12.0;
+        if focused {
+            let chip = caps(
+                &painter,
+                Pos2::new(end - 6.0, row.center().y),
+                Align2::RIGHT_CENTER,
+                if view.pad { "A" } else { "Enter" },
+                frame.c(view.accent),
+            )
+            .expand2(Vec2::new(6.0, 3.0));
+            painter.rect_stroke(
+                chip,
+                5.0,
+                Stroke::new(1.0, frame.c(view.accent).gamma_multiply(0.5)),
+                StrokeKind::Inside,
+            );
+            end = chip.left() - 12.0;
+        }
+        let words = caps(
+            &painter,
+            Pos2::new(end, row.center().y),
+            Align2::RIGHT_CENTER,
+            &meta(game, view.now),
+            frame.c(theme.low),
+        );
+        w::text_elided(
+            &painter,
+            Pos2::new(thumb.right() + 13.0, row.center().y),
+            (words.left() - thumb.right() - 26.0).max(40.0),
+            &game.name,
+            w::font(type_size::BODY, if focused { Weight::Semibold } else { Weight::Regular }),
+            frame.c(if focused { theme.ink } else { theme.mid }),
+        );
+        hits.push(Hit {
+            rect: row,
+            target: Target::Game(index),
+        });
+        y += size::ROW;
+    }
+
+    y += 18.0;
+    caps(&painter, Pos2::new(left, y), Align2::LEFT_CENTER, "Pinned", frame.c(theme.low));
+    y += 14.0;
+    let columns = crate::content::HOME_APP_COLUMNS;
+    let cell = ((right - left + 10.0) / columns as f32).min(48.0);
+    for (index, app) in view.content.apps.iter().enumerate() {
+        let focused = view.focus.zone == Zone::Apps && index == view.focus.app;
+        let tile = Rect::from_min_size(
+            Pos2::new(
+                left - 7.0 + (index % columns) as f32 * cell,
+                y + (index / columns) as f32 * cell,
+            ),
+            Vec2::splat(cell - 2.0),
+        );
+        if focused {
+            painter.rect_filled(tile, radius::ROW + 1.0, frame.c(theme.selected));
+        }
+        if let Some(texture) = images.icon(frame.ui.ctx(), &app.shortcut, frame.icon_cache) {
+            let icon = Rect::from_center_size(tile.center(), Vec2::splat(size::APP_ICON));
+            w::image_fill(&painter, &texture, icon, 0.0, frame.c(Color32::WHITE));
+        }
+        hits.push(Hit {
+            rect: tile,
+            target: Target::App(index),
+        });
+    }
+
+    let pane_painter = frame.ui.painter().with_clip_rect(pane);
+    match view.focus.zone {
+        Zone::Games => {
+            if let Some(game) = view.content.games.get(view.focus.game) {
+                game_pane(&pane_painter, frame, view, pane, game, images, hits);
+            }
+        }
+        Zone::Apps => {
+            if let Some(app) = view.content.apps.get(view.focus.app) {
+                app_pane(&pane_painter, frame, view, pane, app, images, hits);
+            }
+        }
+    }
+}
+
+/// The pane's ground: a step above the panel, lit from the top by the
+/// accent, with a hairline at its left.
+fn pane_ground(painter: &Painter, frame: &Frame<'_>, view: &HomeView<'_>, pane: Rect) {
+    let theme = view.theme;
+    let corners = eframe::egui::CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: 0,
+        se: radius::PANEL as u8,
+    };
+    painter.rect_filled(pane, corners, frame.c(theme.raised));
+    let glow = Color32::from_rgba_unmultiplied(
+        view.accent.r(),
+        view.accent.g(),
+        view.accent.b(),
+        (46.0 * frame.alpha) as u8,
+    );
+    let clear = Color32::from_rgba_unmultiplied(view.accent.r(), view.accent.g(), view.accent.b(), 0);
+    let foot = pane.top() + pane.height() * 0.6;
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(pane.left_top(), glow);
+    mesh.colored_vertex(pane.right_top(), glow);
+    mesh.colored_vertex(Pos2::new(pane.right(), foot), clear);
+    mesh.colored_vertex(Pos2::new(pane.left(), foot), clear);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+    hairline(painter, pane.left_top(), pane.left_bottom(), frame.c(theme.line));
+}
+
+/// The focused game: its wide picture (or its cover) with its logo or
+/// name, where it came from, the button that starts it, and what can be
+/// done with it.
+fn game_pane(
+    painter: &Painter,
+    frame: &Frame<'_>,
+    view: &HomeView<'_>,
+    pane: Rect,
+    game: &Game,
+    images: &mut Images,
+    hits: &mut Vec<Hit>,
+) {
+    let theme = view.theme;
+    pane_ground(painter, frame, view, pane);
+    let art = Rect::from_min_size(pane.min, Vec2::new(pane.width(), size::PANE_ART));
+    let picture = game.hero.as_deref().or(game.cover.as_deref());
+    if let Some(texture) = picture.and_then(|path| images.get(frame.ui.ctx(), path, 900)) {
+        w::image_fill(painter, &texture, art, 0.0, frame.c(Color32::WHITE));
+    }
+    fade_down(painter, art, theme.raised, frame.alpha);
+    hairline(painter, pane.left_top(), pane.left_bottom(), frame.c(theme.line));
+
+    let left = pane.left() + size::PAD;
+    let right = pane.right() - size::PAD;
+    let logo_box = Rect::from_min_max(
+        Pos2::new(left, art.bottom() - 78.0),
+        Pos2::new(left + 190.0, art.bottom() - 14.0),
+    );
+    let logo = game
+        .logo
+        .as_deref()
+        .and_then(|path| images.get(frame.ui.ctx(), path, 400));
+    match logo {
+        Some(texture) => {
+            let fitted = w::fit_left(&texture, logo_box);
+            // Sit it on the box's floor, not its middle.
+            let fitted = fitted.translate(Vec2::new(0.0, logo_box.bottom() - fitted.bottom()));
+            w::image_fill(painter, &texture, fitted, 0.0, frame.c(Color32::WHITE));
+        }
+        None => {
+            w::text_elided(
+                painter,
+                Pos2::new(left, art.bottom() - 26.0),
+                right - left,
+                &game.name,
+                w::font(type_size::TITLE, Weight::Semibold),
+                frame.c(theme.ink),
+            );
+        }
+    }
+
+    let mut y = art.bottom() + 16.0;
+    caps(painter, Pos2::new(left, y), Align2::LEFT_CENTER, &meta(game, view.now), frame.c(theme.low));
+    y += 18.0;
+    let button = Rect::from_min_max(Pos2::new(left, y), Pos2::new(right, y + 38.0));
+    action(painter, button, "Play", view.accent, frame.alpha);
+    hits.push(Hit {
+        rect: button,
+        target: Target::Game(view.focus.game),
+    });
+    y = button.bottom() + 30.0;
+    let pinned = view.content.game_pins.contains(&game.id);
+    let keys: [(&str, &str); 3] = if view.pad {
+        [("On Home", if pinned { "Pinned  \u{2261}" } else { "Recent  \u{2261}" }), ("Hide", "X"), ("Library", "RB")]
+    } else {
+        [("On Home", if pinned { "Pinned  Del" } else { "Recent  Del" }), ("Hide", "F2"), ("Library", "Tab")]
+    };
+    for (name, value) in keys {
+        fact(painter, left, right, y, name, value, theme, frame.alpha);
+        y += 34.0;
+    }
+}
+
+/// The focused app: its icon, its name, the button that opens it.
+fn app_pane(
+    painter: &Painter,
+    frame: &Frame<'_>,
+    view: &HomeView<'_>,
+    pane: Rect,
+    app: &App,
+    images: &mut Images,
+    hits: &mut Vec<Hit>,
+) {
+    let theme = view.theme;
+    pane_ground(painter, frame, view, pane);
+    let left = pane.left() + size::PAD;
+    let right = pane.right() - size::PAD;
+    let icon = Rect::from_min_size(Pos2::new(left, pane.top() + 96.0), Vec2::splat(64.0));
+    if let Some(texture) = images.icon(frame.ui.ctx(), &app.shortcut, frame.icon_cache) {
+        w::image_fill(painter, &texture, icon, 0.0, frame.c(Color32::WHITE));
+    }
+    w::text_elided(
+        painter,
+        Pos2::new(left, icon.bottom() + 28.0),
+        right - left,
+        &app.name,
+        w::font(type_size::TITLE, Weight::Semibold),
+        frame.c(theme.ink),
+    );
+    let mut y = icon.bottom() + 54.0;
+    caps(
+        painter,
+        Pos2::new(left, y),
+        Align2::LEFT_CENTER,
+        if app.pinned { "App \u{b7} pinned" } else { "App" },
+        frame.c(theme.low),
+    );
+    y += 18.0;
+    let button = Rect::from_min_max(Pos2::new(left, y), Pos2::new(right, y + 38.0));
+    action(painter, button, "Open", view.accent, frame.alpha);
+    hits.push(Hit {
+        rect: button,
+        target: Target::App(view.focus.app),
+    });
+    y = button.bottom() + 30.0;
+    let keys: [(&str, &str); 2] = if view.pad {
+        [("Take off Home", "\u{2261}"), ("All apps", "RB RB")]
+    } else {
+        [("Take off Home", "Del"), ("All apps", "Tab Tab")]
+    };
+    for (name, value) in keys {
+        fact(painter, left, right, y, name, value, theme, frame.alpha);
+        y += 34.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_since_is_said_in_the_coarsest_true_words() {
+        let now = 10_000_000;
+        assert_eq!(ago(now, now - 30), "just now");
+        assert_eq!(ago(now, now - 25 * 60), "25 min ago");
+        assert_eq!(ago(now, now - 2 * 3600 - 5), "2 h ago");
+        assert_eq!(ago(now, now - 30 * 3600), "yesterday");
+        assert_eq!(ago(now, now - 3 * 86_400), "3 days ago");
+        assert_eq!(ago(now, now - 21 * 86_400), "3 weeks ago");
+        assert_eq!(ago(now, now - 90 * 86_400), "3 months ago");
+        // A clock set back never gives a negative time.
+        assert_eq!(ago(now, now + 500), "just now");
+    }
+
+    #[test]
+    fn the_pane_is_the_right_of_the_panel_under_the_search_line() {
+        let panel = Rect::from_min_size(Pos2::ZERO, Vec2::new(size::PANEL[0], size::PANEL[1]));
+        let pane = pane_rect(panel);
+        assert_eq!(pane.width(), size::PANE);
+        assert_eq!(pane.top(), size::HEADER);
+        assert_eq!(pane.right_bottom(), panel.right_bottom());
+    }
+
+    #[test]
+    fn every_screen_is_on_the_rail_exactly_once() {
+        let mut on_rail: Vec<Screen> = PRIMARY.into_iter().chain(UTILITY).collect();
+        assert_eq!(on_rail.len(), Screen::ALL.len());
+        on_rail.dedup();
+        for screen in Screen::ALL {
+            assert!(on_rail.contains(&screen));
+        }
+    }
+}

@@ -176,7 +176,7 @@ fn decode(path: &Path, max_px: u32) -> Option<(ColorImage, [u8; 3])> {
     };
     let rgba = image.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
-    let average = average_colour(rgba.as_raw());
+    let average = vivid_colour(rgba.as_raw());
     Some((
         ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
         average,
@@ -206,9 +206,52 @@ pub fn average_colour(rgba: &[u8]) -> [u8; 3] {
     ]
 }
 
+/// The colour a picture is known by: an average that leans hard toward its
+/// colourful pixels, so a dark cover with one lit lamp gives the lamp's
+/// colour and not the surrounding grey. Weighted by opacity as well.
+pub fn vivid_colour(rgba: &[u8]) -> [u8; 3] {
+    let mut sums = [0_u64; 3];
+    let mut weight = 0_u64;
+    for pixel in rgba.chunks_exact(4).step_by(4) {
+        let (max, min) = (
+            pixel[0].max(pixel[1]).max(pixel[2]),
+            pixel[0].min(pixel[1]).min(pixel[2]),
+        );
+        // How far the pixel is from grey, squared: colour counts for far
+        // more than its share of the picture.
+        let colour = u64::from(max - min) + 8;
+        let share = u64::from(pixel[3]) * colour * colour;
+        for (sum, channel) in sums.iter_mut().zip(pixel) {
+            *sum += u64::from(*channel) * share;
+        }
+        weight += share;
+    }
+    if weight == 0 {
+        return [0, 0, 0];
+    }
+    [
+        (sums[0] / weight) as u8,
+        (sums[1] / weight) as u8,
+        (sums[2] / weight) as u8,
+    ]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::average_colour;
+    use super::{average_colour, vivid_colour};
+
+    #[test]
+    fn a_small_patch_of_colour_outweighs_a_field_of_grey() {
+        // Nine parts dark grey, one part warm yellow.
+        let mut picture = pixels([30, 30, 32, 255], 360);
+        picture.extend(pixels([220, 190, 60, 255], 40));
+        let [r, g, b] = vivid_colour(&picture);
+        assert!(r > 150 && g > 130 && b < 90, "got {r} {g} {b}");
+        // The plain average of the same picture is still nearly grey.
+        let [r, _, b] = average_colour(&picture);
+        assert!(r < 70 && r - b < 30);
+        assert_eq!(vivid_colour(&[]), [0, 0, 0]);
+    }
 
     fn pixels(colour: [u8; 4], count: usize) -> Vec<u8> {
         colour.iter().copied().cycle().take(count * 4).collect()

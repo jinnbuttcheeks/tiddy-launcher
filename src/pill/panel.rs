@@ -14,7 +14,7 @@ use crate::model::{App, Game};
 use crate::ui::grid::Grid;
 use crate::ui::optimize::{Entry, OptimizeAction, OptimizeState};
 use crate::ui::screens::{
-    GridState, LibraryItem, PowerEntry, PowerState, Screen, library_item, library_len,
+    GridState, LibraryItem, PowerEntry, PowerState, library_item, library_len,
 };
 use crate::ui::widgets::{self as w, Springs, Weight};
 
@@ -82,7 +82,7 @@ pub struct Frame<'a> {
 }
 
 impl Frame<'_> {
-    fn c(&self, color: Color32) -> Color32 {
+    pub(super) fn c(&self, color: Color32) -> Color32 {
         color.gamma_multiply(self.alpha)
     }
 
@@ -99,16 +99,17 @@ impl Frame<'_> {
     }
 
     /// A painter that cannot draw outside the tab's area.
-    fn clipped(&self) -> Painter {
+    pub(super) fn clipped(&self) -> Painter {
         self.ui.painter().with_clip_rect(self.area.expand(6.0))
     }
 }
 
 /// The area for a tab's contents inside `panel`.
 pub fn content_area(panel: Rect) -> Rect {
+    use crate::ui::theme::size;
     Rect::from_min_max(
-        Pos2::new(panel.left() + PAD, panel.top() + 72.0),
-        Pos2::new(panel.right() - PAD, panel.bottom() - FOOTER - 8.0),
+        Pos2::new(panel.left() + size::RAIL + size::PAD, panel.top() + size::HEADER + 8.0),
+        Pos2::new(panel.right() - size::PAD, panel.bottom() - FOOTER - 8.0),
     )
 }
 
@@ -151,8 +152,8 @@ pub fn ambient(average: [u8; 3]) -> Color32 {
 const GLASS_BODY: f32 = 0.56;
 
 /// The panel itself: the blurred picture of what is behind it (if there is
-/// one), the dark body over that, a wash of `tint` fading down from the top,
-/// and a faint edge. `open` is how far open it is, 0 to 1.
+/// one) under the `ground`, or the ground alone, and a hairline edge in
+/// `line`. `open` is how far open it is, 0 to 1.
 ///
 /// `glass` is the blurred picture with the full-size panel's rectangle, which
 /// the picture covers. As the panel grows it shows more of the picture, so
@@ -161,7 +162,8 @@ pub fn backdrop(
     painter: &Painter,
     rect: Rect,
     radius: u8,
-    tint: Color32,
+    ground: Color32,
+    line: Color32,
     open: f32,
     glass: Option<(&eframe::egui::TextureHandle, Rect)>,
 ) {
@@ -188,34 +190,17 @@ pub fn backdrop(
                 eframe::egui::epaint::RectShape::filled(rect, corners, Color32::WHITE)
                     .with_texture(texture.id(), uv),
             );
-            painter.rect_filled(rect, corners, GROUND.gamma_multiply(GLASS_BODY));
+            painter.rect_filled(rect, corners, ground.gamma_multiply(GLASS_BODY));
         }
         _ => {
-            painter.rect_filled(rect, corners, GROUND);
+            painter.rect_filled(rect, corners, ground);
         }
     }
     if open > 0.05 {
-        // The wash stops well above the rounded bottom corners, so a plain
-        // rectangle of it never pokes outside the body.
-        let wash = Rect::from_min_max(
-            rect.min,
-            Pos2::new(rect.right(), rect.top() + rect.height() * 0.78),
-        );
-        let top =
-            Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), (96.0 * open) as u8);
-        let bottom = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 0);
-        let mut mesh = eframe::egui::Mesh::default();
-        mesh.colored_vertex(wash.left_top(), top);
-        mesh.colored_vertex(wash.right_top(), top);
-        mesh.colored_vertex(wash.right_bottom(), bottom);
-        mesh.colored_vertex(wash.left_bottom(), bottom);
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        painter.add(eframe::egui::Shape::mesh(mesh));
         painter.rect_stroke(
             rect,
             corners,
-            Stroke::new(1.0, Color32::from_white_alpha((22.0 * open) as u8)),
+            Stroke::new(1.0, line.gamma_multiply(open)),
             StrokeKind::Inside,
         );
     }
@@ -253,7 +238,7 @@ fn initials(name: &str) -> String {
 }
 
 /// Draws a game's cover, or its initials on a tile when there is none.
-fn cover(
+pub(super) fn cover(
     painter: &Painter,
     frame: &Frame<'_>,
     images: &mut Images,
@@ -262,14 +247,16 @@ fn cover(
     brightness: f32,
 ) {
     let tint = frame.c(Color32::from_gray((brightness * 255.0) as u8));
+    // A small cover gets a small corner, so a thumbnail is not a blob.
+    let radius = RADIUS.min(rect.width() * 0.16);
     match game
         .cover
         .as_deref()
         .and_then(|path| images.get(frame.ui.ctx(), path, 480))
     {
-        Some(texture) => w::image_fill(painter, &texture, rect, RADIUS, tint),
+        Some(texture) => w::image_fill(painter, &texture, rect, radius, tint),
         None => {
-            painter.rect_filled(rect, RADIUS, frame.c(TILE));
+            painter.rect_filled(rect, radius, frame.c(TILE));
             // A game that came from the Apps list has no cover: its icon
             // stands in.
             if let crate::model::LaunchSpec::Open { target } = &game.launch
@@ -302,80 +289,29 @@ fn app_tile(painter: &Painter, frame: &Frame<'_>, images: &mut Images, app: &App
 
 /// Height of the strip along the bottom of the panel that says what is
 /// focused and what the keys do.
-pub const FOOTER: f32 = 44.0;
+pub const FOOTER: f32 = 46.0;
 
-/// The tab names in the panel's header, at the right. The current tab sits
-/// on a soft capsule.
-pub fn tabs(painter: &Painter, panel: Rect, alpha: f32, current: Screen, hits: &mut Vec<Hit>) {
-    let y = panel.top() + 36.0;
-    let font = w::font(14.0, Weight::Semibold);
-    let (pad_x, gap) = (11.0, 2.0);
-    let names: Vec<_> = Screen::ALL
-        .iter()
-        .map(|screen| {
-            let ink = if *screen == current { INK } else { MUTED };
-            let galley =
-                painter.layout_no_wrap(screen.title().to_owned(), font.clone(), ink.gamma_multiply(alpha));
-            (*screen, galley)
-        })
-        .collect();
-    let total: f32 = names
-        .iter()
-        .map(|(_, galley)| galley.size().x + pad_x * 2.0)
-        .sum::<f32>()
-        + gap * names.len().saturating_sub(1) as f32;
-    // The capsules' padding hangs outside the margin, so the words line up
-    // with the edge of what is below.
-    let mut x = panel.right() - PAD + pad_x - total;
-    for (index, (screen, galley)) in names.into_iter().enumerate() {
-        let size = galley.size();
-        let capsule = Rect::from_min_size(
-            Pos2::new(x, y - 15.0),
-            Vec2::new(size.x + pad_x * 2.0, 30.0),
-        );
-        if screen == current {
-            painter.rect_filled(capsule, 15.0, Color32::from_white_alpha(30).gamma_multiply(alpha));
-        }
-        painter.galley(
-            Pos2::new(x + pad_x, y - size.y / 2.0),
-            galley,
-            INK.gamma_multiply(alpha),
-        );
-        hits.push(Hit {
-            rect: capsule,
-            target: Target::Tab(index),
-        });
-        x = capsule.right() + gap;
-    }
-}
-
-/// The strip along the bottom of the panel. On the left, a message from
-/// the launcher, or else `title` (the name of what is focused). On the
-/// right, what the keys do: `hints` is the keys and their actions, written
-/// as `Key  Action` and separated by a middle dot.
+/// The strip along the bottom of a screen, `strip`, under a hairline. On
+/// the left, a message from the launcher, or else `title`. On the right,
+/// what the keys do: `hints` is the keys and their actions, written as
+/// `Key  Action` and separated by a middle dot.
 pub fn footer(
     painter: &Painter,
-    panel: Rect,
-    radius: f32,
+    strip: Rect,
+    line: Color32,
     alpha: f32,
     title: Option<&str>,
     message: Option<&str>,
     hints: &str,
 ) {
-    let strip = Rect::from_min_max(
-        Pos2::new(panel.left(), panel.bottom() - FOOTER),
-        panel.max,
+    let edge = crate::ui::theme::size::PAD;
+    painter.line_segment(
+        [strip.left_top(), strip.right_top()],
+        Stroke::new(1.0, line.gamma_multiply(alpha)),
     );
-    let corners = eframe::egui::CornerRadius {
-        nw: 0,
-        ne: 0,
-        sw: radius as u8,
-        se: radius as u8,
-    };
-    painter.rect_filled(strip, corners, Color32::from_black_alpha(70).gamma_multiply(alpha));
     let y = strip.center().y;
 
-    let mut right = panel.right() - PAD;
+    let mut right = strip.right() - edge;
     if message.is_none() {
         // Drawn from the right, last hint first.
         for hint in hints.rsplit("\u{b7}").map(str::trim).filter(|hint| !hint.is_empty()) {
@@ -418,167 +354,19 @@ pub fn footer(
     };
     w::text_elided(
         painter,
-        Pos2::new(panel.left() + PAD, y),
-        (right - panel.left() - PAD).max(60.0),
+        Pos2::new(strip.left() + edge, y),
+        (right - strip.left() - edge).max(60.0),
         words,
         w::font(14.0, Weight::Semibold),
         ink.gamma_multiply(alpha),
     );
 }
 
-/// The search field at the top of the Home tab. Returns its rectangle.
-fn search_field(painter: &Painter, frame: &Frame<'_>, query: &str) -> Rect {
-    let rect = Rect::from_min_size(frame.area.min, Vec2::new(frame.area.width(), 40.0));
-    painter.rect_filled(rect, 20.0, frame.c(TILE));
-    let left = Pos2::new(rect.left() + 18.0, rect.center().y);
-    if query.is_empty() {
-        w::text(
-            painter,
-            left,
-            Align2::LEFT_CENTER,
-            "Type to search games and apps",
-            w::font(15.0, Weight::Regular),
-            frame.c(MUTED),
-        );
-    } else {
-        let drawn = w::text(
-            painter,
-            left,
-            Align2::LEFT_CENTER,
-            query,
-            w::font(15.0, Weight::Regular),
-            frame.c(INK),
-        );
-        // A caret after the text.
-        painter.rect_filled(
-            Rect::from_min_size(
-                Pos2::new(drawn.right() + 2.0, rect.center().y - 9.0),
-                Vec2::new(1.5, 18.0),
-            ),
-            0.0,
-            frame.c(INK),
-        );
-    }
-    rect
-}
-
-/// The Home tab: the search field, then either the two rows or the results.
-#[allow(clippy::too_many_arguments)]
-pub fn home(
-    frame: &Frame<'_>,
-    content: &Content,
-    loaded: bool,
-    focus: HomeFocus,
-    query: &str,
-    results: &[Found],
-    result_focus: usize,
-    images: &mut Images,
-    springs: &mut Springs,
-    hits: &mut Vec<Hit>,
-) {
-    let painter = frame.clipped();
-    let field = search_field(&painter, &frame.stage(0), query);
-    if !query.is_empty() {
-        return search_results(
-            &frame.stage(1),
-            &painter,
-            content,
-            field.bottom() + 12.0,
-            results,
-            result_focus,
-            images,
-            springs,
-            hits,
-        );
-    }
-    let left = frame.area.left();
-    let width = frame.area.width();
-    // Where things sit once they have arrived; each section adds its own
-    // rise on top of this while it comes in.
-    let rest = frame.area.top() + 40.0;
-    let rise = |stage: &Frame<'_>| stage.area.top() - frame.area.top();
-
-    // Jump back in.
-    let games = frame.stage(1);
-    let games_label_y = rest + 22.0 + rise(&games);
-    label(
-        &painter,
-        &games,
-        Pos2::new(left, games_label_y),
-        "Jump back in",
-    );
-    let gap = 12.0;
-    let count = crate::content::HOME_GAMES as f32;
-    let cover_w = (width - gap * (count - 1.0)) / count;
-    let cover_h = cover_w * 1.5;
-    // Far enough below the label that the focused cover's frame clears it.
-    let covers_top = games_label_y + 16.0;
-    if content.games.is_empty() && loaded {
-        w::text(
-            &painter,
-            Pos2::new(left, covers_top + cover_h / 2.0),
-            Align2::LEFT_CENTER,
-            "No games found yet. Games installed through Steam appear here.",
-            w::font(14.0, Weight::Regular),
-            games.c(MUTED),
-        );
-    }
-    for (index, game) in content.games.iter().enumerate() {
-        let focused = focus.zone == Zone::Games && index == focus.game;
-        let f = springs.value(
-            w::key("home-game", index),
-            if focused { 1.0 } else { 0.0 },
-            frame.dt,
-        );
-        let base = Rect::from_min_size(
-            Pos2::new(left + index as f32 * (cover_w + gap), covers_top),
-            Vec2::new(cover_w, cover_h),
-        );
-        let rect = w::scaled(base, 1.0 + 0.05 * f);
-        cover(&painter, &games, images, game, rect, w::lerp(0.78, 1.0, f));
-        focus_frame(&painter, &games, rect, f);
-        hits.push(Hit {
-            rect: base,
-            target: Target::Game(index),
-        });
-    }
-
-    // Apps.
-    let apps = frame.stage(2);
-    let apps_label_y = rest + 38.0 + cover_h + 26.0 + rise(&apps);
-    label(&painter, &apps, Pos2::new(left, apps_label_y), "Pinned apps");
-    let columns = crate::content::HOME_APP_COLUMNS;
-    let slots = columns as f32;
-    let tile = (width - gap * (slots - 1.0)) / slots;
-    let tiles_top = apps_label_y + 16.0;
-    for (index, app) in content.apps.iter().enumerate() {
-        let focused = focus.zone == Zone::Apps && index == focus.app;
-        let f = springs.value(
-            w::key("home-app", index),
-            if focused { 1.0 } else { 0.0 },
-            frame.dt,
-        );
-        // The pinned apps wrap onto a second row.
-        let (column, row) = ((index % columns) as f32, (index / columns) as f32);
-        let base = Rect::from_min_size(
-            Pos2::new(left + column * (tile + gap), tiles_top + row * (tile + gap)),
-            Vec2::splat(tile),
-        );
-        let rect = w::scaled(base, 1.0 + 0.06 * f);
-        app_tile(&painter, &apps, images, app, rect);
-        focus_frame(&painter, &apps, rect, f);
-        hits.push(Hit {
-            rect: base,
-            target: Target::App(index),
-        });
-    }
-}
-
 /// How many search results are shown.
 pub const MAX_RESULTS: usize = 7;
 
 #[allow(clippy::too_many_arguments)]
-fn search_results(
+pub(super) fn search_results(
     frame: &Frame<'_>,
     painter: &Painter,
     content: &Content,
@@ -1255,7 +1043,7 @@ mod tests {
     fn content_area_leaves_room_for_the_header_and_the_tabs() {
         let panel = Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 600.0));
         let area = content_area(panel);
-        assert_eq!(area.min, Pos2::new(28.0, 72.0));
-        assert_eq!(area.max, Pos2::new(732.0, 548.0));
+        assert_eq!(area.min, Pos2::new(74.0, 64.0));
+        assert_eq!(area.max, Pos2::new(740.0, 546.0));
     }
 }

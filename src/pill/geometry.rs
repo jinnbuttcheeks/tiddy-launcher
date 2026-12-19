@@ -16,7 +16,7 @@ pub const SLIVER: Vec2 = Vec2::new(72.0, 5.0);
 /// enough for the temperatures and frame rate in small text.
 pub const READOUT: Vec2 = Vec2::new(150.0, 16.0);
 /// Size of the open panel, in points.
-pub const PANEL: Vec2 = Vec2::new(760.0, 600.0);
+pub const PANEL: Vec2 = Vec2::new(860.0, 600.0);
 /// Room left around the open panel, at the sides and below. It is zero: the
 /// window is cut to the panel's exact shape so that the frosted glass behind
 /// it shows only inside the panel, which leaves no room to draw a shadow.
@@ -134,12 +134,12 @@ mod tests {
     #[test]
     fn open_window_is_the_panel_plus_any_room_around_it() {
         let rect = window_rect(display(), true);
-        assert_eq!(rect.min, Pos2::new(900.0 - SHADOW, 0.0));
-        assert_eq!(rect.max, Pos2::new(1660.0 + SHADOW, 600.0 + SHADOW));
+        assert_eq!(rect.min, Pos2::new(850.0 - SHADOW, 0.0));
+        assert_eq!(rect.max, Pos2::new(1710.0 + SHADOW, 600.0 + SHADOW));
         // The card inside it is the panel itself, flush with the top.
         let card = card_rect(rect);
-        assert_eq!(card.min, Pos2::new(900.0, 0.0));
-        assert_eq!(card.max, Pos2::new(1660.0, 600.0));
+        assert_eq!(card.min, Pos2::new(850.0, 0.0));
+        assert_eq!(card.max, Pos2::new(1710.0, 600.0));
         assert_eq!(card.size(), PANEL);
     }
 
@@ -159,8 +159,8 @@ mod tests {
         let window = window_rect(display(), true);
         let half = panel_rect(window, 0.5);
         let (left, top, right, bottom, diameter) = window_shape(half, window, 22.0, 1.0);
-        // Half open: 498 wide, centred in a 760 window, 318 tall.
-        assert_eq!((left, right), (131, 630));
+        // Half open: 548 wide, centred in an 860 window, 318 tall.
+        assert_eq!((left, right), (156, 705));
         assert_eq!(bottom, 319);
         assert_eq!((top, diameter), (-22, 44));
     }
@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(panel_rect(window, 0.0), pill_rect(window));
         assert_eq!(panel_rect(window, 1.0), card_rect(window));
         let half = panel_rect(window, 0.5);
-        assert_eq!(half.size(), Vec2::new(498.0, 318.0));
+        assert_eq!(half.size(), Vec2::new(548.0, 318.0));
         assert_eq!(half.center().x, window.center().x);
         assert_eq!(half.top(), window.top());
         // Out-of-range progress is clamped.

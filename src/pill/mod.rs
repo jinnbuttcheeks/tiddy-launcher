@@ -7,6 +7,7 @@ pub mod ghost;
 pub mod glass;
 pub mod hit;
 pub mod panel;
+pub mod shell;
 pub mod state;
 
 use std::path::PathBuf;
@@ -37,7 +38,7 @@ use panel::{DesktopRow, Found, Frame, HomeFocus, INK, MUTED, Zone};
 use state::{Phase, Shell};
 
 /// Radius of the panel's lower corners when fully open.
-const PANEL_RADIUS: f32 = 26.0;
+const PANEL_RADIUS: f32 = crate::ui::theme::radius::PANEL;
 /// How long the pointer rests on the pill before the panel opens, in seconds.
 const DWELL: f64 = 0.4;
 /// How long the pointer may be off a panel it opened by resting, before
@@ -502,23 +503,13 @@ impl PillApp {
         self.query.clear();
         self.update_results();
         self.start_loading(ctx);
-        // Photograph what is behind the panel for its frosted background.
-        // Tiddy's own window has to be left out of the picture, and Windows
-        // needs a frame or two before that takes effect.
-        // Over a full-screen game the picture is skipped: taking it makes
-        // Windows redraw the screen and copy it, which a game could feel.
-        // The panel is then plain dark.
-        let over_game = self
-            .win
-            .as_ref()
-            .is_some_and(|win| fullscreen::is_full_screen(fullscreen::read(win.raw())));
+        // The looks in use are flat: nothing behind the panel is
+        // photographed or blurred, so opening costs the screen nothing and
+        // is the same over a game as on the desktop.
         self.glass = None;
-        self.glass_wait = (!over_game).then_some(2);
+        self.glass_wait = None;
         self.forget_at = None;
         if let Some(win) = &self.win {
-            if !over_game {
-                win.exclude_from_capture(true);
-            }
             win.set_panel_open(true);
             if take_keyboard {
                 win.take_focus();
@@ -1490,8 +1481,9 @@ impl PillApp {
         let apps = self.content.apps.len();
         let focus = &mut self.home;
         match (focus.zone, nav) {
-            (Zone::Games, Nav::Left) => focus.game = focus.game.saturating_sub(1),
-            (Zone::Games, Nav::Right) => focus.game = (focus.game + 1).min(games.saturating_sub(1)),
+            // The games are a list; the pinned apps are a grid under it.
+            (Zone::Games, Nav::Up) => focus.game = focus.game.saturating_sub(1),
+            (Zone::Games, Nav::Down) if focus.game + 1 < games => focus.game += 1,
             (Zone::Games, Nav::Down) if apps > 0 => focus.zone = Zone::Apps,
             (Zone::Apps, Nav::Left) => focus.app = focus.app.saturating_sub(1),
             (Zone::Apps, Nav::Right) => focus.app = (focus.app + 1).min(apps.saturating_sub(1)),
@@ -1502,7 +1494,10 @@ impl PillApp {
             (Zone::Apps, Nav::Down) if focus.app + content::HOME_APP_COLUMNS < apps => {
                 focus.app += content::HOME_APP_COLUMNS;
             }
-            (Zone::Apps, Nav::Up) if games > 0 => focus.zone = Zone::Games,
+            (Zone::Apps, Nav::Up) if games > 0 => {
+                focus.zone = Zone::Games;
+                focus.game = games - 1;
+            }
             _ => {}
         }
     }
@@ -1770,8 +1765,8 @@ impl PillApp {
         let steps = (self.wheel / WHEEL_STEP).trunc();
         self.wheel -= steps * WHEEL_STEP;
         let nav = match (self.browse.screen, steps > 0.0) {
-            (Screen::Home, true) => Nav::Right,
-            (Screen::Home, false) => Nav::Left,
+            (Screen::Home, true) => Nav::Down,
+            (Screen::Home, false) => Nav::Up,
             (_, true) => Nav::Down,
             (_, false) => Nav::Up,
         };
@@ -1865,6 +1860,7 @@ impl PillApp {
         // rest, and beside the clock under the pointer. A thread reads them
         // and asks for a frame only when the line has changed.
         let line = self.stats.lock().ok().and_then(|line| line.clone());
+        let stats_text = line.clone();
         let rest = if line.is_some() {
             geometry::READOUT
         } else {
@@ -1889,9 +1885,15 @@ impl PillApp {
             },
             _ => None,
         };
-        if let Some(average) = focused_cover.and_then(|path| self.images.average(path)) {
-            let tint = panel::ambient(average);
-            self.tint = [tint.r(), tint.g(), tint.b()];
+        // The focused game lends the interface its colour; without one the
+        // look's own accent is used.
+        let theme = self.settings.look.theme();
+        let lent = match focused_cover {
+            Some(path) => self.images.average(path).map(crate::ui::theme::accent_from),
+            None => Some(theme.accent),
+        };
+        if let Some(lent) = lent {
+            self.tint = [lent.r(), lent.g(), lent.b()];
         }
         let mut channel = |name: &str, target: u8| {
             self.springs
@@ -1913,7 +1915,8 @@ impl PillApp {
             painter,
             panel_rect,
             radius,
-            tint,
+            theme.ground,
+            theme.line,
             progress,
             self.glass.as_ref().map(|texture| (texture, card)),
         );
@@ -1978,14 +1981,17 @@ impl PillApp {
         } else {
             pill.center()
         };
-        let open_spot = Pos2::new(panel_rect.left() + 76.0, panel_rect.top() + 36.0);
+        let open_spot = Pos2::new(
+            panel_rect.right() - crate::ui::theme::size::PAD - 34.0,
+            panel_rect.top() + crate::ui::theme::size::HEADER / 2.0,
+        );
         let spot = pill_centre + (open_spot - pill_centre) * progress;
         if shown > 0.5 {
             painter.text(
                 spot,
                 Align2::CENTER_CENTER,
                 clock.time_text(),
-                widgets::font(widgets::lerp(15.0, 24.0, progress), Weight::Semibold),
+                widgets::font(widgets::lerp(15.0, 13.5, progress), Weight::Semibold),
                 INK.gamma_multiply((shown - 0.5) * 2.0),
             );
         }
@@ -1997,17 +2003,20 @@ impl PillApp {
         // the panel is large enough to hold them.
         let enter = ((progress - 0.45) / 0.55).clamp(0.0, 1.0);
         let alpha = widgets::ease_out(enter);
-        // The date follows the clock; the tabs have the right of the header.
-        painter.text(
-            Pos2::new(panel_rect.left() + 138.0, panel_rect.top() + 37.0),
-            Align2::LEFT_CENTER,
-            clock.date_text(),
-            widgets::font(13.0, Weight::Regular),
-            MUTED.gamma_multiply(alpha),
-        );
         if alpha <= 0.0 {
             return;
         }
+        // The search line, with the readings and the date before the clock.
+        shell::header(
+            painter,
+            card,
+            &theme,
+            alpha,
+            &self.query,
+            self.browse.screen == Screen::Home,
+            stats_text.as_deref(),
+            &clock.date_text(),
+        );
         let icon_cache = self.data_dir.join("cache");
         // Lay out against the full-size panel so nothing shifts as it grows.
         // A tab that has just been switched to fades in and rises a little.
@@ -2021,14 +2030,23 @@ impl PillApp {
             icon_cache: &icon_cache,
         };
         match self.browse.screen {
-            Screen::Home => panel::home(
+            Screen::Home => shell::home(
                 &frame,
-                &self.content,
-                self.loaded,
-                self.home,
-                &self.query,
-                &self.results,
-                self.result_focus,
+                &shell::HomeView {
+                    theme: &theme,
+                    accent: tint,
+                    panel: card,
+                    content: &self.content,
+                    loaded: self.loaded,
+                    focus: self.home,
+                    query: &self.query,
+                    results: &self.results,
+                    result_focus: self.result_focus,
+                    now: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |since| since.as_secs()),
+                    pad: self.pad_last,
+                },
                 &mut self.images,
                 &mut self.springs,
                 &mut self.hits,
@@ -2083,23 +2101,32 @@ impl PillApp {
             ),
         }
         let (note, is_message) = self.note(now);
-        panel::tabs(ui.painter(), card, alpha, self.browse.screen, &mut self.hits);
-        // The Home tab's tiles carry no names, so the footer names the one
-        // in focus.
+        shell::rail(ui.painter(), card, &theme, alpha, self.browse.screen, &mut self.hits);
+        // The footer runs under the screen's own area: beside the rail, and
+        // on Home (unless searching) beside the pane.
+        let beside_pane = self.browse.screen == Screen::Home && self.query.is_empty();
+        let strip = Rect::from_min_max(
+            Pos2::new(
+                card.left() + crate::ui::theme::size::RAIL,
+                card.bottom() - panel::FOOTER,
+            ),
+            Pos2::new(
+                if beside_pane { shell::pane_rect(card).left() } else { card.right() },
+                card.bottom(),
+            ),
+        );
+        // On Home the pane names what is in focus; an app's name is said
+        // here as well, since its tile is only an icon.
         let title = match (self.browse.screen, self.home.zone) {
-            (Screen::Home, _) if !self.query.is_empty() => None,
-            (Screen::Home, Zone::Games) => {
-                self.content.games.get(self.home.game).map(|game| game.name.clone())
-            }
-            (Screen::Home, Zone::Apps) => {
+            (Screen::Home, Zone::Apps) if self.query.is_empty() => {
                 self.content.apps.get(self.home.app).map(|app| app.name.clone())
             }
             _ => None,
         };
         panel::footer(
             ui.painter(),
-            card,
-            PANEL_RADIUS,
+            strip,
+            theme.line,
             alpha,
             title.as_deref(),
             is_message.then_some(note.as_str()),

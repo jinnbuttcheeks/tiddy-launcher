@@ -11,7 +11,7 @@ pub const HOME_GAMES: usize = 6;
 /// Apps shown on the Home tab, not counting Files.
 pub const HOME_APPS: usize = 15;
 /// How many app tiles fit across the Home tab.
-pub const HOME_APP_COLUMNS: usize = 8;
+pub const HOME_APP_COLUMNS: usize = 10;
 /// Id of the fixed Files entry.
 pub const FILES_ID: &str = "files";
 
