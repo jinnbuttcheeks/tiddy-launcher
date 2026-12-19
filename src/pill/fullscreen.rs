@@ -43,6 +43,21 @@ pub fn should_hide(foreground: Foreground) -> bool {
     !foreground.is_shell_or_self && foreground.exclusive
 }
 
+/// The owner's choice to have the pill out of the way over every
+/// full-screen program, not only those it cannot be shown over.
+static HIDE_OVER_GAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets whether the pill hides over borderless full-screen programs too.
+pub fn set_hide_over_games(hide: bool) {
+    HIDE_OVER_GAMES.store(hide, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the pill should be hidden for `foreground`, given the owner's
+/// choice about borderless programs.
+pub fn hides(foreground: Foreground, over_games: bool) -> bool {
+    should_hide(foreground) || (over_games && is_full_screen(foreground))
+}
+
 /// Whether a full-screen program is in front, exclusive or borderless.
 ///
 /// The desktop covers the whole display too, so it never counts, and neither
@@ -160,7 +175,8 @@ pub fn watch(win: crate::win::Win) {
             // The taskbar's guard windows step aside for a full-screen
             // program, whether or not the panel happens to be open.
             crate::taskbar::set_full_screen_in_front(is_full_screen(foreground));
-            let hide = !win.panel_open() && should_hide(foreground);
+            let over_games = HIDE_OVER_GAMES.load(std::sync::atomic::Ordering::Relaxed);
+            let hide = !win.panel_open() && hides(foreground, over_games);
             if hide && !win.is_hidden() {
                 win.hide();
             } else if !hide && win.is_hidden() {
@@ -236,6 +252,15 @@ mod tests {
             is_shell_or_self: true,
             ..exclusive
         }));
+    }
+
+    #[test]
+    fn the_owner_can_have_it_hide_over_borderless_games_too() {
+        let borderless = foreground(true, true, false);
+        assert!(!hides(borderless, false));
+        assert!(hides(borderless, true));
+        // An ordinary window never hides it, whatever the choice.
+        assert!(!hides(foreground(false, false, false), true));
     }
 
     #[test]

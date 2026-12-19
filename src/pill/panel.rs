@@ -512,6 +512,7 @@ pub fn library(
     games: &[Game],
     hidden: &[Game],
     pins: &[String],
+    small: bool,
     state: &mut GridState,
     images: &mut Images,
     springs: &mut Springs,
@@ -531,7 +532,11 @@ pub fn library(
         &line,
     );
 
-    let cover_size = Vec2::new(106.0, 159.0);
+    // Six covers across, or eight of the small ones, whatever the width.
+    let across = if small { 8.0 } else { 6.0 };
+    let gap = if small { 10.0 } else { 14.0 };
+    let width = ((frame.area.width() - gap * (across - 1.0)) / across).floor();
+    let cover_size = Vec2::new(width, (width * 1.5).round());
     let label_h = 26.0;
     let len = library_len(games, hidden);
     let (grid, scroll) = prepare_grid(
@@ -540,7 +545,7 @@ pub fn library(
         state,
         len,
         Vec2::new(cover_size.x, cover_size.y + label_h),
-        Vec2::new(13.6, 8.0),
+        Vec2::new(gap, 8.0),
         springs,
         "library-scroll",
     );
@@ -796,8 +801,14 @@ pub fn desktop(
     hits: &mut Vec<Hit>,
 ) {
     let painter = frame.ui.painter();
-    let size = Vec2::new(480.0, 48.0);
-    let mut bottom = frame.area.top();
+    // One column while the rows fit down the screen; two when they do not.
+    let step = 54.0;
+    let fit = (((frame.area.height() - 34.0) / step).floor() as usize).max(1);
+    let two = rows.len() > fit;
+    let size = Vec2::new(
+        if two { (frame.area.width() - 12.0) / 2.0 } else { 480.0 },
+        step - 6.0,
+    );
     for (index, row) in rows.iter().enumerate() {
         let focused = index == focus;
         let f = springs.value(
@@ -807,12 +818,11 @@ pub fn desktop(
         );
         let rect = Rect::from_min_size(
             Pos2::new(
-                frame.area.left(),
-                frame.area.top() + 8.0 + index as f32 * (size.y + 6.0),
+                frame.area.left() + (index / fit) as f32 * (size.x + 12.0),
+                frame.area.top() + 8.0 + (index % fit) as f32 * step,
             ),
             size,
         );
-        bottom = rect.bottom();
         painter.rect_filled(
             rect,
             ROW_RADIUS,
@@ -848,7 +858,10 @@ pub fn desktop(
     }
     w::text(
         painter,
-        Pos2::new(frame.area.left(), bottom + 30.0),
+        Pos2::new(
+            frame.area.left(),
+            frame.area.top() + 8.0 + rows.len().min(fit) as f32 * step + 16.0,
+        ),
         Align2::LEFT_CENTER,
         summary,
         w::font(14.0, Weight::Regular),

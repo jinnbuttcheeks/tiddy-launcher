@@ -99,6 +99,12 @@ enum DesktopAction {
     HoverOpen,
     /// Settings: temperatures and frame rate on the pill during a game.
     Readings,
+    /// Settings: the Library by name, or with the games played last first.
+    LibraryOrder,
+    /// Settings: the Library's covers large or small.
+    CoverSize,
+    /// Settings: out of the way over every full-screen program.
+    HideOverGames,
 }
 
 /// The choices for how long the pointer rests on the pill before the
@@ -242,6 +248,8 @@ pub struct PillApp {
     tint: [u8; 3],
     /// Which row of the Desktop tab has the focus.
     desktop_focus: DesktopAction,
+    /// Set when a change needs the library read from disk again.
+    reload: bool,
     /// The control in focus on the Settings screen.
     settings_focus: DesktopAction,
     /// What the Desktop tab says about the icons, or why it cannot tidy.
@@ -282,6 +290,7 @@ impl PillApp {
             pad::spawn(win.clone(), tx.clone(), settings.chord_hold_ms);
             pad_input = Some(rx);
             pad_test = launch.control.is_some().then_some(tx);
+            fullscreen::set_hide_over_games(settings.hide_over_games);
             fullscreen::watch(win.clone());
         }
         let monitor_shared = ghost::Current::default();
@@ -349,6 +358,7 @@ impl PillApp {
             shape: (0, 0, 0, 0, 0),
             tint: [70, 70, 70],
             desktop_focus: DesktopAction::Tidy,
+            reload: false,
             settings_focus: DesktopAction::Look,
             desktop_summary: String::new(),
             starts_at_sign_in: false,
@@ -1082,10 +1092,28 @@ impl PillApp {
                 DesktopAction::Animation,
                 choice("Animation", self.settings.animation.title()),
             ),
-            (DesktopAction::HoverOpen, choice("Open when the pointer rests", hover)),
+            (DesktopAction::HoverOpen, choice("Open on hover", hover)),
             (
                 DesktopAction::Readings,
-                switch("Temperatures and frame rate in games", self.settings.show_readings),
+                switch("Readings in games", self.settings.show_readings),
+            ),
+            (
+                DesktopAction::HideOverGames,
+                switch("Hide over games", self.settings.hide_over_games),
+            ),
+            (
+                DesktopAction::LibraryOrder,
+                choice(
+                    "Library order",
+                    if self.settings.library_recent_first { "Played last" } else { "By name" },
+                ),
+            ),
+            (
+                DesktopAction::CoverSize,
+                choice(
+                    "Library covers",
+                    if self.settings.small_covers { "Small" } else { "Large" },
+                ),
             ),
             (
                 DesktopAction::StartAtSignIn,
@@ -1238,6 +1266,21 @@ impl PillApp {
             }
             DesktopAction::Readings => {
                 self.settings.show_readings = !self.settings.show_readings;
+                self.save_settings();
+            }
+            DesktopAction::HideOverGames => {
+                self.settings.hide_over_games = !self.settings.hide_over_games;
+                self.save_settings();
+                fullscreen::set_hide_over_games(self.settings.hide_over_games);
+            }
+            DesktopAction::LibraryOrder => {
+                self.settings.library_recent_first = !self.settings.library_recent_first;
+                self.save_settings();
+                // The Library is read again with the new order.
+                self.reload = true;
+            }
+            DesktopAction::CoverSize => {
+                self.settings.small_covers = !self.settings.small_covers;
                 self.save_settings();
             }
             DesktopAction::SteamAdmin => {
@@ -2172,6 +2215,7 @@ impl PillApp {
                 &self.content.all_games,
                 &self.content.hidden_games,
                 &self.content.game_pins,
+                self.settings.small_covers,
                 &mut self.browse.library,
                 &mut self.images,
                 &mut self.springs,
@@ -2489,6 +2533,9 @@ impl eframe::App for PillApp {
         }
         if self.frames < 5 {
             ctx.request_repaint();
+        }
+        if std::mem::take(&mut self.reload) {
+            self.start_loading(&ctx);
         }
         self.finish_loading();
         self.look_for_artwork(&ctx);

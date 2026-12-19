@@ -32,6 +32,20 @@ pub struct Content {
     pub game_pins: Vec<String>,
 }
 
+/// `games` with the ones played last first, most recent at the front, and
+/// the never-played after them in the order they came in.
+pub fn recent_first(
+    games: Vec<Game>,
+    launches: &std::collections::HashMap<String, u64>,
+) -> Vec<Game> {
+    let played = library::recent(&games, launches, games.len());
+    let rest: Vec<Game> = games
+        .into_iter()
+        .filter(|game| !played.iter().any(|done| done.id == game.id))
+        .collect();
+    played.into_iter().chain(rest).collect()
+}
+
 /// Reads the library and the apps. Slow enough to run on a background thread.
 pub fn load(data_dir: &Path, settings: &Settings) -> Content {
     let steam_root = steam::steam_root();
@@ -113,6 +127,9 @@ pub fn load(data_dir: &Path, settings: &Settings) -> Content {
     games.truncate(HOME_GAMES);
     if games.is_empty() {
         games = all_games.iter().take(HOME_GAMES).cloned().collect();
+    }
+    if settings.library_recent_first {
+        all_games = recent_first(all_games, &record.game_launches);
     }
 
     // Every app with its pin and count filled in: pinned first, in pin

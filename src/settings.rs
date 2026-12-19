@@ -41,6 +41,14 @@ pub struct Settings {
     pub hover_open_ms: Option<u32>,
     /// Show the temperatures and frame rate on the pill during a game.
     pub show_readings: bool,
+    /// List the Library with the games played last first, then the rest by
+    /// name. Off lists every game by name.
+    pub library_recent_first: bool,
+    /// Draw the Library's covers smaller, eight across in place of six.
+    pub small_covers: bool,
+    /// Hide the pill whenever a full-screen program is in front, borderless
+    /// ones included. The hotkey and the controller still bring it up.
+    pub hide_over_games: bool,
     /// Keep Steam running with administrator rights while Tiddy has them,
     /// so Steam can pass a controller to games that need those rights. Off
     /// unless the owner turns it on: everything Steam starts then has
@@ -131,6 +139,9 @@ impl Default for Settings {
             look: crate::ui::theme::Look::Dark,
             hover_open_ms: Some(400),
             show_readings: true,
+            library_recent_first: false,
+            small_covers: false,
+            hide_over_games: false,
             baseline_processes: 221,
             owner_apps: [
                 "claude.exe",
