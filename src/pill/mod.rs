@@ -105,6 +105,11 @@ enum DesktopAction {
     CoverSize,
     /// Settings: out of the way over every full-screen program.
     HideOverGames,
+    /// Settings: one of the readings, shown or not.
+    ShowGpuTemp,
+    ShowCpuTemp,
+    ShowGpuLoad,
+    ShowFps,
 }
 
 /// The choices for how long the pointer rests on the pill before the
@@ -278,6 +283,7 @@ impl PillApp {
         cc.egui_ctx.set_fonts(fonts::definitions());
         let data_dir = store::data_dir();
         let settings: Settings = store::load(&data_dir, "settings.json");
+        crate::afterburner::set_shown(settings.readings);
 
         let (toggle_tx, toggles) = channel();
         let win = Win::new(cc).map(|win| win.with_home_requests(toggle_tx));
@@ -1127,6 +1133,22 @@ impl PillApp {
                 switch("Readings in games", self.settings.show_readings),
             ),
             (
+                DesktopAction::ShowGpuTemp,
+                switch("   GPU temperature", self.settings.readings.gpu_temp),
+            ),
+            (
+                DesktopAction::ShowCpuTemp,
+                switch("   CPU temperature", self.settings.readings.cpu_temp),
+            ),
+            (
+                DesktopAction::ShowGpuLoad,
+                switch("   GPU load", self.settings.readings.gpu_load),
+            ),
+            (
+                DesktopAction::ShowFps,
+                switch("   Frame rate", self.settings.readings.fps),
+            ),
+            (
                 DesktopAction::HideOverGames,
                 switch("Hide over games", self.settings.hide_over_games),
             ),
@@ -1295,6 +1317,21 @@ impl PillApp {
             }
             DesktopAction::Readings => {
                 self.settings.show_readings = !self.settings.show_readings;
+                self.save_settings();
+            }
+            DesktopAction::ShowGpuTemp
+            | DesktopAction::ShowCpuTemp
+            | DesktopAction::ShowGpuLoad
+            | DesktopAction::ShowFps => {
+                let shown = &mut self.settings.readings;
+                let which = match action {
+                    DesktopAction::ShowGpuTemp => &mut shown.gpu_temp,
+                    DesktopAction::ShowCpuTemp => &mut shown.cpu_temp,
+                    DesktopAction::ShowGpuLoad => &mut shown.gpu_load,
+                    _ => &mut shown.fps,
+                };
+                *which = !*which;
+                crate::afterburner::set_shown(self.settings.readings);
                 self.save_settings();
             }
             DesktopAction::HideOverGames => {

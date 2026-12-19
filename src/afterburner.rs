@@ -15,6 +15,56 @@ pub struct Stats {
     pub cpu_temp: Option<f32>,
     /// Frames a second of the game in front. Zero when no game is drawing.
     pub fps: Option<f32>,
+    /// How busy the graphics card is, in percent.
+    pub gpu_load: Option<f32>,
+}
+
+/// Which readings the owner wants on the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Shown {
+    pub gpu_temp: bool,
+    pub cpu_temp: bool,
+    pub gpu_load: bool,
+    pub fps: bool,
+}
+
+impl Default for Shown {
+    fn default() -> Self {
+        Self {
+            gpu_temp: true,
+            cpu_temp: true,
+            gpu_load: false,
+            fps: true,
+        }
+    }
+}
+
+impl Shown {
+    fn bits(self) -> u8 {
+        u8::from(self.gpu_temp)
+            | u8::from(self.cpu_temp) << 1
+            | u8::from(self.gpu_load) << 2
+            | u8::from(self.fps) << 3
+    }
+
+    fn from_bits(bits: u8) -> Self {
+        Self {
+            gpu_temp: bits & 1 != 0,
+            cpu_temp: bits & 2 != 0,
+            gpu_load: bits & 4 != 0,
+            fps: bits & 8 != 0,
+        }
+    }
+}
+
+/// The owner's choice of readings, shared with the thread that reads them.
+/// It starts as the default choice: both temperatures and the frame rate.
+static SHOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0b1011);
+
+/// Sets which readings the bar shows. Takes effect at the next reading.
+pub fn set_shown(shown: Shown) {
+    SHOWN.store(shown.bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
 impl Stats {
@@ -27,11 +77,21 @@ impl Stats {
     /// The readings as a short line, such as `64° · 66° · 144 fps`: the
     /// graphics card, the processor, the frame rate.
     pub fn line(&self) -> String {
+        self.line_of(Shown::default())
+    }
+
+    /// The readings the owner chose, as a short line, always in the same
+    /// order: the graphics card's temperature, the processor's, the
+    /// graphics card's load, the frame rate.
+    pub fn line_of(&self, shown: Shown) -> String {
         let degrees = |value: Option<f32>| value.map(|value| format!("{value:.0}\u{b0}"));
         [
-            degrees(self.gpu_temp),
-            degrees(self.cpu_temp),
-            self.fps.map(|fps| format!("{fps:.0} fps")),
+            degrees(self.gpu_temp).filter(|_| shown.gpu_temp),
+            degrees(self.cpu_temp).filter(|_| shown.cpu_temp),
+            self.gpu_load
+                .map(|load| format!("{load:.0}%"))
+                .filter(|_| shown.gpu_load),
+            self.fps.map(|fps| format!("{fps:.0} fps")).filter(|_| shown.fps),
         ]
         .into_iter()
         .flatten()
@@ -84,6 +144,7 @@ pub fn parse(block: &[u8]) -> Option<Stats> {
             "GPU temperature" | "GPU1 temperature" => &mut stats.gpu_temp,
             "CPU temperature" => &mut stats.cpu_temp,
             "Framerate" => &mut stats.fps,
+            "GPU usage" | "GPU1 usage" => &mut stats.gpu_load,
             _ => continue,
         };
         if slot.is_none() {
@@ -144,7 +205,10 @@ pub fn watch(changed: impl Fn() + Send + 'static) -> Line {
         loop {
             let now = read()
                 .filter(Stats::in_game)
-                .map(|stats| stats.line())
+                .map(|stats| {
+                    let shown = SHOWN.load(std::sync::atomic::Ordering::Relaxed);
+                    stats.line_of(Shown::from_bits(shown))
+                })
                 .filter(|line| !line.is_empty());
             let in_game = now.is_some();
             if let Ok(mut shown) = shared.lock()
@@ -195,6 +259,37 @@ mod tests {
         assert_eq!(stats.fps, Some(143.6));
         assert!(stats.in_game());
         assert_eq!(stats.line(), "64\u{b0} \u{b7} 66\u{b0} \u{b7} 144 fps");
+    }
+
+    #[test]
+    fn the_owner_chooses_which_readings_show_and_the_order_stays() {
+        let stats = parse(&block(&[
+            ("GPU1 temperature", 64.0),
+            ("GPU1 usage", 97.6),
+            ("CPU temperature", 66.0),
+            ("Framerate", 144.0),
+        ]))
+        .unwrap();
+        let all = Shown {
+            gpu_load: true,
+            ..Shown::default()
+        };
+        assert_eq!(
+            stats.line_of(all),
+            "64\u{b0} \u{b7} 66\u{b0} \u{b7} 98% \u{b7} 144 fps"
+        );
+        let only_fps = Shown {
+            gpu_temp: false,
+            cpu_temp: false,
+            gpu_load: false,
+            fps: true,
+        };
+        assert_eq!(stats.line_of(only_fps), "144 fps");
+        // The frame rate still says a game is running when it is not shown.
+        assert!(stats.in_game());
+        // The choice survives being packed for the reading thread.
+        assert_eq!(Shown::from_bits(all.bits()), all);
+        assert_eq!(Shown::default().bits(), 0b1011);
     }
 
     #[test]

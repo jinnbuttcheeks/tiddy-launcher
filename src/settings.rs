@@ -41,6 +41,8 @@ pub struct Settings {
     pub hover_open_ms: Option<u32>,
     /// Show the temperatures and frame rate on the pill during a game.
     pub show_readings: bool,
+    /// Which of the readings are shown.
+    pub readings: crate::afterburner::Shown,
     /// List the Library with the games played last first, then the rest by
     /// name. Off lists every game by name.
     pub library_recent_first: bool,
@@ -139,6 +141,7 @@ impl Default for Settings {
             look: crate::ui::theme::Look::Dark,
             hover_open_ms: Some(400),
             show_readings: true,
+            readings: crate::afterburner::Shown::default(),
             library_recent_first: false,
             small_covers: false,
             hide_over_games: false,
