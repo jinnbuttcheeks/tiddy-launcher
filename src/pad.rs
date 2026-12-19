@@ -1,0 +1,516 @@
+//! Controller input through XInput.
+//!
+//! One background thread polls up to four controllers. While the launcher is
+//! in front it turns the stick, D-pad and buttons into navigation. At all
+//! times it watches for the Home chord (View + Menu held), which brings the
+//! launcher to the front from inside a game or another app.
+
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+use crate::win::Win;
+
+/// A step or action from a controller (or the keyboard).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nav {
+    Up,
+    Down,
+    Left,
+    Right,
+    /// A: open the focused item.
+    Accept,
+    /// B: go back.
+    Back,
+    /// Y: search.
+    Search,
+    /// Menu: options for the focused item.
+    Menu,
+    /// X: hide the focused item, or show it again.
+    Hide,
+    /// Left stick click: move the focused item between Apps and Library.
+    Move,
+    /// Right stick click: change the focused game's cover.
+    Cover,
+    /// Left bumper: previous section.
+    Prev,
+    /// Right bumper: next section.
+    Next,
+}
+
+pub const DPAD_UP: u16 = 0x0001;
+pub const DPAD_DOWN: u16 = 0x0002;
+pub const DPAD_LEFT: u16 = 0x0004;
+pub const DPAD_RIGHT: u16 = 0x0008;
+/// The Menu button (called Start on older controllers).
+pub const MENU: u16 = 0x0010;
+/// The View button (called Back on older controllers).
+pub const VIEW: u16 = 0x0020;
+pub const LEFT_BUMPER: u16 = 0x0100;
+pub const RIGHT_BUMPER: u16 = 0x0200;
+pub const A: u16 = 0x1000;
+pub const B: u16 = 0x2000;
+pub const Y: u16 = 0x8000;
+pub const X: u16 = 0x4000;
+/// Pressing the left stick in.
+pub const LEFT_STICK: u16 = 0x0040;
+pub const RIGHT_STICK: u16 = 0x0080;
+
+/// View + Menu together: the Home chord.
+pub const CHORD: u16 = VIEW | MENU;
+
+/// How far the stick must be pushed (out of 32767) to count as a direction.
+const STICK_THRESHOLD: i32 = 16384;
+/// Milliseconds a direction is held before it starts repeating.
+const REPEAT_DELAY_MS: u64 = 400;
+/// Milliseconds between repeats after that.
+const REPEAT_EVERY_MS: u64 = 120;
+
+/// Detects the Home chord being held for long enough.
+#[derive(Debug, Clone)]
+pub struct ChordTracker {
+    hold_ms: u64,
+    held_since: Option<u64>,
+    fired: bool,
+}
+
+impl ChordTracker {
+    pub fn new(hold_ms: u64) -> Self {
+        Self {
+            hold_ms,
+            held_since: None,
+            fired: false,
+        }
+    }
+
+    /// Feeds one reading. Returns true once per completed hold: the chord
+    /// must be released before it can fire again. A disconnect or an early
+    /// release starts the hold over.
+    pub fn update(&mut self, connected: bool, buttons: u16, now_ms: u64) -> bool {
+        if !connected || buttons & CHORD != CHORD {
+            self.held_since = None;
+            self.fired = false;
+            return false;
+        }
+        let since = *self.held_since.get_or_insert(now_ms);
+        if !self.fired && now_ms.saturating_sub(since) >= self.hold_ms {
+            self.fired = true;
+            return true;
+        }
+        false
+    }
+}
+
+/// Turns a held direction into steps: one at once, one after a pause, then a
+/// steady run.
+#[derive(Debug, Clone, Default)]
+pub struct NavRepeat {
+    held: Option<Nav>,
+    next_at: u64,
+}
+
+impl NavRepeat {
+    /// Feeds the direction currently held, if any. Returns a step to take now.
+    pub fn update(&mut self, direction: Option<Nav>, now_ms: u64) -> Option<Nav> {
+        let Some(direction) = direction else {
+            self.held = None;
+            return None;
+        };
+        if self.held != Some(direction) {
+            self.held = Some(direction);
+            self.next_at = now_ms + REPEAT_DELAY_MS;
+            return Some(direction);
+        }
+        if now_ms >= self.next_at {
+            self.next_at = now_ms + REPEAT_EVERY_MS;
+            return Some(direction);
+        }
+        None
+    }
+}
+
+/// The direction held on the D-pad or the left stick. The D-pad wins; on the
+/// stick, the axis pushed further wins.
+pub fn direction(buttons: u16, stick_x: i16, stick_y: i16) -> Option<Nav> {
+    if buttons & DPAD_UP != 0 {
+        return Some(Nav::Up);
+    }
+    if buttons & DPAD_DOWN != 0 {
+        return Some(Nav::Down);
+    }
+    if buttons & DPAD_LEFT != 0 {
+        return Some(Nav::Left);
+    }
+    if buttons & DPAD_RIGHT != 0 {
+        return Some(Nav::Right);
+    }
+    let (x, y) = (i32::from(stick_x), i32::from(stick_y));
+    if x.abs().max(y.abs()) < STICK_THRESHOLD {
+        return None;
+    }
+    Some(if x.abs() >= y.abs() {
+        if x > 0 { Nav::Right } else { Nav::Left }
+    } else if y > 0 {
+        // XInput reports up as positive.
+        Nav::Up
+    } else {
+        Nav::Down
+    })
+}
+
+/// The actions for buttons that went down between two readings. Holding a
+/// button produces nothing more. Menu is ignored while View is held, so the
+/// Home chord does not also open a menu.
+pub fn map_buttons(previous: u16, now: u16) -> Vec<Nav> {
+    let pressed = now & !previous;
+    let mut actions = Vec::new();
+    for (bit, nav) in [
+        (A, Nav::Accept),
+        (B, Nav::Back),
+        (Y, Nav::Search),
+        (X, Nav::Hide),
+        (LEFT_STICK, Nav::Move),
+        (RIGHT_STICK, Nav::Cover),
+        (LEFT_BUMPER, Nav::Prev),
+        (RIGHT_BUMPER, Nav::Next),
+    ] {
+        if pressed & bit != 0 {
+            actions.push(nav);
+        }
+    }
+    if pressed & MENU != 0 && now & VIEW == 0 {
+        actions.push(Nav::Menu);
+    }
+    actions
+}
+
+/// One controller's reading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reading {
+    pub connected: bool,
+    pub buttons: u16,
+    pub stick_x: i16,
+    pub stick_y: i16,
+}
+
+/// Everything remembered about one controller between readings.
+#[derive(Debug, Clone)]
+pub struct PadState {
+    previous_buttons: u16,
+    repeat: NavRepeat,
+    chord: ChordTracker,
+    /// True until the first reading after connecting, so buttons already held
+    /// when the launcher gains the focus do not act.
+    fresh: bool,
+}
+
+/// What one reading asks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// Steps and actions for the launcher. Empty unless it is in front.
+    pub navigation: Vec<Nav>,
+    /// True when the Home chord completed.
+    pub home: bool,
+}
+
+impl PadState {
+    pub fn new(hold_ms: u64) -> Self {
+        Self {
+            previous_buttons: 0,
+            repeat: NavRepeat::default(),
+            chord: ChordTracker::new(hold_ms),
+            fresh: true,
+        }
+    }
+
+    /// Feeds one reading. `in_front` says whether the launcher has the focus;
+    /// navigation is produced only then, but the chord is always watched.
+    pub fn update(&mut self, reading: Reading, in_front: bool, now_ms: u64) -> Outcome {
+        let home = self
+            .chord
+            .update(reading.connected, reading.buttons, now_ms);
+        let mut navigation = Vec::new();
+        if !reading.connected || !in_front {
+            // Forget held state so nothing fires the moment the launcher
+            // comes to the front with a button still down.
+            self.fresh = true;
+            self.repeat = NavRepeat::default();
+        } else if self.fresh {
+            self.fresh = false;
+            // Treat whatever is held right now as already handled.
+            let held = direction(reading.buttons, reading.stick_x, reading.stick_y);
+            self.repeat.update(held, now_ms);
+        } else {
+            let held = direction(reading.buttons, reading.stick_x, reading.stick_y);
+            navigation.extend(self.repeat.update(held, now_ms));
+            navigation.extend(map_buttons(self.previous_buttons, reading.buttons));
+        }
+        self.previous_buttons = reading.buttons;
+        Outcome { navigation, home }
+    }
+}
+
+/// Reads controller `index` (0 to 3).
+pub fn read(index: u32) -> Reading {
+    use windows::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+
+    let mut state = XINPUT_STATE::default();
+    // SAFETY: `state` is a valid, writable XINPUT_STATE.
+    let status = unsafe { XInputGetState(index, &mut state) };
+    if status != 0 {
+        return Reading::default();
+    }
+    Reading {
+        connected: true,
+        buttons: state.Gamepad.wButtons.0,
+        stick_x: state.Gamepad.sThumbLX,
+        stick_y: state.Gamepad.sThumbLY,
+    }
+}
+
+/// How often controllers are read while the launcher is in front.
+const POLL_FRONT: Duration = Duration::from_millis(16);
+/// How often they are read otherwise, when only the Home chord matters.
+const POLL_BACK: Duration = Duration::from_millis(100);
+/// How often an empty controller slot is checked again. Asking Windows about
+/// a slot with nothing in it is slow, so it is not done on every poll.
+const RECHECK_EMPTY_MS: u64 = 3000;
+/// How long the thread sleeps while no controller is connected: a quarter
+/// of the recheck period, since the four slots are checked in turn.
+const POLL_NONE: Duration = Duration::from_millis(RECHECK_EMPTY_MS / 4);
+
+/// Starts the polling thread. Navigation goes to `navigation` while the
+/// launcher is in front; the Home chord brings it to the front from anywhere.
+pub fn spawn(win: Win, navigation: Sender<Nav>, hold_ms: u64) {
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let mut pads: Vec<PadState> = (0..4).map(|_| PadState::new(hold_ms)).collect();
+        let mut connected = [false; 4];
+        // The slots are checked one after another, not all at once, so the
+        // slow checks of empty slots never land together.
+        let mut check_empty_at = [0, 1, 2, 3].map(|slot| slot * RECHECK_EMPTY_MS / 4);
+        loop {
+            let now_ms = started.elapsed().as_millis() as u64;
+            let in_front = win.is_in_front();
+            let mut woke = false;
+            for (index, pad) in pads.iter_mut().enumerate() {
+                if !connected[index] && now_ms < check_empty_at[index] {
+                    continue;
+                }
+                let reading = read(index as u32);
+                connected[index] = reading.connected;
+                if !reading.connected {
+                    check_empty_at[index] = now_ms + RECHECK_EMPTY_MS;
+                }
+                let outcome = pad.update(reading, in_front, now_ms);
+                for nav in outcome.navigation {
+                    if navigation.send(nav).is_err() {
+                        // The interface has gone away.
+                        return;
+                    }
+                    woke = true;
+                }
+                if outcome.home {
+                    win.come_home();
+                }
+            }
+            if woke {
+                win.request_repaint();
+            }
+            std::thread::sleep(if !connected.contains(&true) {
+                POLL_NONE
+            } else if in_front {
+                POLL_FRONT
+            } else {
+                POLL_BACK
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(buttons: u16) -> Reading {
+        Reading {
+            connected: true,
+            buttons,
+            stick_x: 0,
+            stick_y: 0,
+        }
+    }
+
+    #[test]
+    fn chord_fires_after_full_hold() {
+        let mut chord = ChordTracker::new(1000);
+        assert!(!chord.update(true, 0x0030, 0));
+        assert!(!chord.update(true, 0x0030, 999));
+        assert!(chord.update(true, 0x0030, 1000));
+    }
+
+    #[test]
+    fn chord_fires_only_once_per_hold() {
+        let mut chord = ChordTracker::new(1000);
+        chord.update(true, 0x0030, 0);
+        assert!(chord.update(true, 0x0030, 1000));
+        assert!(!chord.update(true, 0x0030, 1500));
+        assert!(!chord.update(true, 0x0030, 5000));
+    }
+
+    #[test]
+    fn chord_fires_again_after_release() {
+        let mut chord = ChordTracker::new(1000);
+        chord.update(true, 0x0030, 0);
+        assert!(chord.update(true, 0x0030, 1000));
+        assert!(!chord.update(true, 0, 1100));
+        assert!(!chord.update(true, 0x0030, 1200));
+        assert!(chord.update(true, 0x0030, 2200));
+    }
+
+    #[test]
+    fn chord_early_release_does_not_fire() {
+        let mut chord = ChordTracker::new(1000);
+        chord.update(true, 0x0030, 0);
+        assert!(!chord.update(true, 0, 900));
+        assert!(!chord.update(true, 0x0030, 950));
+        assert!(!chord.update(true, 0x0030, 1500));
+    }
+
+    #[test]
+    fn chord_disconnect_resets_hold() {
+        let mut chord = ChordTracker::new(1000);
+        assert!(!chord.update(true, 0x0030, 0));
+        assert!(!chord.update(false, 0, 500));
+        assert!(!chord.update(true, 0x0030, 600));
+        assert!(!chord.update(true, 0x0030, 1100));
+        assert!(chord.update(true, 0x0030, 1600));
+    }
+
+    #[test]
+    fn chord_counts_with_extra_buttons_but_not_with_one_of_two() {
+        let mut chord = ChordTracker::new(1000);
+        chord.update(true, CHORD | A, 0);
+        assert!(chord.update(true, CHORD | A, 1000));
+        let mut half = ChordTracker::new(1000);
+        half.update(true, VIEW, 0);
+        assert!(!half.update(true, VIEW, 5000));
+        let mut other_half = ChordTracker::new(1000);
+        other_half.update(true, MENU, 0);
+        assert!(!other_half.update(true, MENU, 5000));
+    }
+
+    #[test]
+    fn repeat_steps_at_once_then_after_a_pause_then_steadily() {
+        let mut repeat = NavRepeat::default();
+        assert_eq!(repeat.update(Some(Nav::Left), 0), Some(Nav::Left));
+        assert_eq!(repeat.update(Some(Nav::Left), 200), None);
+        assert_eq!(repeat.update(Some(Nav::Left), 400), Some(Nav::Left));
+        assert_eq!(repeat.update(Some(Nav::Left), 500), None);
+        assert_eq!(repeat.update(Some(Nav::Left), 520), Some(Nav::Left));
+        assert_eq!(repeat.update(Some(Nav::Left), 640), Some(Nav::Left));
+    }
+
+    #[test]
+    fn repeat_restarts_on_release_or_a_new_direction() {
+        let mut repeat = NavRepeat::default();
+        repeat.update(Some(Nav::Left), 0);
+        assert_eq!(repeat.update(None, 50), None);
+        assert_eq!(repeat.update(Some(Nav::Left), 60), Some(Nav::Left));
+        assert_eq!(repeat.update(Some(Nav::Down), 70), Some(Nav::Down));
+        assert_eq!(repeat.update(Some(Nav::Down), 100), None);
+    }
+
+    #[test]
+    fn direction_reads_dpad_and_stick() {
+        assert_eq!(direction(DPAD_LEFT, 0, 0), Some(Nav::Left));
+        assert_eq!(direction(DPAD_UP, 32767, 0), Some(Nav::Up));
+        assert_eq!(direction(0, 30000, 5000), Some(Nav::Right));
+        assert_eq!(direction(0, -30000, 5000), Some(Nav::Left));
+        assert_eq!(direction(0, 4000, 30000), Some(Nav::Up));
+        assert_eq!(direction(0, 4000, -32768), Some(Nav::Down));
+    }
+
+    #[test]
+    fn direction_ignores_a_stick_near_the_centre() {
+        assert_eq!(direction(0, 0, 0), None);
+        assert_eq!(direction(0, 16000, -16000), None);
+        assert_eq!(direction(A | B, 100, 100), None);
+    }
+
+    #[test]
+    fn buttons_act_once_when_pressed() {
+        assert_eq!(map_buttons(0, A), [Nav::Accept]);
+        assert_eq!(map_buttons(A, A), []);
+        assert_eq!(map_buttons(A, 0), []);
+        assert_eq!(map_buttons(0, B), [Nav::Back]);
+        assert_eq!(map_buttons(0, Y), [Nav::Search]);
+        assert_eq!(map_buttons(0, LEFT_BUMPER), [Nav::Prev]);
+        assert_eq!(map_buttons(0, RIGHT_BUMPER), [Nav::Next]);
+        assert_eq!(map_buttons(0, MENU), [Nav::Menu]);
+    }
+
+    #[test]
+    fn menu_is_ignored_while_view_is_held() {
+        assert_eq!(map_buttons(VIEW, VIEW | MENU), []);
+        assert_eq!(map_buttons(0, VIEW | MENU), []);
+    }
+
+    #[test]
+    fn pad_navigates_only_while_the_launcher_is_in_front() {
+        let mut pad = PadState::new(1000);
+        // The first reading in front only records what is already held.
+        assert_eq!(pad.update(held(0), true, 0), Outcome::default());
+        assert_eq!(pad.update(held(A), true, 16).navigation, [Nav::Accept]);
+        assert_eq!(pad.update(held(0), true, 32).navigation, []);
+        // Behind another window, nothing navigates.
+        assert_eq!(pad.update(held(A), false, 48).navigation, []);
+        assert_eq!(pad.update(held(DPAD_LEFT), false, 64).navigation, []);
+    }
+
+    #[test]
+    fn a_button_held_while_coming_to_the_front_does_not_act() {
+        let mut pad = PadState::new(1000);
+        pad.update(held(A | DPAD_RIGHT), false, 0);
+        // Coming to the front with A and right still held: nothing happens.
+        assert_eq!(pad.update(held(A | DPAD_RIGHT), true, 16).navigation, []);
+        assert_eq!(pad.update(held(A | DPAD_RIGHT), true, 32).navigation, []);
+        // Releasing and pressing again works normally.
+        assert_eq!(pad.update(held(0), true, 48).navigation, []);
+        assert_eq!(pad.update(held(A), true, 64).navigation, [Nav::Accept]);
+    }
+
+    #[test]
+    fn pad_reports_the_home_chord_even_behind_another_window() {
+        let mut pad = PadState::new(1000);
+        assert!(!pad.update(held(CHORD), false, 0).home);
+        let outcome = pad.update(held(CHORD), false, 1000);
+        assert!(outcome.home);
+        assert_eq!(outcome.navigation, []);
+    }
+
+    #[test]
+    fn pad_disconnecting_mid_hold_resets_the_chord() {
+        let mut pad = PadState::new(1000);
+        pad.update(held(CHORD), true, 0);
+        pad.update(Reading::default(), true, 500);
+        assert!(!pad.update(held(CHORD), true, 600).home);
+        assert!(!pad.update(held(CHORD), true, 1100).home);
+        assert!(pad.update(held(CHORD), true, 1600).home);
+    }
+
+    #[test]
+    fn pad_stick_steps_and_repeats() {
+        let mut pad = PadState::new(1000);
+        pad.update(held(0), true, 0);
+        let right = Reading {
+            connected: true,
+            buttons: 0,
+            stick_x: 32767,
+            stick_y: 0,
+        };
+        assert_eq!(pad.update(right, true, 16).navigation, [Nav::Right]);
+        assert_eq!(pad.update(right, true, 200).navigation, []);
+        assert_eq!(pad.update(right, true, 416).navigation, [Nav::Right]);
+        assert_eq!(pad.update(right, true, 536).navigation, [Nav::Right]);
+    }
+}

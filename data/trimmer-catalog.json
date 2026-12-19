@@ -1,0 +1,458 @@
+{
+  "about": "Everything Tiddy's boot-time trimmer knows about. The trimmer never changes anything that is not listed here, and refuses any entry that matches the protected list. Each item's `target` says how it is detected, applied and reverted, by kind. `startup`: an app in a Run list or a shortcut in a Startup folder; present when the entry or shortcut exists; its state is the 12-byte value of the same name under Explorer\\StartupApproved (bit 0 of the first byte set means off, a missing value means on); apply sets that bit and the time, leaving the entry itself in place; revert writes back the recorded bytes or deletes the value. `packaged`: a Store app's startup task; its state is the State number under the app's SystemAppData key (2 on, 0 or 1 off); apply writes 1; revert writes back the recorded number. `service`: a Windows service; its state is its start type and delayed flag; apply changes Automatic to Manual, or sets Disabled where the entry says `disable` because Windows starts the service on a trigger; revert restores the recorded start type. `setting`: a Windows feature's documented setting or policy, one number in the registry; it is off when the number equals the entry's `off`, and on at any other number or with no value; apply writes that number; revert writes back the recorded number or removes the value. `task`: a scheduled task; its state is whether it is enabled; apply disables it; revert restores the recorded setting. Services, tasks, and machine-wide startup entries and settings are changed by the elevated helper; the rest need no admin rights. Safe items are offered after review; Deep items are opt-in one at a time and are never ticked for the owner. Every item here was read on Windows 11 build 26300 on 2026-12-13; the ones whose saving reads \"already off on this PC\" were found off and are listed so the owner can see them.",
+  "protected": [
+    "securityhealth", "windefend", "defender", "mdcoresvc", "wscsvc", "webthreatdef",
+    "=mpssvc", "=bfe",
+    "=dhcp", "=dnscache", "=wlansvc", "=wcmsvc", "=nsi", "=iphlpsvc", "=nlasvc", "=netprofm",
+    "=lanmanworkstation", "=lanmanserver", "=ikeext", "=tcpip", "vpn", "proton",
+    "audiosrv", "audioendpointbuilder", "rtkaud", "realtek", "amdnoisesuppression",
+    "amd", "atiesrxx", "startcn", "startdvr", "radeon",
+    "gameinput", "xboxservice", "gamingservices",
+    "tailscale", "claude", "coworkvm", "wslservice", "qwen", "apollo", "sunshine",
+    "stream deck", "streamdeck", "elgato", "volume controller",
+    "msiafterburner", "afterburner", "rtss", "rivatuner",
+    "rustyfiles", "tiddy"
+  ],
+  "items": [
+    {
+      "id": "startup.lghub",
+      "tier": "safe",
+      "name": "Logitech G HUB at sign-in",
+      "what": "Logitech's mouse and keyboard software, started in the tray at every sign-in.",
+      "if_off": "G HUB waits until you open it. Until then the mouse and keyboard use the settings stored on the device; per-game profiles and G HUB lighting are not active.",
+      "saves": "2 processes, about 325 MB",
+      "recommended": false,
+      "target": { "kind": "startup", "hive": "user", "list": "run", "name": "LGHUB" }
+    },
+    {
+      "id": "service.lghub-updater",
+      "tier": "safe",
+      "name": "Logitech G HUB updater service",
+      "what": "A service that checks for G HUB updates. It runs from boot whether or not G HUB is open.",
+      "if_off": "It starts only when G HUB asks for it, so updates are checked while G HUB is open.",
+      "saves": "1 process, about 76 MB",
+      "recommended": true,
+      "target": { "kind": "service", "name": "LGHUBUpdaterService" }
+    },
+    {
+      "id": "service.edge-update",
+      "tier": "safe",
+      "name": "Microsoft Edge update service",
+      "what": "Starts shortly after every boot to check for Edge updates.",
+      "if_off": "Edge still updates itself while Edge is open; nothing checks at boot.",
+      "saves": "one service start after each boot; Edge's updater was still seen running after a reboot, started by its own scheduled task",
+      "recommended": true,
+      "target": { "kind": "service", "name": "edgeupdate" }
+    },
+    {
+      "id": "service.apple-mobile-device",
+      "tier": "safe",
+      "name": "Apple Mobile Device service",
+      "what": "Lets iTunes talk to an iPhone or iPad over USB. It runs from boot.",
+      "if_off": "iTunes does not see an iPhone or iPad over USB until this is turned back on here.",
+      "saves": "1 process, about 16 MB",
+      "recommended": false,
+      "target": { "kind": "service", "name": "Apple Mobile Device Service" }
+    },
+    {
+      "id": "task.device-census-user",
+      "tier": "safe",
+      "name": "Device census at sign-in",
+      "what": "A Windows task that sends Microsoft a summary of this PC's hardware at every sign-in.",
+      "if_off": "The summary is not sent at sign-in. Nothing you use depends on it.",
+      "saves": "one process run at each sign-in",
+      "recommended": true,
+      "target": { "kind": "task", "path": "\\Microsoft\\Windows\\Device Information\\Device User" }
+    },
+    {
+      "id": "task.device-census",
+      "tier": "safe",
+      "name": "Device census, daily",
+      "what": "The same hardware summary, sent to Microsoft once a day.",
+      "if_off": "The daily summary is not sent. Nothing you use depends on it.",
+      "saves": "one process run each day",
+      "recommended": true,
+      "target": { "kind": "task", "path": "\\Microsoft\\Windows\\Device Information\\Device" }
+    },
+    {
+      "id": "setting.cross-device-resume",
+      "tier": "safe",
+      "name": "Resume from your phone",
+      "what": "Windows' Resume feature, which offers to continue on this PC what you were doing in an app on your phone. It keeps a process running.",
+      "if_off": "Windows no longer offers to continue phone apps on this PC. Same switch as Settings, Apps, Resume.",
+      "saves": "nothing measured: its process, CrossDeviceResume.exe, still ran after a reboot with this off",
+      "recommended": true,
+      "target": { "kind": "setting", "hive": "user", "key": "Software\\Microsoft\\Windows\\CurrentVersion\\CrossDeviceResume\\Configuration", "value": "IsResumeAllowed", "off": 0 }
+    },
+    {
+      "id": "setting.visual-studio-telemetry",
+      "tier": "safe",
+      "name": "Visual Studio usage reporting",
+      "what": "Visual Studio's experience improvement program. Every time something is compiled it starts a helper, VCTIP.EXE, that stays for a while and reports usage to Microsoft.",
+      "if_off": "Visual Studio and its compiler send no usage reports. Building and debugging work the same. Same switch as Help, Privacy, Visual Studio Experience Improvement Program.",
+      "saves": "1 process, about 59 MB, after each build",
+      "recommended": true,
+      "target": { "kind": "setting", "hive": "machine", "key": "SOFTWARE\\WOW6432Node\\Microsoft\\VSCommon\\18.0\\SQM", "value": "OptIn", "off": 0 }
+    },
+    {
+      "id": "task.visual-studio-background-download",
+      "tier": "safe",
+      "name": "Visual Studio update download",
+      "what": "A task that downloads Visual Studio updates in the background, whether or not Visual Studio is open.",
+      "if_off": "Visual Studio updates are downloaded when you open the Visual Studio Installer and ask for them.",
+      "saves": "background downloads and one process run a day",
+      "recommended": true,
+      "target": { "kind": "task", "path": "\\Microsoft\\VisualStudio\\Updates\\BackgroundDownload" }
+    },
+    {
+      "id": "task.work-folders-logon",
+      "tier": "safe",
+      "name": "Work Folders sync at sign-in",
+      "what": "Starts a sync of Work Folders, a way for companies to sync files with an office server, at every sign-in. Work Folders is not set up on this PC.",
+      "if_off": "Nothing, unless Work Folders is set up one day; then it would not sync at sign-in.",
+      "saves": "one task run at each sign-in",
+      "recommended": true,
+      "target": { "kind": "task", "path": "\\Microsoft\\Windows\\Work Folders\\Work Folders Logon Synchronization" }
+    },
+    {
+      "id": "task.work-folders-maintenance",
+      "tier": "safe",
+      "name": "Work Folders maintenance",
+      "what": "Upkeep for Work Folders, run at every sign-in. Work Folders is not set up on this PC.",
+      "if_off": "Nothing, unless Work Folders is set up one day.",
+      "saves": "one task run at each sign-in",
+      "recommended": true,
+      "target": { "kind": "task", "path": "\\Microsoft\\Windows\\Work Folders\\Work Folders Maintenance Work" }
+    },
+    {
+      "id": "task.tips-content",
+      "tier": "safe",
+      "name": "Download of tips and promotions",
+      "what": "A task that fetches the tips and promotions Windows shows in notifications. Showing them is already off on this PC, but the task still runs several times a day.",
+      "if_off": "Windows fetches no tips or promotions.",
+      "saves": "a few task runs a day",
+      "recommended": true,
+      "target": { "kind": "task", "path": "\\SoftLanding\\S-1-5-21-1909575174-1856133231-862385850-1001\\SoftLandingCreativeManagementTask" }
+    },
+    {
+      "id": "task.disk-footprint-diagnostics",
+      "tier": "safe",
+      "name": "Disk usage diagnostics",
+      "what": "A task that takes a summary of what fills the disk, for Microsoft's diagnostics.",
+      "if_off": "The summary is not taken. Storage settings and Storage Sense work the same.",
+      "saves": "one process run during idle time",
+      "recommended": true,
+      "target": { "kind": "task", "path": "\\Microsoft\\Windows\\DiskFootprint\\Diagnostics" }
+    },
+    {
+      "id": "task.power-grid-forecast",
+      "tier": "safe",
+      "name": "Power grid forecast",
+      "what": "A task that fetches a forecast of how clean the electricity grid is, at boot and daily, so Windows Update can pick a greener time to install.",
+      "if_off": "Windows Update no longer times its installs by the grid forecast. Updates themselves are not affected.",
+      "saves": "one task run at each boot and one a day",
+      "recommended": true,
+      "target": { "kind": "task", "path": "\\Microsoft\\Windows\\Sustainability\\PowerGridForecastTask" }
+    },
+    {
+      "id": "task.error-report-upload",
+      "tier": "deep",
+      "name": "Upload of crash reports",
+      "what": "A Windows task that uploads waiting crash reports to Microsoft at boot and from time to time.",
+      "if_off": "Crash reports are no longer sent to Microsoft. Windows still records crashes on this PC.",
+      "saves": "one process run at each boot",
+      "recommended": false,
+      "target": { "kind": "task", "path": "\\Microsoft\\Windows\\Windows Error Reporting\\QueueReporting" }
+    },
+    {
+      "id": "service.sysmain",
+      "tier": "deep",
+      "name": "SysMain (app preloading)",
+      "what": "Watches which apps you use and loads them into memory ahead of time. Used to be called Superfetch.",
+      "if_off": "Apps you open often may start a little slower the first time after a boot. On an SSD the difference is small.",
+      "saves": "background disk and memory activity; no whole process",
+      "recommended": false,
+      "target": { "kind": "service", "name": "SysMain" }
+    },
+    {
+      "id": "service.link-tracking",
+      "tier": "deep",
+      "name": "Link tracking",
+      "what": "Keeps shortcuts pointing at a file after the file is moved or renamed on an NTFS drive.",
+      "if_off": "A shortcut whose file was moved or renamed stops working and has to be fixed by hand.",
+      "saves": "background activity; no whole process",
+      "recommended": false,
+      "target": { "kind": "service", "name": "TrkWks" }
+    },
+    {
+      "id": "service.scanner",
+      "tier": "deep",
+      "name": "Scanner and camera service",
+      "what": "Windows Image Acquisition, which scanners and some cameras need. It runs from boot.",
+      "if_off": "The service no longer runs from boot. Windows may still start it when a scanner is used; if scanning from the HP OfficeJet stops working, turn this back on here.",
+      "saves": "1 process",
+      "recommended": false,
+      "target": { "kind": "service", "name": "StiSvc" }
+    },
+    {
+      "id": "service.print-spooler",
+      "tier": "deep",
+      "name": "Print Spooler",
+      "what": "The service every printer goes through. It runs from boot.",
+      "if_off": "Nothing can print, including the HP OfficeJet and Print to PDF, until this is turned back on here.",
+      "saves": "1 process, about 29 MB",
+      "recommended": false,
+      "target": { "kind": "service", "name": "Spooler" }
+    },
+    {
+      "id": "service.search-index",
+      "tier": "deep",
+      "name": "Windows Search indexing",
+      "what": "Builds the index that the Start menu and File Explorer search use to find files quickly.",
+      "if_off": "Start menu and File Explorer searches for files get slow or come back incomplete, and searching inside files stops. Tiddy's own search is not affected.",
+      "saves": "2 processes, about 70 MB, and background disk activity",
+      "recommended": false,
+      "target": { "kind": "service", "name": "WSearch", "disable": true }
+    },
+    {
+      "id": "service.connected-devices",
+      "tier": "deep",
+      "name": "Connected Devices Platform",
+      "what": "Links this PC with your other devices: Nearby sharing, Phone Link and resuming from your phone.",
+      "if_off": "Nearby sharing, Phone Link and resume from your phone stop. On some Windows builds Night light and the Bluetooth page of Settings also stop working until this is turned back on here.",
+      "saves": "background activity; no whole process",
+      "recommended": false,
+      "target": { "kind": "service", "name": "CDPSvc", "disable": true }
+    },
+    {
+      "id": "service.bluetooth",
+      "tier": "deep",
+      "name": "Bluetooth support",
+      "what": "The service all Bluetooth devices connect through. This PC has a MediaTek Bluetooth adapter.",
+      "if_off": "Every Bluetooth device stops working. Controllers, headsets, mice and keyboards connected over Bluetooth cannot connect or pair until this is turned back on here. Wired and USB-dongle devices are not affected.",
+      "saves": "background activity; no whole process",
+      "recommended": false,
+      "target": { "kind": "service", "name": "bthserv", "disable": true }
+    },
+    {
+      "id": "service.update-orchestrator",
+      "tier": "deep",
+      "name": "Windows Update checking by itself",
+      "what": "The service that makes Windows Update check for, download and install updates in the background.",
+      "if_off": "Windows stops checking for updates by itself, so security fixes stop arriving until you open Windows Update or turn this back on here. This PC runs an Insider build, which expires if it is never updated. On this PC Windows still started the service after a reboot with this off, so it only delays the checks.",
+      "saves": "background update checks and downloads; no whole process",
+      "recommended": false,
+      "target": { "kind": "service", "name": "UsoSvc" }
+    },
+    {
+      "id": "task.store-update-scan",
+      "tier": "deep",
+      "name": "Store apps updating by themselves",
+      "what": "A task that checks the Microsoft Store for app updates several times a day and installs them.",
+      "if_off": "Store apps, which include Claude, Windows Terminal and the Xbox app, stop updating by themselves. You update them from the Store's Downloads page.",
+      "saves": "background checks and downloads; no whole process",
+      "recommended": false,
+      "target": { "kind": "task", "path": "\\Microsoft\\Windows\\InstallService\\ScanForUpdates" }
+    },
+    {
+      "id": "startup.discord",
+      "tier": "safe",
+      "name": "Discord at sign-in",
+      "what": "Discord, started at every sign-in.",
+      "if_off": "Discord starts when you open it.",
+      "saves": "6 processes, about 1.3 GB",
+      "recommended": true,
+      "target": { "kind": "startup", "hive": "user", "list": "run", "name": "Discord" }
+    },
+    {
+      "id": "startup.steam",
+      "tier": "safe",
+      "name": "Steam at sign-in",
+      "what": "Steam, started in the tray at every sign-in.",
+      "if_off": "Steam starts when you open it or start a Steam game.",
+      "saves": "10 processes, about 1.2 GB",
+      "recommended": true,
+      "target": { "kind": "startup", "hive": "user", "list": "run", "name": "Steam" }
+    },
+    {
+      "id": "startup.roblox",
+      "tier": "safe",
+      "name": "Roblox at sign-in",
+      "what": "The Roblox player, started in the tray at every sign-in.",
+      "if_off": "Roblox starts when you open a Roblox game.",
+      "saves": "1 process",
+      "recommended": true,
+      "target": { "kind": "startup", "hive": "user", "list": "run", "name": "RobloxPlayerBeta" }
+    },
+    {
+      "id": "startup.curseforge",
+      "tier": "safe",
+      "name": "CurseForge at sign-in",
+      "what": "The CurseForge mod manager, started minimised at every sign-in.",
+      "if_off": "CurseForge starts when you open it.",
+      "saves": "several processes",
+      "recommended": true,
+      "target": { "kind": "startup", "hive": "user", "list": "run", "name": "com.overwolf.curseforge" }
+    },
+    {
+      "id": "startup.itunes-helper",
+      "tier": "safe",
+      "name": "iTunes helper at sign-in",
+      "what": "Watches for an iPhone being plugged in so that iTunes can open by itself.",
+      "if_off": "iTunes does not open by itself when an iPhone is plugged in.",
+      "saves": "1 process",
+      "recommended": true,
+      "target": { "kind": "startup", "hive": "machine", "list": "run", "name": "iTunesHelper" }
+    },
+    {
+      "id": "startup.deskpins",
+      "tier": "safe",
+      "name": "DeskPins at sign-in",
+      "what": "DeskPins, the tool that pins a window on top, started at every sign-in.",
+      "if_off": "DeskPins starts when you open it.",
+      "saves": "1 process",
+      "recommended": true,
+      "target": { "kind": "startup", "hive": "user", "list": "startup_folder", "name": "DeskPins.lnk" }
+    },
+    {
+      "id": "setting.game-bar-capture",
+      "tier": "safe",
+      "name": "Game Bar capture and background recording",
+      "what": "Xbox Game Bar's recording of games, including the background recording that keeps the last moments of play.",
+      "if_off": "Game Bar cannot record clips or take screenshots. Other recorders, such as AMD's, are not affected.",
+      "saves": "already off on this PC",
+      "recommended": true,
+      "target": { "kind": "setting", "hive": "user", "key": "Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR", "value": "AppCaptureEnabled", "off": 0 }
+    },
+    {
+      "id": "setting.game-dvr",
+      "tier": "safe",
+      "name": "Game DVR",
+      "what": "The Windows recording hook that Game Bar loads into games.",
+      "if_off": "Games start without the recording hook. Game Bar recording does not work.",
+      "saves": "already off on this PC",
+      "recommended": true,
+      "target": { "kind": "setting", "hive": "user", "key": "System\\GameConfigStore", "value": "GameDVR_Enabled", "off": 0 }
+    },
+    {
+      "id": "setting.copilot",
+      "tier": "safe",
+      "name": "Windows Copilot",
+      "what": "The Copilot assistant built into Windows.",
+      "if_off": "Copilot does not open from the taskbar or its shortcut.",
+      "saves": "already off on this PC",
+      "recommended": true,
+      "target": { "kind": "setting", "hive": "user", "key": "Software\\Policies\\Microsoft\\Windows\\WindowsCopilot", "value": "TurnOffWindowsCopilot", "off": 1 }
+    },
+    {
+      "id": "setting.recall",
+      "tier": "safe",
+      "name": "Recall snapshots",
+      "what": "Windows Recall, which saves pictures of the screen to search later.",
+      "if_off": "Windows saves no snapshots of the screen.",
+      "saves": "already off on this PC",
+      "recommended": true,
+      "target": { "kind": "setting", "hive": "machine", "key": "SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI", "value": "DisableAIDataAnalysis", "off": 1 }
+    },
+    {
+      "id": "setting.tips",
+      "tier": "safe",
+      "name": "Windows tips",
+      "what": "Tips and tricks that Windows shows as notifications.",
+      "if_off": "Windows shows no tips.",
+      "saves": "already off on this PC",
+      "recommended": true,
+      "target": { "kind": "setting", "hive": "user", "key": "Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager", "value": "SubscribedContent-338389Enabled", "off": 0 }
+    },
+    {
+      "id": "setting.start-suggestions",
+      "tier": "safe",
+      "name": "Suggested apps in Start",
+      "what": "App suggestions that Windows puts in the Start menu.",
+      "if_off": "The Start menu shows no suggested apps.",
+      "saves": "already off on this PC",
+      "recommended": true,
+      "target": { "kind": "setting", "hive": "user", "key": "Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager", "value": "SystemPaneSuggestionsEnabled", "off": 0 }
+    },
+    {
+      "id": "setting.silent-app-installs",
+      "tier": "safe",
+      "name": "Promoted apps installed by Windows",
+      "what": "Windows installing promoted Store apps by itself.",
+      "if_off": "Windows installs no apps you did not ask for.",
+      "saves": "already off on this PC",
+      "recommended": true,
+      "target": { "kind": "setting", "hive": "user", "key": "Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager", "value": "SilentInstalledAppsEnabled", "off": 0 }
+    },
+    {
+      "id": "setting.background-apps",
+      "tier": "safe",
+      "name": "Store apps running in the background",
+      "what": "Permission for Store apps to run when they are not open.",
+      "if_off": "Store apps do nothing in the background; their live tiles and notifications may arrive late.",
+      "saves": "already off on this PC",
+      "recommended": true,
+      "target": { "kind": "setting", "hive": "user", "key": "Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications", "value": "GlobalUserDisabled", "off": 1 }
+    },
+    {
+      "id": "setting.web-search",
+      "tier": "safe",
+      "name": "Web results in Start search",
+      "what": "Bing results mixed into the Start menu's search.",
+      "if_off": "Start search shows only what is on this PC.",
+      "saves": "already off on this PC",
+      "recommended": true,
+      "target": { "kind": "setting", "hive": "user", "key": "Software\\Microsoft\\Windows\\CurrentVersion\\Search", "value": "BingSearchEnabled", "off": 0 }
+    },
+    {
+      "id": "setting.telemetry",
+      "tier": "safe",
+      "name": "Diagnostic data level",
+      "what": "How much diagnostic data Windows sends to Microsoft.",
+      "if_off": "Windows sends the least it can. On Windows Home that is the required level.",
+      "saves": "already off on this PC",
+      "recommended": true,
+      "target": { "kind": "setting", "hive": "machine", "key": "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\DataCollection", "value": "AllowTelemetry", "off": 0 }
+    },
+    {
+      "id": "service.telemetry",
+      "tier": "safe",
+      "name": "Telemetry service",
+      "what": "Connected User Experiences and Telemetry, the service that collects and sends diagnostic data.",
+      "if_off": "No diagnostic data is collected by this service. Nothing you use depends on it.",
+      "saves": "already off on this PC",
+      "recommended": true,
+      "target": { "kind": "service", "name": "DiagTrack", "disable": true }
+    },
+    {
+      "id": "setting.delivery-optimization",
+      "tier": "deep",
+      "name": "Update sharing with other PCs",
+      "what": "Delivery Optimization, which downloads Windows updates from other PCs and uploads them to others.",
+      "if_off": "Updates come only from Microsoft and nothing is uploaded to other PCs. Downloads may be slower.",
+      "saves": "already off on this PC",
+      "recommended": false,
+      "target": { "kind": "setting", "hive": "machine", "key": "SOFTWARE\\Policies\\Microsoft\\Windows\\DeliveryOptimization", "value": "DODownloadMode", "off": 0 }
+    },
+    {
+      "id": "service.geolocation",
+      "tier": "deep",
+      "name": "Geolocation service",
+      "what": "Tells apps where this PC is.",
+      "if_off": "No app can get this PC's location: weather and maps apps ask for a city instead, and automatic time zone does not work.",
+      "saves": "already off on this PC",
+      "recommended": false,
+      "target": { "kind": "service", "name": "lfsvc", "disable": true }
+    },
+    {
+      "id": "service.maps",
+      "tier": "deep",
+      "name": "Downloaded maps manager",
+      "what": "Keeps offline maps up to date for the Maps app.",
+      "if_off": "Offline maps are not updated until the Maps app asks.",
+      "saves": "already off on this PC",
+      "recommended": false,
+      "target": { "kind": "service", "name": "MapsBroker" }
+    }
+  ]
+}

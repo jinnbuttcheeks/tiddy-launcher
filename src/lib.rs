@@ -1,0 +1,29 @@
+//! Tiddy: a clock pill at the top of the Windows desktop that opens a
+//! compact launcher panel.
+
+pub mod afterburner;
+pub mod apps;
+pub mod artwork;
+pub mod autostart;
+pub mod clock;
+pub mod content;
+pub mod desktop;
+pub mod hotkeys;
+pub mod images;
+pub mod launch;
+pub mod library;
+pub mod model;
+pub mod monitors;
+pub mod pad;
+pub mod pill;
+pub mod power;
+pub mod rtss;
+pub mod settings;
+pub mod setup;
+pub mod steam;
+pub mod store;
+pub mod taskbar;
+pub mod trimmer;
+pub mod ui;
+pub mod usage;
+pub mod win;

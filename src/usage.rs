@@ -1,0 +1,206 @@
+//! Pins and launch counts, which decide what the home screen shows.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::App;
+use crate::store;
+
+const FILE: &str = "usage.json";
+
+/// What the owner has pinned and how often things were opened.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    /// App ids, in the order they were pinned.
+    pub pins: Vec<String>,
+    /// How many times each app was opened from the launcher.
+    pub app_launches: HashMap<String, u32>,
+    /// Unix time each game was last started from the launcher.
+    pub game_launches: HashMap<String, u64>,
+    /// Game ids kept at the front of Home's row, in the order they were pinned.
+    pub game_pins: Vec<String>,
+}
+
+/// Loads the usage record.
+pub fn load(dir: &Path) -> Usage {
+    store::load(dir, FILE)
+}
+
+/// Counts one opening of app `id`.
+pub fn record_app(dir: &Path, id: &str) {
+    let mut usage = load(dir);
+    *usage.app_launches.entry(id.to_owned()).or_insert(0) += 1;
+    let _ = store::save(dir, FILE, &usage);
+}
+
+/// Records that game `id` was started at `unix_time`.
+pub fn record_game(dir: &Path, id: &str, unix_time: u64) {
+    let mut usage = load(dir);
+    let latest = usage.game_launches.entry(id.to_owned()).or_insert(0);
+    *latest = (*latest).max(unix_time);
+    let _ = store::save(dir, FILE, &usage);
+}
+
+/// Pins or unpins app `id`. Pinning something already pinned keeps its place.
+pub fn set_pin(dir: &Path, id: &str, pinned: bool) {
+    let mut usage = load(dir);
+    let position = usage.pins.iter().position(|pin| pin == id);
+    match (pinned, position) {
+        (true, None) => usage.pins.push(id.to_owned()),
+        (false, Some(index)) => {
+            usage.pins.remove(index);
+        }
+        _ => return,
+    }
+    let _ = store::save(dir, FILE, &usage);
+}
+
+/// Replaces the usage record. Used once to seed pins on first run.
+pub fn save(dir: &Path, usage: &Usage) {
+    let _ = store::save(dir, FILE, usage);
+}
+
+/// True once a usage record has been written.
+pub fn exists(dir: &Path) -> bool {
+    dir.join(FILE).is_file()
+}
+
+/// Pins a game to Home, or takes it off.
+pub fn set_game_pin(dir: &Path, id: &str, pinned: bool) {
+    let mut usage = load(dir);
+    usage.game_pins.retain(|pin| pin != id);
+    if pinned {
+        usage.game_pins.push(id.to_owned());
+    }
+    let _ = store::save(dir, FILE, &usage);
+}
+
+/// Up to `n` apps for the home screen: the apps the owner pinned, in pin
+/// order, and nothing else. Until something is pinned, the most opened
+/// apps stand in. The returned apps carry their `pinned` flag and launch
+/// count.
+pub fn home_apps(apps: &[App], usage: &Usage, n: usize) -> Vec<App> {
+    let with_usage = |app: &App| App {
+        pinned: usage.pins.contains(&app.id),
+        launches: usage.app_launches.get(&app.id).copied().unwrap_or(0),
+        ..app.clone()
+    };
+    let mut home: Vec<App> = usage
+        .pins
+        .iter()
+        .filter_map(|pin| apps.iter().find(|app| &app.id == pin))
+        .map(with_usage)
+        .collect();
+    let mut rest: Vec<App> = apps
+        .iter()
+        .map(with_usage)
+        .filter(|app| !app.pinned && app.launches > 0)
+        .collect();
+    rest.sort_by(|a, b| {
+        b.launches
+            .cmp(&a.launches)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    if home.is_empty() {
+        home = rest;
+    }
+    home.truncate(n);
+    home
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn app(id: &str) -> App {
+        App {
+            id: id.to_owned(),
+            name: id.to_uppercase(),
+            shortcut: PathBuf::from(format!("{id}.lnk")),
+            pinned: false,
+            launches: 0,
+        }
+    }
+
+    fn ids(apps: &[App]) -> Vec<&str> {
+        apps.iter().map(|a| a.id.as_str()).collect()
+    }
+
+    #[test]
+    fn home_apps_are_the_pinned_ones_in_pin_order_and_nothing_else() {
+        let apps = [app("a"), app("b"), app("c"), app("d")];
+        let usage = Usage {
+            pins: vec!["c".into(), "a".into()],
+            app_launches: HashMap::from([("b".into(), 9), ("d".into(), 2)]),
+            ..Usage::default()
+        };
+        let home = home_apps(&apps, &usage, 3);
+        assert_eq!(ids(&home), ["c", "a"]);
+        assert!(home[0].pinned && home[1].pinned);
+        assert_eq!(ids(&home_apps(&apps, &usage, 1)), ["c"]);
+    }
+
+    #[test]
+    fn until_something_is_pinned_the_most_opened_apps_stand_in() {
+        let apps = [app("a"), app("b"), app("c"), app("d")];
+        let usage = Usage {
+            app_launches: HashMap::from([("b".into(), 9), ("d".into(), 2)]),
+            ..Usage::default()
+        };
+        let home = home_apps(&apps, &usage, 3);
+        assert_eq!(ids(&home), ["b", "d"]);
+        assert_eq!(home[0].launches, 9);
+    }
+
+    #[test]
+    fn home_apps_never_repeats_a_pinned_app() {
+        let apps = [app("a"), app("b")];
+        let usage = Usage {
+            pins: vec!["a".into()],
+            app_launches: HashMap::from([("a".into(), 50), ("b".into(), 1)]),
+            ..Usage::default()
+        };
+        assert_eq!(ids(&home_apps(&apps, &usage, 5)), ["a"]);
+    }
+
+    #[test]
+    fn home_apps_skips_pins_for_apps_that_are_gone_and_unopened_apps() {
+        let apps = [app("a"), app("b")];
+        let usage = Usage {
+            pins: vec!["uninstalled".into(), "a".into()],
+            ..Usage::default()
+        };
+        assert_eq!(ids(&home_apps(&apps, &usage, 5)), ["a"]);
+    }
+
+    #[test]
+    fn record_app_increments_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        record_app(dir.path(), "a");
+        record_app(dir.path(), "a");
+        assert_eq!(load(dir.path()).app_launches.get("a"), Some(&2));
+    }
+
+    #[test]
+    fn record_game_keeps_the_latest_time() {
+        let dir = tempfile::tempdir().unwrap();
+        record_game(dir.path(), "steam:570", 100);
+        record_game(dir.path(), "steam:570", 200);
+        assert_eq!(load(dir.path()).game_launches.get("steam:570"), Some(&200));
+    }
+
+    #[test]
+    fn set_pin_adds_once_and_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        set_pin(dir.path(), "a", true);
+        set_pin(dir.path(), "b", true);
+        set_pin(dir.path(), "a", true);
+        assert_eq!(load(dir.path()).pins, ["a", "b"]);
+        set_pin(dir.path(), "a", false);
+        assert_eq!(load(dir.path()).pins, ["b"]);
+    }
+}

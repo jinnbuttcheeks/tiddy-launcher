@@ -1,0 +1,67 @@
+# Security
+
+## Reporting a problem
+
+Please report security problems privately, through **Security → Report a
+vulnerability** on this repository, rather than in a public issue.
+
+## What Tiddy does with its rights
+
+By default Tiddy runs with your ordinary rights, from
+`%LOCALAPPDATA%\Programs\Tiddy`, and starts everything it opens with those
+same rights. It keeps its settings and lists as JSON in
+`%LOCALAPPDATA%\Tiddy`.
+
+**Run as administrator** (Desktop tab) is off unless you turn it on. It is
+for games that will not start without administrator rights. With it on:
+
+- **Tiddy runs from Program Files.** The copy that Windows starts with
+  administrator rights is `%ProgramFiles%\Tiddy\tiddy.exe`, in a folder
+  only administrators can change. The task that starts it is defined from
+  a file in that same folder. Turning the switch on, and each update after,
+  asks for permission once through the usual Windows prompt.
+- **Almost nothing inherits those rights.** Apps, shortcuts, Store apps,
+  the file manager and `steam://` links are started through the Windows
+  desktop, so they get ordinary rights. If that is not possible, they are
+  not started at all.
+- **A game gets administrator rights only if you said so.** The game must
+  ask for them itself (its own manifest, or "Run this program as an
+  administrator" in its Properties), and you must have approved it once in
+  Tiddy. Approved programs are listed in `%ProgramFiles%\Tiddy\allowed.json`,
+  which only a program that already has administrator rights can change.
+  Tiddy's window cannot be clicked or typed into by programs without those
+  rights, so another program cannot give the approval for you.
+- **A shortcut is never opened with administrator rights.** Tiddy starts the
+  program the shortcut points to, by its path, and only if that program is
+  on the approved list.
+
+## What remains your call
+
+These follow from what the features are for. They are listed so the choice
+is an informed one.
+
+- **An approved game is only as safe as its folder.** Games usually live in
+  folders your account can write to. A program running as you could replace
+  an approved game's file, and it would start with administrator rights the
+  next time you open it from Tiddy. Approve only what you need.
+- **Steam as administrator** (Desktop tab, off by default, shown only in
+  administrator mode). Steam cannot pass a controller to a game that has
+  more rights than Steam. With this on, Tiddy keeps Steam running with
+  administrator rights, and then everything Steam starts has them, including
+  anything another program asks Steam to start. Tiddy only does this for a
+  Steam installed under Program Files.
+- **The Optimize helper.** Switching off some services needs administrator
+  rights, which a small helper holds. It accepts only requests for the items
+  in its built-in list, from your own account, and can only set those items
+  to a state the list allows. Its record of original values is kept in your
+  data folder; a program running as you could alter that record and so
+  change what "undo" restores for those items.
+- **Accounts.** Administrator mode assumes the account you sign in with is
+  an administrator. On a PC where you type another account's password at
+  the Windows prompt, do not use it.
+
+## What leaves the PC
+
+Only the titles of games that have no cover, sent to Steam's public shop
+search to find one. Requests and downloads are HTTPS only. Nothing else is
+sent anywhere, and there is no telemetry.

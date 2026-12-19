@@ -1,0 +1,13 @@
+/target
+# Local and private files that must never be committed.
+.env*
+*.log
+/.claude/
+/graphify-out/
+# Working notes and design drafts: they describe one person's PC.
+/HANDOFF.md
+/docs/superpowers/
+/mockups/
+/mockups/assets/
+/.taste-skill/
+/mockups/shots/

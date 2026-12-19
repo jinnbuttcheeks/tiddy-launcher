@@ -1,0 +1,449 @@
+//! Desktop tidy-up: arranging the desktop's icons into groups, and putting
+//! them back.
+//!
+//! Nothing on disk is moved, renamed or deleted. Only icon positions change.
+
+pub mod group;
+pub mod layout;
+pub mod view;
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::store;
+use layout::Cell;
+
+const RECORD: &str = "desktop-layout.json";
+
+/// A position on the desktop, in the desktop view's own pixels.
+pub type Point = (i32, i32);
+
+/// One icon's remembered position.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedIcon {
+    pub key: String,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// The owner's own layout, as it was before Tiddy first arranged the icons.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Record {
+    pub icons: Vec<RecordedIcon>,
+}
+
+/// Something that can report and set icon positions. The real desktop is one;
+/// tests use a fake.
+pub trait IconView {
+    /// Every icon's key and position.
+    fn positions(&self) -> Vec<(String, Point)>;
+    /// Moves the icon with `key`. Returns false if there is no such icon.
+    fn place(&mut self, key: &str, to: Point) -> bool;
+}
+
+/// True when there is a layout to put back.
+pub fn has_record(data_dir: &Path) -> bool {
+    data_dir.join(RECORD).is_file()
+}
+
+/// Moves icons to `targets`. Before the first move it records where every
+/// icon was, unless a record already exists: the record always holds the
+/// owner's own layout, never one of Tiddy's. Returns how many icons moved.
+pub fn arrange(view: &mut dyn IconView, data_dir: &Path, targets: &[(String, Point)]) -> usize {
+    if !has_record(data_dir) {
+        let record = Record {
+            icons: view
+                .positions()
+                .into_iter()
+                .map(|(key, (x, y))| RecordedIcon { key, x, y })
+                .collect(),
+        };
+        if store::save(data_dir, RECORD, &record).is_err() {
+            // Without a record there would be no way back, so do nothing.
+            return 0;
+        }
+    }
+    targets
+        .iter()
+        .filter(|(key, to)| view.place(key, *to))
+        .count()
+}
+
+/// Puts every recorded icon that is still on the desktop back where it was,
+/// leaves icons that have appeared since alone, and then forgets the record.
+/// Returns how many icons were put back.
+pub fn put_back(view: &mut dyn IconView, data_dir: &Path) -> usize {
+    if !has_record(data_dir) {
+        return 0;
+    }
+    let record: Record = store::load(data_dir, RECORD);
+    let restored = record
+        .icons
+        .iter()
+        .filter(|icon| view.place(&icon.key, (icon.x, icon.y)))
+        .count();
+    let _ = std::fs::remove_file(data_dir.join(RECORD));
+    restored
+}
+
+/// The desktop's grid in pixels: where cell (0, 0) is and how far apart
+/// cells are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridPixels {
+    pub origin: Point,
+    pub spacing: Point,
+    pub columns: usize,
+    pub rows: usize,
+}
+
+impl GridPixels {
+    /// Works out the grid for an area `(left, top, right, bottom)` given the
+    /// desktop's icon spacing and the position of any one existing icon,
+    /// which shows how the grid is offset from the area's corner.
+    pub fn fit(area: (i32, i32, i32, i32), spacing: Point, sample: Option<Point>) -> Self {
+        let (left, top, right, bottom) = area;
+        let (step_x, step_y) = (spacing.0.max(1), spacing.1.max(1));
+        let (offset_x, offset_y) = sample
+            .map(|(x, y)| ((x - left).rem_euclid(step_x), (y - top).rem_euclid(step_y)))
+            .unwrap_or((0, 0));
+        let origin = (left + offset_x, top + offset_y);
+        let columns = ((right - origin.0) / step_x).max(0) as usize;
+        let rows = ((bottom - origin.1) / step_y).max(0) as usize;
+        Self {
+            origin,
+            spacing: (step_x, step_y),
+            columns,
+            rows,
+        }
+    }
+
+    /// The pixel position of a cell.
+    pub fn pixel(&self, cell: Cell) -> Point {
+        (
+            self.origin.0 + cell.0 as i32 * self.spacing.0,
+            self.origin.1 + cell.1 as i32 * self.spacing.1,
+        )
+    }
+}
+
+/// A tidy-up worked out for the real desktop but not yet applied.
+pub struct Planned {
+    /// Every icon, its group, and where it would go (`None` if it does not fit).
+    pub icons: Vec<(view::DesktopIcon, group::Group, Option<Point>)>,
+    pub grid: GridPixels,
+}
+
+impl Planned {
+    /// A line such as "42 icons: 9 games, 26 apps, 2 folders, 5 other".
+    pub fn summary(&self) -> String {
+        let parts: Vec<String> = group::Group::ALL
+            .iter()
+            .filter_map(|group| {
+                let count = self.icons.iter().filter(|(_, g, _)| g == group).count();
+                (count > 0).then(|| format!("{count} {}", group.noun()))
+            })
+            .collect();
+        format!("{} icons: {}", self.icons.len(), parts.join(", "))
+    }
+}
+
+/// Reads the real desktop and works out where each icon would go. Changes
+/// nothing.
+pub fn plan(desktop: &view::Desktop, games: &group::GameIndex) -> Result<Planned, String> {
+    if desktop.auto_arrange() {
+        return Err(
+            "Turn off \"Auto arrange icons\" first (right-click the desktop, then View)."
+                .to_owned(),
+        );
+    }
+    let icons = desktop.icons();
+    let area = desktop
+        .work_area()
+        .ok_or("The desktop's size could not be read.")?;
+    // Any icon already on the primary display shows how the grid is offset.
+    let sample = icons
+        .iter()
+        .map(|icon| icon.position)
+        .find(|(x, y)| *x >= area.0 && *x < area.2 && *y >= area.1 && *y < area.3);
+    let grid = GridPixels::fit(area, desktop.spacing(), sample);
+    let grouped: Vec<(view::DesktopIcon, group::Group)> = icons
+        .into_iter()
+        .map(|icon| {
+            let group = group::classify(&icon.info, games);
+            (icon, group)
+        })
+        .collect();
+    let wanted: Vec<layout::Icon> = grouped
+        .iter()
+        .map(|(icon, group)| layout::Icon {
+            id: icon.key.clone(),
+            name: icon.info.name.clone(),
+            group: *group,
+        })
+        .collect();
+    let cells = layout::plan(&wanted, &layout::GridSpec::new(grid.columns, grid.rows));
+    let icons = grouped
+        .into_iter()
+        .map(|(icon, group)| {
+            let to = cells
+                .iter()
+                .find(|(id, _)| *id == icon.key)
+                .map(|(_, cell)| grid.pixel(*cell));
+            (icon, group, to)
+        })
+        .collect();
+    Ok(Planned { icons, grid })
+}
+
+/// Tidies the real desktop. Returns a summary line for the owner.
+pub fn tidy(data_dir: &Path, games: &group::GameIndex) -> Result<String, String> {
+    let mut desktop = view::Desktop::open().ok_or("The desktop could not be reached.")?;
+    let planned = plan(&desktop, games)?;
+    let targets: Vec<(String, Point)> = planned
+        .icons
+        .iter()
+        .filter_map(|(icon, _, to)| to.map(|to| (icon.key.clone(), to)))
+        .collect();
+    arrange(&mut desktop, data_dir, &targets);
+    Ok(planned.summary())
+}
+
+/// Puts the real desktop's icons back. Returns how many were moved.
+pub fn put_back_now(data_dir: &Path) -> Result<usize, String> {
+    let mut desktop = view::Desktop::open().ok_or("The desktop could not be reached.")?;
+    Ok(put_back(&mut desktop, data_dir))
+}
+
+/// The names of everything in the desktop folders, sorted. A change in this
+/// list means an icon was added or removed.
+pub fn folder_listing(folders: &[std::path::PathBuf]) -> Vec<String> {
+    let mut names: Vec<String> = folders
+        .iter()
+        .filter_map(|folder| std::fs::read_dir(folder).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().to_string_lossy().to_lowercase())
+        .filter(|path| !path.ends_with("desktop.ini"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The two folders whose contents appear on the desktop: the owner's own and
+/// the one shared by all users.
+pub fn desktop_folders() -> Vec<std::path::PathBuf> {
+    let mut folders: Vec<std::path::PathBuf> = crate::apps::desktop_dir().into_iter().collect();
+    if let Some(public) = std::env::var_os("PUBLIC") {
+        folders.push(std::path::PathBuf::from(public).join("Desktop"));
+    }
+    folders
+}
+
+/// True while "Keep tidy" is on.
+static KEEP_TIDY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static KEEP_TIDY_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns "Keep tidy" on or off. While on, a background thread re-tidies the
+/// desktop when an icon is added to or removed from either desktop folder.
+/// It does not react to the owner dragging icons around.
+pub fn set_keep_tidy(on: bool, data_dir: std::path::PathBuf, settings: crate::settings::Settings) {
+    use std::sync::atomic::Ordering;
+    KEEP_TIDY.store(on, Ordering::Relaxed);
+    if !on || KEEP_TIDY_STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let folders = desktop_folders();
+        let mut known = folder_listing(&folders);
+        let mut was_on = true;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            if !KEEP_TIDY.load(Ordering::Relaxed) {
+                // Switched off: nothing is read from disk.
+                was_on = false;
+                continue;
+            }
+            if !was_on {
+                // Just switched back on: start from what is there now, so it
+                // does not react to changes made while it was off.
+                was_on = true;
+                known = folder_listing(&folders);
+                continue;
+            }
+            let now = folder_listing(&folders);
+            if now == known {
+                continue;
+            }
+            known = now;
+            // Give Explorer a moment to put the new icon on the desktop.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let content = crate::content::load(&data_dir, &settings);
+            let extra: Vec<std::path::PathBuf> = settings
+                .game_folders
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect();
+            let games = group::GameIndex::new(
+                content.all_games.iter().chain(&content.hidden_games),
+                &extra,
+            );
+            let _ = tidy(&data_dir, &games);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Fake {
+        icons: Vec<(String, Point)>,
+    }
+
+    impl Fake {
+        fn with(icons: &[(&str, Point)]) -> Self {
+            Self {
+                icons: icons.iter().map(|(k, p)| ((*k).to_owned(), *p)).collect(),
+            }
+        }
+
+        fn at(&self, key: &str) -> Option<Point> {
+            self.icons.iter().find(|(k, _)| k == key).map(|(_, p)| *p)
+        }
+    }
+
+    impl IconView for Fake {
+        fn positions(&self) -> Vec<(String, Point)> {
+            self.icons.clone()
+        }
+
+        fn place(&mut self, key: &str, to: Point) -> bool {
+            match self.icons.iter_mut().find(|(k, _)| k == key) {
+                Some(icon) => {
+                    icon.1 = to;
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    fn targets(list: &[(&str, Point)]) -> Vec<(String, Point)> {
+        list.iter().map(|(k, p)| ((*k).to_owned(), *p)).collect()
+    }
+
+    #[test]
+    fn arranging_moves_icons_and_records_where_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut view = Fake::with(&[("a", (10, 10)), ("b", (500, 300))]);
+        let moved = arrange(
+            &mut view,
+            dir.path(),
+            &targets(&[("a", (0, 0)), ("b", (0, 100))]),
+        );
+        assert_eq!(moved, 2);
+        assert_eq!(view.at("a"), Some((0, 0)));
+        assert!(has_record(dir.path()));
+        let record: Record = store::load(dir.path(), RECORD);
+        assert_eq!(record.icons.len(), 2);
+        assert_eq!((record.icons[1].x, record.icons[1].y), (500, 300));
+    }
+
+    #[test]
+    fn a_second_arrangement_keeps_the_original_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut view = Fake::with(&[("a", (10, 10))]);
+        arrange(&mut view, dir.path(), &targets(&[("a", (0, 0))]));
+        arrange(&mut view, dir.path(), &targets(&[("a", (900, 900))]));
+        assert_eq!(view.at("a"), Some((900, 900)));
+        assert_eq!(put_back(&mut view, dir.path()), 1);
+        // Back to the owner's own position, not Tiddy's first arrangement.
+        assert_eq!(view.at("a"), Some((10, 10)));
+    }
+
+    #[test]
+    fn putting_back_handles_icons_that_came_and_went() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut view = Fake::with(&[("stays", (10, 10)), ("leaves", (20, 20))]);
+        arrange(
+            &mut view,
+            dir.path(),
+            &targets(&[("stays", (0, 0)), ("leaves", (0, 100))]),
+        );
+        // One icon is deleted and a new one appears before the put-back.
+        view.icons.retain(|(key, _)| key != "leaves");
+        view.icons.push(("new".to_owned(), (700, 700)));
+
+        assert_eq!(put_back(&mut view, dir.path()), 1);
+        assert_eq!(view.at("stays"), Some((10, 10)));
+        assert_eq!(view.at("new"), Some((700, 700)));
+        assert!(!has_record(dir.path()));
+    }
+
+    #[test]
+    fn putting_back_with_no_record_does_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut view = Fake::with(&[("a", (10, 10))]);
+        assert_eq!(put_back(&mut view, dir.path()), 0);
+        assert_eq!(view.at("a"), Some((10, 10)));
+    }
+
+    #[test]
+    fn arranging_reports_only_icons_that_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut view = Fake::with(&[("a", (10, 10))]);
+        let moved = arrange(
+            &mut view,
+            dir.path(),
+            &targets(&[("a", (0, 0)), ("ghost", (5, 5))]),
+        );
+        assert_eq!(moved, 1);
+    }
+
+    #[test]
+    fn folder_listing_notices_an_added_or_removed_file() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let folders = [a.path().to_path_buf(), b.path().to_path_buf()];
+        std::fs::write(a.path().join("One.lnk"), "x").unwrap();
+        std::fs::write(a.path().join("desktop.ini"), "x").unwrap();
+        let before = folder_listing(&folders);
+        assert_eq!(before.len(), 1);
+
+        std::fs::write(b.path().join("Two.lnk"), "x").unwrap();
+        let added = folder_listing(&folders);
+        assert_ne!(added, before);
+        assert_eq!(added.len(), 2);
+
+        std::fs::remove_file(b.path().join("Two.lnk")).unwrap();
+        assert_eq!(folder_listing(&folders), before);
+        // A folder that does not exist is simply skipped.
+        assert_eq!(
+            folder_listing(&[a.path().join("missing")]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn the_grid_follows_an_existing_icon_and_the_area() {
+        // Icons 113 by 150 apart, with one known to sit at (19, 2).
+        let grid = GridPixels::fit((0, 0, 3840, 2088), (113, 150), Some((245, 302)));
+        assert_eq!(grid.origin, (19, 2));
+        assert_eq!(grid.columns, 33);
+        assert_eq!(grid.rows, 13);
+        assert_eq!(grid.pixel((0, 0)), (19, 2));
+        assert_eq!(grid.pixel((2, 3)), (245, 452));
+    }
+
+    #[test]
+    fn the_grid_works_for_an_area_that_does_not_start_at_zero() {
+        let grid = GridPixels::fit((1920, 0, 5760, 2160), (100, 100), Some((1935, 10)));
+        assert_eq!(grid.origin, (1935, 10));
+        assert_eq!(grid.pixel((1, 1)), (2035, 110));
+        let none = GridPixels::fit((1920, 0, 5760, 2160), (100, 100), None);
+        assert_eq!(none.origin, (1920, 0));
+    }
+}

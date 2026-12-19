@@ -1,0 +1,2405 @@
+//! Tiddy as a pill: a small clock at the top of the desktop that opens into a
+//! compact panel.
+
+pub mod fullscreen;
+pub mod geometry;
+pub mod ghost;
+pub mod glass;
+pub mod hit;
+pub mod panel;
+pub mod state;
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+use eframe::egui::{self, Align2, Key, Pos2, Rect, Vec2};
+
+use crate::clock::Now;
+use crate::content::{self, Content, FILES_ID};
+use crate::images::Images;
+use crate::model::{App, Game};
+use crate::monitors::Monitor;
+use crate::pad::{self, Nav};
+use crate::settings::Settings;
+use crate::trimmer::helper::Request;
+use crate::ui::optimize::{
+    Accepted as OptimizeAccepted, Entry as OptimizeEntry, OptimizeRow, OptimizeState,
+};
+use crate::ui::screens::{self, Browse, LibraryItem, PowerEntry, Screen};
+use crate::ui::search;
+use crate::ui::widgets::{self, Springs, Weight};
+use crate::ui::{fonts, grid};
+use crate::win::Win;
+use crate::{autostart, desktop, hotkeys, launch, library, store, taskbar, trimmer, usage};
+use hit::{Hit, Target};
+use panel::{DesktopRow, Found, Frame, HomeFocus, INK, MUTED, Zone};
+use state::{Phase, Shell};
+
+/// Radius of the panel's lower corners when fully open.
+const PANEL_RADIUS: f32 = 26.0;
+/// How long the pointer rests on the pill before the panel opens, in seconds.
+const DWELL: f64 = 0.4;
+/// How long the pointer may be off a panel it opened by resting, before
+/// the panel closes again, in seconds.
+const LEAVE: f64 = 0.05;
+/// How long after the panel closes its pictures are let go, in seconds.
+const FORGET_AFTER: f64 = 30.0;
+/// Wheel travel (in points) that moves the focus by one step.
+const WHEEL_STEP: f32 = 40.0;
+/// How far a list scrolls for each point of wheel movement.
+const WHEEL_SCROLL: f32 = 2.5;
+
+/// How the pill was started.
+#[derive(Debug, Clone, Default)]
+pub struct PillLaunch {
+    /// Test hook: take commands from `cmd.txt` in this folder and report to
+    /// `state.txt` there.
+    pub control: Option<PathBuf>,
+    /// The primary display, in points.
+    pub display: [f32; 2],
+    /// Tiddy has just been set up on this PC: open the panel once and say so.
+    pub welcome: bool,
+}
+
+/// The viewport the pill's window is created with: transparent, borderless,
+/// always on top, pill-sized, and not taking the focus.
+pub fn viewport(display: [f32; 2]) -> egui::ViewportBuilder {
+    let rect = geometry::window_rect(display_rect(display), false);
+    egui::ViewportBuilder::default()
+        .with_title("Tiddy")
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_resizable(false)
+        .with_taskbar(false)
+        .with_always_on_top()
+        .with_active(false)
+        .with_position(rect.min)
+        .with_inner_size(rect.size())
+}
+
+fn display_rect(display: [f32; 2]) -> Rect {
+    Rect::from_min_size(Pos2::ZERO, Vec2::new(display[0], display[1]))
+}
+
+/// What a row of the Desktop tab does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopAction {
+    Tidy,
+    PutBack,
+    KeepTidy,
+    HideTaskbar,
+    StartAtSignIn,
+    RunAsAdmin,
+    SteamAdmin,
+}
+
+/// What a background thread reports to the Optimize tab.
+enum OptimizeNews {
+    /// The PC was read: every catalog item's state, the process count and
+    /// whether the admin helper is set up.
+    Scanned {
+        rows: Vec<OptimizeRow>,
+        processes: Option<trimmer::windows::ProcessCount>,
+        helper_ready: bool,
+    },
+    /// An Apply or an undo finished, with a line saying how it went.
+    Done(String),
+}
+
+/// Reads every catalog item's state on this PC and counts the processes,
+/// with `owner_apps` naming the owner's apps. Changes nothing.
+fn scan_for_optimize(data_dir: &std::path::Path, owner_apps: &[String]) -> OptimizeNews {
+    let catalog = trimmer::catalog::Catalog::shipped();
+    let rows = trimmer::run::open(&catalog, data_dir)
+        .scan()
+        .iter()
+        .map(OptimizeRow::from_scan)
+        .collect();
+    OptimizeNews::Scanned {
+        rows,
+        processes: trimmer::windows::process_count(owner_apps),
+        helper_ready: trimmer::helper::is_installed(),
+    }
+}
+
+/// Application state for the pill and its panel.
+pub struct PillApp {
+    launch: PillLaunch,
+    data_dir: PathBuf,
+    settings: Settings,
+    win: Option<Win>,
+    shell: Shell,
+    springs: Springs,
+    images: Images,
+    /// What the window was last placed for: open or closed, and on which
+    /// display.
+    placed: Option<(bool, Option<Monitor>)>,
+    /// How many more frames the window's place is checked after it was
+    /// moved to a display with another scale, where Windows resizes it.
+    settle: u8,
+    /// The display the pill is on. `None` is the primary one, where it
+    /// starts.
+    monitor: Option<Monitor>,
+    /// The same, shared with the thread that shows the other displays' bars.
+    monitor_shared: ghost::Current,
+    /// Displays the pointer has asked the pill to come to.
+    monitor_moves: Receiver<Monitor>,
+    /// True once the open panel has held the keyboard, so that losing it
+    /// afterwards closes the panel.
+    had_focus: bool,
+    /// Requests to open or close from the hotkey and the controller chord.
+    toggles: Receiver<()>,
+    pad_input: Option<Receiver<Nav>>,
+    /// Sends into `pad_input`, for the control test hook.
+    pad_test: Option<Sender<Nav>>,
+    frames: u64,
+
+    content: Content,
+    /// True once the library has been read from disk.
+    loaded: bool,
+    loading: Option<Receiver<Content>>,
+    /// A search for missing covers that is under way. It sends once when
+    /// it has downloaded something, and the library is then read again.
+    artwork: Option<Receiver<()>>,
+    /// The coverless games the last search was started for.
+    artwork_asked: Vec<String>,
+    /// Afterburner's readings and when they were taken. They are read
+    /// again once a second while the pill is showing them.
+    stats: crate::afterburner::Line,
+    /// When the pictures are let go after the panel closed, to free the
+    /// graphics memory they hold while a game runs.
+    forget_at: Option<f64>,
+    /// The program the owner was just asked about giving administrator
+    /// rights; opening the same game again is the yes.
+    admin_ask: Option<PathBuf>,
+    /// A change of one game's cover that is under way.
+    cover_change: Option<Receiver<Result<String, String>>>,
+    browse: Browse,
+    home: HomeFocus,
+    /// What has been typed into the search field.
+    query: String,
+    results: Vec<Found>,
+    result_focus: usize,
+    /// Clickable areas from the last frame drawn.
+    hits: Vec<Hit>,
+    last_pointer: Option<Pos2>,
+    /// True while the pointer is on the closed pill, which makes it grow
+    /// from its sliver.
+    hovering: bool,
+    /// When the pointer came to rest on the closed pill.
+    hover_since: Option<f64>,
+    /// False from a close until the pointer has left the pill, so that a
+    /// pointer still resting there does not open the panel straight again.
+    dwell_armed: bool,
+    /// True while the panel is open because the pointer rested on the pill;
+    /// it then closes when the pointer leaves it.
+    opened_by_hover: bool,
+    /// When the pointer left a panel it had opened by resting.
+    left_since: Option<f64>,
+    /// True when a controller, not the keyboard or mouse, was used last.
+    pad_last: bool,
+    /// Wheel movement not yet turned into a step.
+    wheel: f32,
+    /// Until when the wheel, not small movements of the pointer, decides
+    /// what is focused.
+    wheel_until: f64,
+    /// A short message and the time it disappears.
+    toast: Option<(String, f64)>,
+    /// The blurred picture of what is behind the open panel.
+    glass: Option<egui::TextureHandle>,
+    /// Frames to wait before taking that picture, while Windows stops
+    /// including Tiddy's own window in captures.
+    glass_wait: Option<u8>,
+    /// The shape the window was last cut to.
+    shape: (i32, i32, i32, i32, i32),
+    /// The colour the panel is washed with, taken from the focused game's
+    /// cover. It is kept when the focus moves to something with no cover.
+    tint: [u8; 3],
+    /// Which row of the Desktop tab has the focus.
+    desktop_focus: DesktopAction,
+    /// What the Desktop tab says about the icons, or why it cannot tidy.
+    desktop_summary: String,
+    /// Whether Tiddy is registered to start at sign-in, as last checked.
+    starts_at_sign_in: bool,
+    /// A check of that registration in progress.
+    autostart_check: Option<Receiver<bool>>,
+    /// What the Optimize tab shows and which items are ticked.
+    optimize: OptimizeState,
+    /// Results arriving from a scan or a change running on another thread.
+    optimize_news: Option<Receiver<OptimizeNews>>,
+
+    /// Input queued by the control test hook.
+    control_events: Vec<egui::Event>,
+    snapshots: (Sender<String>, Receiver<String>),
+}
+
+impl PillApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, launch: PillLaunch) -> Self {
+        cc.egui_ctx.set_fonts(fonts::definitions());
+        let data_dir = store::data_dir();
+        let settings: Settings = store::load(&data_dir, "settings.json");
+
+        let (toggle_tx, toggles) = channel();
+        let win = Win::new(cc).map(|win| win.with_home_requests(toggle_tx));
+        // Windows 11 draws its own border and rounded corners round every
+        // window; the panel cuts its own shape instead.
+        if let Some(win) = &win {
+            win.remove_system_frame();
+        }
+        let (mut pad_input, mut pad_test) = (None, None);
+        if let Some(win) = &win {
+            // The exit hotkey closes Tiddy; the home hotkey and the
+            // controller chord ask the pill to open or close.
+            let _ = hotkeys::spawn(win.clone(), &settings.home_hotkey, &settings.exit_hotkey);
+            let (tx, rx) = channel();
+            pad::spawn(win.clone(), tx.clone(), settings.chord_hold_ms);
+            pad_input = Some(rx);
+            pad_test = launch.control.is_some().then_some(tx);
+            fullscreen::watch(win.clone());
+        }
+        let monitor_shared = ghost::Current::default();
+        let (move_tx, monitor_moves) = channel();
+        if let Some(win) = &win
+            && launch.control.is_none()
+        {
+            ghost::start(win.clone(), monitor_shared.clone(), move_tx);
+        }
+        // Switches the owner left on are applied again at start.
+        if settings.hide_taskbar {
+            taskbar::hide(settings.taskbar_auto_hide_before);
+        }
+        if settings.keep_tidy {
+            desktop::set_keep_tidy(true, data_dir.clone(), settings.clone());
+        }
+        Self {
+            launch,
+            data_dir,
+            settings,
+            win,
+            shell: Shell::new(),
+            springs: Springs::default(),
+            images: Images::default(),
+            placed: None,
+            settle: 0,
+            monitor: None,
+            monitor_shared,
+            monitor_moves,
+            had_focus: false,
+            toggles,
+            pad_input,
+            pad_test,
+            frames: 0,
+            content: Content::default(),
+            loaded: false,
+            loading: None,
+            artwork: None,
+            artwork_asked: Vec::new(),
+            cover_change: None,
+            admin_ask: None,
+            stats: {
+                let ctx = cc.egui_ctx.clone();
+                crate::afterburner::watch(move || ctx.request_repaint())
+            },
+            forget_at: None,
+            browse: Browse::default(),
+            home: HomeFocus::default(),
+            query: String::new(),
+            results: Vec::new(),
+            result_focus: 0,
+            hits: Vec::new(),
+            last_pointer: None,
+            hovering: false,
+            hover_since: None,
+            dwell_armed: true,
+            opened_by_hover: false,
+            left_since: None,
+            wheel: 0.0,
+            pad_last: false,
+            wheel_until: 0.0,
+            toast: None,
+            glass: None,
+            glass_wait: None,
+            shape: (0, 0, 0, 0, 0),
+            tint: [70, 70, 70],
+            desktop_focus: DesktopAction::Tidy,
+            desktop_summary: String::new(),
+            starts_at_sign_in: false,
+            autostart_check: None,
+            optimize: OptimizeState::default(),
+            optimize_news: None,
+            control_events: Vec::new(),
+            snapshots: channel(),
+        }
+    }
+
+    // ----- reading the library -------------------------------------------
+
+    /// Starts reading the library on a background thread, unless a read is
+    /// already running.
+    fn start_loading(&mut self, ctx: &egui::Context) {
+        if self.loading.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let data_dir = self.data_dir.clone();
+        let settings = self.settings.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(content::load(&data_dir, &settings));
+            ctx.request_repaint();
+        });
+        self.loading = Some(rx);
+    }
+
+    /// Takes in a finished read, keeping the Home focus on the same items
+    /// where they still exist.
+    fn finish_loading(&mut self) {
+        let Some(loaded) = self.loading.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return;
+        };
+        self.loading = None;
+        let game = self.content.games.get(self.home.game).map(|g| g.id.clone());
+        let app = self.content.apps.get(self.home.app).map(|a| a.id.clone());
+        self.content = loaded;
+        self.loaded = true;
+        self.home.game = game
+            .and_then(|id| self.content.games.iter().position(|g| g.id == id))
+            .unwrap_or(0);
+        self.home.app = app
+            .and_then(|id| self.content.apps.iter().position(|a| a.id == id))
+            .unwrap_or(0);
+        if self.content.games.is_empty() && !self.content.apps.is_empty() {
+            self.home.zone = Zone::Apps;
+        }
+        self.update_results();
+    }
+
+    /// Looks for covers for the games that have none, on a background
+    /// thread, and reads the library again once any has arrived.
+    fn look_for_artwork(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+
+        match self.artwork.as_ref().map(Receiver::try_recv) {
+            Some(Ok(())) => {
+                self.artwork = None;
+                self.start_loading(ctx);
+                return;
+            }
+            Some(Err(TryRecvError::Empty)) => return,
+            Some(Err(TryRecvError::Disconnected)) => self.artwork = None,
+            None => {}
+        }
+        let coverless = |games: &[crate::model::Game]| games.iter().any(|g| g.cover.is_none());
+        if !self.loaded
+            || self.loading.is_some()
+            || !(coverless(&self.content.all_games) || coverless(&self.content.hidden_games))
+        {
+            return;
+        }
+        let coverless = || {
+            self.content
+                .all_games
+                .iter()
+                .chain(&self.content.hidden_games)
+                .filter(|game| game.cover.is_none())
+        };
+        // Asked once for each set of coverless games, not every frame.
+        if coverless().map(|game| &game.id).eq(self.artwork_asked.iter()) {
+            return;
+        }
+        let games: Vec<crate::model::Game> = coverless().cloned().collect();
+        let ids: Vec<String> = games.iter().map(|game| game.id.clone()).collect();
+        self.artwork_asked = ids;
+        let (tx, rx) = channel();
+        let data_dir = self.data_dir.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if crate::artwork::fetch_missing(&data_dir, &games) {
+                let _ = tx.send(());
+                ctx.request_repaint();
+            }
+        });
+        self.artwork = Some(rx);
+    }
+
+    // ----- opening and closing -------------------------------------------
+
+    /// Resizes and moves the window to suit the shell's phase.
+    fn place_window(&mut self, ctx: &egui::Context) {
+        let open = self.shell.window_open();
+        let size = if open {
+            (
+                geometry::PANEL.x + geometry::SHADOW * 2.0,
+                geometry::PANEL.y + geometry::SHADOW,
+            )
+        } else {
+            (geometry::PILL.x, geometry::PILL.y)
+        };
+        let wanted = self.monitor.map(|monitor| monitor.top_centre(size));
+        if self.placed == Some((open, self.monitor)) {
+            // Moving to a display with another scale makes Windows resize
+            // the window on its own; put it right for a few frames after.
+            if self.settle > 0 {
+                self.settle -= 1;
+                if let (Some(win), Some(wanted)) = (&self.win, wanted)
+                    && win.screen_rect() != Some(wanted)
+                {
+                    win.place(wanted);
+                }
+                ctx.request_repaint();
+            }
+            return;
+        }
+        self.placed = Some((open, self.monitor));
+        match (&self.win, wanted) {
+            // On a display the pointer chose, the window is placed in that
+            // display's own pixels.
+            (Some(win), Some(wanted)) => {
+                win.place(wanted);
+                self.settle = 6;
+                ctx.request_repaint();
+            }
+            _ => {
+                let rect = geometry::window_rect(display_rect(self.launch.display), open);
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(rect.size()));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(rect.min));
+            }
+        }
+    }
+
+    /// Moves the pill to the display whose top edge the pointer went to.
+    /// Only a closed pill moves.
+    fn follow_pointer(&mut self) {
+        let Some(to) = self.monitor_moves.try_iter().last() else {
+            return;
+        };
+        if self.shell.phase() != Phase::Closed || self.monitor == Some(to) {
+            return;
+        }
+        self.monitor = Some(to);
+        if let Ok(mut shared) = self.monitor_shared.lock() {
+            *shared = Some(to);
+        }
+    }
+
+    fn open(&mut self, ctx: &egui::Context) {
+        self.open_with(ctx, true);
+    }
+
+    /// Opens the panel. With `take_keyboard` false the window in use keeps
+    /// the keyboard, which is how the panel opens under a resting pointer:
+    /// a full-screen game would minimize itself if it lost the keyboard.
+    /// A click on the panel gives it the keyboard afterwards.
+    fn open_with(&mut self, ctx: &egui::Context, take_keyboard: bool) {
+        if self.shell.wants_open() {
+            return;
+        }
+        self.shell.open();
+        self.had_focus = false;
+        // Always start on Home with an empty search, and with fresh contents.
+        self.browse.go(Screen::Home);
+        self.query.clear();
+        self.update_results();
+        self.start_loading(ctx);
+        // Photograph what is behind the panel for its frosted background.
+        // Tiddy's own window has to be left out of the picture, and Windows
+        // needs a frame or two before that takes effect.
+        // Over a full-screen game the picture is skipped: taking it makes
+        // Windows redraw the screen and copy it, which a game could feel.
+        // The panel is then plain dark.
+        let over_game = self
+            .win
+            .as_ref()
+            .is_some_and(|win| fullscreen::is_full_screen(fullscreen::read(win.raw())));
+        self.glass = None;
+        self.glass_wait = (!over_game).then_some(2);
+        self.forget_at = None;
+        if let Some(win) = &self.win {
+            if !over_game {
+                win.exclude_from_capture(true);
+            }
+            win.set_panel_open(true);
+            if take_keyboard {
+                win.take_focus();
+            } else {
+                win.note_foreground();
+            }
+        }
+    }
+
+    /// Takes the picture for the frosted background once the wait is over.
+    fn take_glass_picture(&mut self, ctx: &egui::Context) {
+        let Some(wait) = self.glass_wait else {
+            return;
+        };
+        if wait > 0 {
+            self.glass_wait = Some(wait - 1);
+            ctx.request_repaint();
+            return;
+        }
+        self.glass_wait = None;
+        let scale = ctx.pixels_per_point();
+        let card = geometry::card_rect(geometry::window_rect(
+            display_rect(self.launch.display),
+            true,
+        ));
+        let px = |points: f32| (points * scale).round() as i32;
+        // The open window is the panel, wherever it is; without a window
+        // handle it is worked out for the primary display.
+        let area = self
+            .win
+            .as_ref()
+            .and_then(Win::screen_rect)
+            .unwrap_or((
+                px(card.left()),
+                px(card.top()),
+                px(card.width()),
+                px(card.height()),
+            ));
+        if let Some(mut picture) = glass::capture(area) {
+            glass::blur(&mut picture);
+            self.glass = Some(ctx.load_texture(
+                "glass",
+                picture.to_image(),
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+        if let Some(win) = &self.win {
+            win.exclude_from_capture(false);
+        }
+    }
+
+    /// Closes the panel. `hand_back` returns the keyboard to the window that
+    /// had it; it is false when something was just started, since that
+    /// program should get the keyboard instead.
+    fn close(&mut self, hand_back: bool) {
+        if !self.shell.wants_open() {
+            return;
+        }
+        self.shell.close();
+        self.opened_by_hover = false;
+        self.left_since = None;
+        self.hover_since = None;
+        self.dwell_armed = false;
+        if let Some(win) = &self.win {
+            win.set_panel_open(false);
+            if hand_back {
+                win.give_focus_back();
+            }
+        }
+    }
+
+    fn toggle(&mut self, ctx: &egui::Context) {
+        if self.shell.wants_open() {
+            self.close(true);
+        } else {
+            self.open(ctx);
+        }
+    }
+
+    // ----- actions --------------------------------------------------------
+
+    /// Shows `text` briefly in the panel's bottom row.
+    fn say(&mut self, text: impl Into<String>, now: f64) {
+        self.toast = Some((text.into(), now + 3.0));
+    }
+
+    fn complain(&mut self, error: String, now: f64) {
+        self.toast = Some((error, now + 7.0));
+    }
+
+    /// Starts `game` and closes the panel. When Tiddy started the game's
+    /// process itself, nothing more is needed; the pill is already there
+    /// when the game ends.
+    fn start_game(&mut self, game: &Game, now: f64) {
+        // While Tiddy has administrator rights it passes them on only to
+        // programs the owner has allowed, asked once per program.
+        if let Some(exe) = launch::needs_approval(game) {
+            if self.admin_ask.as_ref() != Some(&exe) {
+                self.admin_ask = Some(exe);
+                return self.complain(
+                    format!(
+                        "{} asks for administrator rights. Open it again to allow that from now on.",
+                        game.name
+                    ),
+                    now,
+                );
+            }
+            self.admin_ask = None;
+            if let Err(error) = launch::allow(&exe) {
+                return self.complain(error, now);
+            }
+        }
+        match launch::game(game, &self.data_dir) {
+            Ok(_) => self.close(false),
+            Err(error) => self.complain(error, now),
+        }
+    }
+
+    /// Opens `app` and closes the panel.
+    fn open_app(&mut self, app: &App, now: f64) {
+        let result = if app.id == FILES_ID {
+            launch::open_as_user(app.shortcut.as_os_str())
+                .map_err(|_| format!("Files could not be opened: {}", app.shortcut.display()))
+        } else {
+            launch::app(app, &self.data_dir)
+        };
+        match result {
+            Ok(()) => self.close(false),
+            Err(error) => self.complain(error, now),
+        }
+    }
+
+    /// Recomputes the search results for the current query.
+    fn update_results(&mut self) {
+        let games = self.content.all_games.iter().map(|game| search::Entry {
+            name: &game.name,
+            is_game: true,
+        });
+        let apps = self.content.all_apps.iter().map(|app| search::Entry {
+            name: &app.name,
+            is_game: false,
+        });
+        let entries: Vec<search::Entry<'_>> = games.chain(apps).collect();
+        let game_count = self.content.all_games.len();
+        self.results = search::rank(&self.query, &entries)
+            .into_iter()
+            .take(panel::MAX_RESULTS)
+            .map(|index| {
+                if index < game_count {
+                    Found::Game(index)
+                } else {
+                    Found::App(index - game_count)
+                }
+            })
+            .collect();
+        self.result_focus = self.result_focus.min(self.results.len().saturating_sub(1));
+    }
+
+    fn open_result(&mut self, index: usize, now: f64) {
+        match self.results.get(index).copied() {
+            Some(Found::Game(i)) => {
+                if let Some(game) = self.content.all_games.get(i).cloned() {
+                    self.start_game(&game, now);
+                }
+            }
+            Some(Found::App(i)) => {
+                if let Some(app) = self.content.all_apps.get(i).cloned() {
+                    self.open_app(&app, now);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Pin on Home: keep the focused game or app on Home, or stop keeping it.
+    fn home_pin(&mut self, ctx: &egui::Context, now: f64) {
+        match self.home.zone {
+            Zone::Games => {
+                let Some(game) = self.content.games.get(self.home.game).cloned() else {
+                    return;
+                };
+                self.set_game_pin(&game, now);
+            }
+            Zone::Apps => {
+                let Some(app) = self.content.apps.get(self.home.app).cloned() else {
+                    return;
+                };
+                if app.id == FILES_ID {
+                    return self.say("Files always stays on Home".to_owned(), now);
+                }
+                usage::set_pin(&self.data_dir, &app.id, !app.pinned);
+                if app.pinned {
+                    self.say(format!("Unpinned {}", app.name), now);
+                } else {
+                    self.say(format!("Pinned {} to Home", app.name), now);
+                }
+            }
+        }
+        self.start_loading(ctx);
+    }
+
+    /// Pins `game` to Home if it is not pinned, and unpins it if it is.
+    fn set_game_pin(&mut self, game: &Game, now: f64) {
+        let pinned = self.content.game_pins.contains(&game.id);
+        usage::set_game_pin(&self.data_dir, &game.id, !pinned);
+        if pinned {
+            self.say(format!("Unpinned {}", game.name), now);
+        } else {
+            self.say(format!("Pinned {} to Home", game.name), now);
+        }
+    }
+
+    /// Hide on Home: hide the focused game or app.
+    fn home_hide(&mut self, ctx: &egui::Context, now: f64) {
+        if self.home.zone == Zone::Games {
+            return self.hide_home_game(ctx, now);
+        }
+        let Some(app) = self.content.apps.get(self.home.app).cloned() else {
+            return;
+        };
+        if app.id == FILES_ID {
+            return self.say("Files always stays on Home".to_owned(), now);
+        }
+        crate::apps::set_hidden(&self.data_dir, &app.id, true);
+        usage::set_pin(&self.data_dir, &app.id, false);
+        self.say(format!("Hid {}. Show it again from Apps.", app.name), now);
+        self.start_loading(ctx);
+    }
+
+    /// Pin on the Library tab: keep the game on Home, or stop keeping it.
+    fn library_toggle_pin(&mut self, ctx: &egui::Context, now: f64) {
+        let focus = self.browse.library.focus;
+        let Some(LibraryItem::Game(game)) =
+            screens::library_item(&self.content.all_games, &self.content.hidden_games, focus)
+        else {
+            return;
+        };
+        let game = game.clone();
+        self.set_game_pin(&game, now);
+        self.start_loading(ctx);
+    }
+
+    /// Cover on the Library tab: change the focused game's cover to the
+    /// next of the covers found for its title. The download runs on a
+    /// background thread; the library is read again when it is done.
+    fn library_change_cover(&mut self, ctx: &egui::Context, now: f64) {
+        let focus = self.browse.library.focus;
+        let Some(LibraryItem::Game(game) | LibraryItem::Hidden(game)) =
+            screens::library_item(&self.content.all_games, &self.content.hidden_games, focus)
+        else {
+            return;
+        };
+        if game.id.starts_with("steam:") {
+            return self.say("Steam games keep Steam's own cover", now);
+        }
+        if self.cover_change.is_some() {
+            return;
+        }
+        let (id, name) = (game.id.clone(), game.name.clone());
+        let (tx, rx) = channel();
+        let data_dir = self.data_dir.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::artwork::change(&data_dir, &id, &name));
+            ctx.request_repaint();
+        });
+        self.cover_change = Some(rx);
+        self.say("Looking for another cover\u{2026}", now);
+    }
+
+    /// Shift+F4 on the Library tab: asks for a picture file with the
+    /// Windows file picker and makes it the focused game's cover.
+    fn library_own_cover(&mut self, ctx: &egui::Context, now: f64) {
+        let focus = self.browse.library.focus;
+        let Some(LibraryItem::Game(game) | LibraryItem::Hidden(game)) =
+            screens::library_item(&self.content.all_games, &self.content.hidden_games, focus)
+        else {
+            return;
+        };
+        if game.id.starts_with("steam:") {
+            return self.say("Steam games keep Steam's own cover", now);
+        }
+        let (id, name) = (game.id.clone(), game.name.clone());
+        let picked = rfd::FileDialog::new()
+            .set_title(format!("Choose a cover picture for {name}"))
+            .add_filter("Pictures", &["jpg", "jpeg", "png"])
+            .pick_file();
+        let Some(path) = picked else {
+            return;
+        };
+        match crate::artwork::set_own(&self.data_dir, &id, &path) {
+            Ok(()) => {
+                self.say(format!("Cover set for {name}"), now);
+                self.start_loading(ctx);
+            }
+            Err(error) => self.complain(error, now),
+        }
+    }
+
+    /// Takes in a finished cover change: says what the cover is now and
+    /// reads the library again so it shows.
+    fn finish_cover_change(&mut self, ctx: &egui::Context, now: f64) {
+        use std::sync::mpsc::TryRecvError;
+        match self.cover_change.as_ref().map(Receiver::try_recv) {
+            Some(Ok(Ok(text))) => {
+                self.cover_change = None;
+                self.say(text, now);
+                self.start_loading(ctx);
+            }
+            Some(Ok(Err(error))) => {
+                self.cover_change = None;
+                self.complain(error, now);
+            }
+            Some(Err(TryRecvError::Disconnected)) => self.cover_change = None,
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+    }
+
+    /// Move on the Library tab: send a game that came from Apps back there.
+    fn library_move_to_apps(&mut self, ctx: &egui::Context, now: f64) {
+        let focus = self.browse.library.focus;
+        let Some(LibraryItem::Game(game) | LibraryItem::Hidden(game)) =
+            screens::library_item(&self.content.all_games, &self.content.hidden_games, focus)
+        else {
+            return;
+        };
+        let Some(app_id) = game.id.strip_prefix("app:") else {
+            return self.say("Only games that came from Apps can go back there".to_owned(), now);
+        };
+        crate::apps::set_game(&self.data_dir, app_id, false);
+        usage::set_game_pin(&self.data_dir, &game.id, false);
+        self.say(format!("Moved {} to Apps", game.name), now);
+        self.start_loading(ctx);
+    }
+
+    /// Move on the Apps tab: the app is a game, so it goes to the Library.
+    fn apps_move_to_library(&mut self, ctx: &egui::Context, now: f64) {
+        let focus = self.browse.apps.focus;
+        let shown = self.content.all_apps.len();
+        let app = self
+            .content
+            .all_apps
+            .get(focus)
+            .or_else(|| self.content.hidden_apps.get(focus.wrapping_sub(shown)))
+            .cloned();
+        let Some(app) = app else {
+            return;
+        };
+        crate::apps::set_game(&self.data_dir, &app.id, true);
+        crate::apps::set_hidden(&self.data_dir, &app.id, false);
+        usage::set_pin(&self.data_dir, &app.id, false);
+        self.say(format!("Moved {} to Library", app.name), now);
+        self.start_loading(ctx);
+    }
+
+    /// Hides the focused Home game from the library.
+    fn hide_home_game(&mut self, ctx: &egui::Context, now: f64) {
+        if self.home.zone != Zone::Games {
+            return;
+        }
+        let Some(game) = self.content.games.get(self.home.game) else {
+            return;
+        };
+        library::set_hidden(&self.data_dir, &game.id, true);
+        self.say(
+            format!("Hid {}. Show it again from Library.", game.name),
+            now,
+        );
+        self.start_loading(ctx);
+    }
+
+    /// Accept on the Library tab: play, show a hidden game again, or add one.
+    fn library_accept(&mut self, ctx: &egui::Context, now: f64) {
+        let focus = self.browse.library.focus;
+        match screens::library_item(&self.content.all_games, &self.content.hidden_games, focus) {
+            Some(LibraryItem::Game(game)) => {
+                let game = game.clone();
+                self.start_game(&game, now);
+            }
+            Some(LibraryItem::Hidden(_)) => self.library_toggle_hidden(ctx, now),
+            Some(LibraryItem::Add) => self.add_game(ctx, now),
+            None => {}
+        }
+    }
+
+    /// Hide on the Library tab: hide a game, or show a hidden one again.
+    fn library_toggle_hidden(&mut self, ctx: &egui::Context, now: f64) {
+        let focus = self.browse.library.focus;
+        let (id, name, hide) =
+            match screens::library_item(&self.content.all_games, &self.content.hidden_games, focus)
+            {
+                Some(LibraryItem::Game(game)) => (game.id.clone(), game.name.clone(), true),
+                Some(LibraryItem::Hidden(game)) => (game.id.clone(), game.name.clone(), false),
+                _ => return,
+            };
+        library::set_hidden(&self.data_dir, &id, hide);
+        if hide {
+            self.say(format!("Hid {name}. It is at the end of the list."), now);
+        } else {
+            self.say(format!("Showing {name} again"), now);
+        }
+        self.start_loading(ctx);
+    }
+
+    /// Asks for a program with the Windows file picker and adds it as a game.
+    fn add_game(&mut self, ctx: &egui::Context, now: f64) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Choose the game's program")
+            .add_filter("Programs", &["exe"])
+            .pick_file();
+        let Some(exe) = picked else {
+            return;
+        };
+        let name = exe
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Game".to_owned());
+        let added = library::add_manual(
+            &self.data_dir,
+            library::NewGame {
+                name,
+                exe,
+                args: Vec::new(),
+                cover: None,
+                process_name: None,
+            },
+        );
+        self.say(format!("Added {}", added.name), now);
+        self.start_loading(ctx);
+    }
+
+    /// Menu on the Apps tab: pin the app to Home, or take it off.
+    fn toggle_pin(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(app) = self.content.all_apps.get(self.browse.apps.focus).cloned() else {
+            return;
+        };
+        usage::set_pin(&self.data_dir, &app.id, !app.pinned);
+        if app.pinned {
+            self.say(format!("Removed {} from Home", app.name), now);
+        } else {
+            self.say(format!("Pinned {} to Home", app.name), now);
+        }
+        self.start_loading(ctx);
+    }
+
+    /// X on the Apps tab: hide the app, or show a hidden one again. A hidden
+    /// app is left out of Home and search, and comes off Home if pinned.
+    fn toggle_app_hidden(&mut self, ctx: &egui::Context, now: f64) {
+        let focus = self.browse.apps.focus;
+        let shown = self.content.all_apps.len();
+        if let Some(app) = self.content.all_apps.get(focus).cloned() {
+            crate::apps::set_hidden(&self.data_dir, &app.id, true);
+            if app.pinned {
+                usage::set_pin(&self.data_dir, &app.id, false);
+            }
+            self.say(format!("Hid {}", app.name), now);
+        } else if let Some(app) = self.content.hidden_apps.get(focus.wrapping_sub(shown)).cloned() {
+            crate::apps::set_hidden(&self.data_dir, &app.id, false);
+            self.say(format!("Showing {} again", app.name), now);
+        } else {
+            return;
+        }
+        self.start_loading(ctx);
+    }
+
+    /// Asks for a program or a shortcut with the Windows file picker and
+    /// adds it to the apps.
+    fn add_app(&mut self, ctx: &egui::Context, now: f64) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Choose the app's program or shortcut")
+            .add_filter("Programs and shortcuts", &["exe", "lnk"])
+            .pick_file();
+        let Some(path) = picked else {
+            return;
+        };
+        let name = crate::apps::add(&self.data_dir, &path);
+        self.say(format!("Added {name}"), now);
+        self.start_loading(ctx);
+    }
+
+    /// What is known about games, for telling game shortcuts from the rest.
+    fn game_index(&self) -> desktop::group::GameIndex {
+        let folders: Vec<PathBuf> = self
+            .settings
+            .game_folders
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        desktop::group::GameIndex::new(
+            self.content
+                .all_games
+                .iter()
+                .chain(&self.content.hidden_games),
+            &folders,
+        )
+    }
+
+    /// The rows of the Desktop tab, in order.
+    fn desktop_rows(&self) -> Vec<(DesktopAction, DesktopRow)> {
+        let mut rows = vec![(
+            DesktopAction::Tidy,
+            DesktopRow {
+                title: "Tidy desktop now",
+                on: None,
+            },
+        )];
+        if desktop::has_record(&self.data_dir) {
+            rows.push((
+                DesktopAction::PutBack,
+                DesktopRow {
+                    title: "Put icons back",
+                    on: None,
+                },
+            ));
+        }
+        rows.push((
+            DesktopAction::KeepTidy,
+            DesktopRow {
+                title: "Keep tidy",
+                on: Some(self.settings.keep_tidy),
+            },
+        ));
+        rows.push((
+            DesktopAction::HideTaskbar,
+            DesktopRow {
+                title: "Hide taskbar",
+                on: Some(self.settings.hide_taskbar),
+            },
+        ));
+        rows.push((
+            DesktopAction::StartAtSignIn,
+            DesktopRow {
+                title: "Start at sign-in",
+                on: Some(self.starts_at_sign_in),
+            },
+        ));
+        rows.push((
+            DesktopAction::RunAsAdmin,
+            DesktopRow {
+                title: "Run as administrator",
+                on: Some(self.settings.run_as_admin),
+            },
+        ));
+        if self.settings.run_as_admin {
+            rows.push((
+                DesktopAction::SteamAdmin,
+                DesktopRow {
+                    title: "Steam as administrator",
+                    on: Some(self.settings.steam_as_admin),
+                },
+            ));
+        }
+        rows
+    }
+
+    /// Where the focused control is among the Desktop tab's rows. The focus
+    /// is kept by control, not by position, so it stays on the same control
+    /// when the "Put icons back" row appears or goes. If the focused control
+    /// has gone, the first row has it.
+    fn desktop_focus_index(&self) -> usize {
+        self.desktop_rows()
+            .iter()
+            .position(|(action, _)| *action == self.desktop_focus)
+            .unwrap_or(0)
+    }
+
+    /// Reads the desktop and says what a tidy-up would do. Changes nothing.
+    fn refresh_desktop_summary(&mut self) {
+        // Asking Task Scheduler takes a few hundred milliseconds, so it is
+        // done on another thread and the switch updates when the answer
+        // arrives.
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(autostart::method().is_some());
+        });
+        self.autostart_check = Some(rx);
+        self.desktop_summary = match desktop::view::Desktop::open() {
+            Some(view) => match desktop::plan(&view, &self.game_index()) {
+                Ok(planned) => planned.summary(),
+                Err(error) => error,
+            },
+            None => "The desktop could not be reached.".to_owned(),
+        };
+    }
+
+    fn save_settings(&self) {
+        let _ = store::save(&self.data_dir, "settings.json", &self.settings);
+    }
+
+    /// Carries out a row of the Desktop tab.
+    fn run_desktop(&mut self, action: DesktopAction, now: f64) {
+        match action {
+            DesktopAction::Tidy => match desktop::tidy(&self.data_dir, &self.game_index()) {
+                Ok(summary) => {
+                    self.desktop_summary = summary;
+                    self.say("Desktop tidied", now);
+                }
+                Err(error) => self.complain(error, now),
+            },
+            DesktopAction::PutBack => match desktop::put_back_now(&self.data_dir) {
+                Ok(count) => {
+                    self.say(format!("Put {count} icons back"), now);
+                    self.desktop_focus = DesktopAction::Tidy;
+                }
+                Err(error) => self.complain(error, now),
+            },
+            DesktopAction::KeepTidy => {
+                self.settings.keep_tidy = !self.settings.keep_tidy;
+                self.save_settings();
+                desktop::set_keep_tidy(
+                    self.settings.keep_tidy,
+                    self.data_dir.clone(),
+                    self.settings.clone(),
+                );
+            }
+            DesktopAction::StartAtSignIn => {
+                if self.starts_at_sign_in {
+                    autostart::disable();
+                    self.starts_at_sign_in = false;
+                    self.say("Tiddy will not start at sign-in", now);
+                } else {
+                    // Register a copy in the per-user programs folder, so
+                    // sign-in does not depend on where this copy was run from.
+                    match autostart::install() {
+                        Ok(_) => {
+                            self.starts_at_sign_in = true;
+                            self.say("Tiddy will start at sign-in", now);
+                        }
+                        Err(error) => self.complain(error, now),
+                    }
+                }
+            }
+            DesktopAction::SteamAdmin => {
+                // For games that need administrator rights and a controller
+                // through Steam Input: Steam cannot pass a controller to a
+                // game with more rights than it has.
+                let on = !self.settings.steam_as_admin;
+                self.settings.steam_as_admin = on;
+                self.save_settings();
+                if on {
+                    launch::keep_steam_admin();
+                    self.say("Steam will be kept running as administrator", now);
+                } else {
+                    launch::stop_keeping_steam_admin();
+                    self.say("Steam goes back to ordinary rights when it next restarts", now);
+                }
+            }
+            DesktopAction::RunAsAdmin => {
+                // Windows asks the owner once; after that Tiddy starts with
+                // (or without) administrator rights at every sign-in.
+                let on = !self.settings.run_as_admin;
+                self.settings.run_as_admin = on;
+                self.save_settings();
+                match autostart::install() {
+                    Ok(_) => {
+                        self.starts_at_sign_in = true;
+                        // Start again through the task, so it takes effect now.
+                        if autostart::restart_through_task() {
+                            taskbar::restore_on_exit();
+                            std::process::exit(0);
+                        }
+                        self.say("This takes effect the next time you sign in", now);
+                    }
+                    Err(error) => {
+                        self.settings.run_as_admin = !on;
+                        self.save_settings();
+                        self.complain(error, now);
+                    }
+                }
+            }
+            DesktopAction::HideTaskbar => {
+                if self.settings.hide_taskbar {
+                    taskbar::show();
+                    self.settings.hide_taskbar = false;
+                } else {
+                    // Remember the owner's own auto-hide setting before
+                    // changing it, so turning the switch off restores it.
+                    self.settings.taskbar_auto_hide_before = taskbar::auto_hide();
+                    taskbar::hide(self.settings.taskbar_auto_hide_before);
+                    self.settings.hide_taskbar = true;
+                }
+                self.save_settings();
+            }
+        }
+    }
+
+    /// Reads the trimmer's items on another thread; asking Task Scheduler
+    /// about each task takes a moment. Changes nothing.
+    fn refresh_optimize(&mut self, ctx: &egui::Context) {
+        if self.optimize.busy {
+            return;
+        }
+        let (tx, rx) = channel();
+        let data_dir = self.data_dir.clone();
+        let owner_apps = self.settings.owner_apps.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(scan_for_optimize(&data_dir, &owner_apps));
+            ctx.request_repaint();
+        });
+        self.optimize_news = Some(rx);
+    }
+
+    /// Makes `background` the baseline, saves the settings and says so.
+    /// Nothing on the PC changes.
+    fn take_baseline(&mut self, background: usize, now: f64, ctx: &egui::Context) {
+        self.settings.baseline = crate::settings::Baseline {
+            background,
+            taken: trimmer::windows::today(),
+            estimated: false,
+        };
+        self.save_settings();
+        self.refresh_optimize(ctx);
+        self.say(
+            format!("Baseline set to {background} background processes"),
+            now,
+        );
+    }
+
+    /// Makes the changes the owner confirmed on the Optimize tab, on another
+    /// thread, then reads the PC again. If a change needs the admin helper
+    /// and it is not set up yet, it is set up first, which is the one time
+    /// Windows asks for admin rights.
+    fn run_optimize(&mut self, requests: Vec<Request>, ctx: &egui::Context) {
+        let needs_admin = self.optimize.needs_admin(&requests);
+        self.optimize.busy = true;
+        let (tx, rx) = channel();
+        let data_dir = self.data_dir.clone();
+        let owner_apps = self.settings.owner_apps.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            // The first change of all also goes through the helper, because
+            // only it can make the restore point.
+            let first_change =
+                !trimmer::journal::Journal::in_data_folders(&data_dir).has_restore_point();
+            let ready = if (needs_admin || first_change) && !trimmer::helper::is_installed() {
+                trimmer::helper::install().map(|_| ())
+            } else {
+                Ok(())
+            };
+            let said = match ready {
+                Err(error) => format!("Nothing was changed. {error}"),
+                Ok(()) => {
+                    let done = trimmer::run::carry_out(&data_dir, &requests);
+                    match (done.lines.len(), done.failures.first()) {
+                        (0, None) => "Nothing needed changing".to_owned(),
+                        (made, None) => {
+                            format!("Done: {made} change{}", if made == 1 { "" } else { "s" })
+                        }
+                        (made, Some(failure)) => {
+                            format!("{made} done, {} not done. {failure}", done.failures.len())
+                        }
+                    }
+                }
+            };
+            let _ = tx.send(OptimizeNews::Done(said));
+            let _ = tx.send(scan_for_optimize(&data_dir, &owner_apps));
+            ctx.request_repaint();
+        });
+        self.optimize_news = Some(rx);
+    }
+
+    /// Takes in whatever the Optimize tab's background thread has reported.
+    fn take_optimize_news(&mut self, now: f64) {
+        let news: Vec<OptimizeNews> = self
+            .optimize_news
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for item in news {
+            match item {
+                OptimizeNews::Scanned {
+                    rows,
+                    processes,
+                    helper_ready,
+                } => {
+                    self.optimize.take_scan(rows);
+                    self.optimize.processes = processes;
+                    self.optimize.helper_ready = helper_ready;
+                }
+                OptimizeNews::Done(said) => {
+                    self.optimize.busy = false;
+                    self.optimize.last_result = said.clone();
+                    self.complain(said, now);
+                }
+            }
+        }
+    }
+
+    /// Carries out a choice from the Power tab.
+    fn run_power(&mut self, entry: PowerEntry, now: f64) {
+        match entry {
+            PowerEntry::CloseTiddy => {
+                taskbar::restore_on_exit();
+                std::process::exit(0)
+            }
+            PowerEntry::Pc(action) => match crate::power::run(action) {
+                Ok(()) => self.close(true),
+                Err(error) => self.complain(error, now),
+            },
+        }
+    }
+
+    /// Carries out one step or action on whichever tab is showing. The
+    /// keyboard, the controller and mouse clicks all end up here.
+    fn act(&mut self, nav: Nav, ctx: &egui::Context, now: f64) {
+        if matches!(nav, Nav::Next | Nav::Prev) {
+            let to = if nav == Nav::Next {
+                self.browse.screen.next()
+            } else {
+                self.browse.screen.previous()
+            };
+            return self.go(to, ctx);
+        }
+        let directional = matches!(nav, Nav::Up | Nav::Down | Nav::Left | Nav::Right);
+        if directional {
+            // The keyboard or a controller is moving the focus: the lists
+            // follow it again.
+            self.browse.library.free = false;
+            self.browse.apps.free = false;
+            self.optimize.list.free = false;
+        }
+        match self.browse.screen {
+            Screen::Home if !self.query.is_empty() => match nav {
+                Nav::Up => self.result_focus = self.result_focus.saturating_sub(1),
+                Nav::Down => {
+                    self.result_focus =
+                        (self.result_focus + 1).min(self.results.len().saturating_sub(1));
+                }
+                Nav::Accept => self.open_result(self.result_focus, now),
+                // Back clears the search before it closes the panel.
+                Nav::Back => {
+                    self.query.clear();
+                    self.update_results();
+                }
+                _ => {}
+            },
+            Screen::Home => match nav {
+                Nav::Left | Nav::Right | Nav::Up | Nav::Down => self.home_step(nav),
+                Nav::Accept => match self.home.zone {
+                    Zone::Games => {
+                        if let Some(game) = self.content.games.get(self.home.game).cloned() {
+                            self.start_game(&game, now);
+                        }
+                    }
+                    Zone::Apps => {
+                        if let Some(app) = self.content.apps.get(self.home.app).cloned() {
+                            self.open_app(&app, now);
+                        }
+                    }
+                },
+                Nav::Menu => self.home_pin(ctx, now),
+                Nav::Hide => self.home_hide(ctx, now),
+                Nav::Back => self.close(true),
+                _ => {}
+            },
+            Screen::Library => {
+                let len = screens::library_len(&self.content.all_games, &self.content.hidden_games);
+                let state = &mut self.browse.library;
+                match nav {
+                    _ if directional => state.focus = grid::step(state.focus, len, state.cols, nav),
+                    Nav::Accept => self.library_accept(ctx, now),
+                    Nav::Menu => self.library_toggle_pin(ctx, now),
+                    Nav::Hide => self.library_toggle_hidden(ctx, now),
+                    Nav::Move => self.library_move_to_apps(ctx, now),
+                    Nav::Cover => self.library_change_cover(ctx, now),
+                    Nav::Back => self.close(true),
+                    _ => {}
+                }
+            }
+            Screen::Apps => {
+                let shown = self.content.all_apps.len();
+                let len = shown + self.content.hidden_apps.len() + 1;
+                let state = &mut self.browse.apps;
+                match nav {
+                    _ if directional => state.focus = grid::step(state.focus, len, state.cols, nav),
+                    Nav::Accept => {
+                        if let Some(app) = self.content.all_apps.get(state.focus).cloned() {
+                            self.open_app(&app, now);
+                        } else if state.focus + 1 == len {
+                            self.add_app(ctx, now);
+                        } else {
+                            // A hidden app: show it again.
+                            self.toggle_app_hidden(ctx, now);
+                        }
+                    }
+                    Nav::Menu => self.toggle_pin(ctx, now),
+                    Nav::Hide => self.toggle_app_hidden(ctx, now),
+                    Nav::Move => self.apps_move_to_library(ctx, now),
+                    Nav::Back => self.close(true),
+                    _ => {}
+                }
+            }
+            Screen::Desktop => {
+                let rows = self.desktop_rows();
+                let at = self.desktop_focus_index();
+                let step = |to: usize| rows.get(to).map(|(action, _)| *action);
+                match nav {
+                    Nav::Up => {
+                        self.desktop_focus =
+                            step(at.saturating_sub(1)).unwrap_or(self.desktop_focus)
+                    }
+                    Nav::Down => self.desktop_focus = step(at + 1).unwrap_or(self.desktop_focus),
+                    Nav::Accept => {
+                        // Act on the row that is actually showing the focus.
+                        if let Some(action) = step(at) {
+                            self.desktop_focus = action;
+                            self.run_desktop(action, now);
+                        }
+                    }
+                    Nav::Back => self.close(true),
+                    _ => {}
+                }
+            }
+            Screen::Optimize => match nav {
+                Nav::Up => self.optimize.move_by(-1),
+                Nav::Down => self.optimize.move_by(1),
+                Nav::Accept => match self.optimize.accept() {
+                    Ok(OptimizeAccepted::Run(requests)) => self.run_optimize(requests, ctx),
+                    Ok(OptimizeAccepted::TakeBaseline(background)) => {
+                        self.take_baseline(background, now, ctx);
+                    }
+                    Ok(OptimizeAccepted::Nothing) => {}
+                    Err(message) => self.say(message, now),
+                },
+                Nav::Back => {
+                    if !self.optimize.back() {
+                        self.close(true);
+                    }
+                }
+                _ => {}
+            },
+            Screen::Power => match nav {
+                Nav::Up => self.browse.power.move_by(-1),
+                Nav::Down => self.browse.power.move_by(1),
+                Nav::Accept => {
+                    if let Some(entry) = self.browse.power.accept() {
+                        self.run_power(entry, now);
+                    }
+                }
+                Nav::Back => {
+                    if !self.browse.power.back() {
+                        self.close(true);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    /// Switches tab.
+    fn go(&mut self, screen: Screen, ctx: &egui::Context) {
+        if screen == Screen::Desktop && self.browse.screen != Screen::Desktop {
+            self.refresh_desktop_summary();
+        }
+        if screen == Screen::Optimize && self.browse.screen != Screen::Optimize {
+            self.optimize.confirming = None;
+            self.refresh_optimize(ctx);
+        }
+        if screen != self.browse.screen {
+            self.springs.reset(widgets::key("tab-fade", 0), 0.0);
+        }
+        self.browse.go(screen);
+    }
+
+    /// Moves the Home focus one step between and along its two rows.
+    fn home_step(&mut self, nav: Nav) {
+        let games = self.content.games.len();
+        let apps = self.content.apps.len();
+        let focus = &mut self.home;
+        match (focus.zone, nav) {
+            (Zone::Games, Nav::Left) => focus.game = focus.game.saturating_sub(1),
+            (Zone::Games, Nav::Right) => focus.game = (focus.game + 1).min(games.saturating_sub(1)),
+            (Zone::Games, Nav::Down) if apps > 0 => focus.zone = Zone::Apps,
+            (Zone::Apps, Nav::Left) => focus.app = focus.app.saturating_sub(1),
+            (Zone::Apps, Nav::Right) => focus.app = (focus.app + 1).min(apps.saturating_sub(1)),
+            // The pinned apps wrap onto more rows; the games are above the first.
+            (Zone::Apps, Nav::Up) if focus.app >= content::HOME_APP_COLUMNS => {
+                focus.app -= content::HOME_APP_COLUMNS;
+            }
+            (Zone::Apps, Nav::Down) if focus.app + content::HOME_APP_COLUMNS < apps => {
+                focus.app += content::HOME_APP_COLUMNS;
+            }
+            (Zone::Apps, Nav::Up) if games > 0 => focus.zone = Zone::Games,
+            _ => {}
+        }
+    }
+
+    // ----- input ----------------------------------------------------------
+
+    fn handle_input(&mut self, ctx: &egui::Context, window: Rect, now: f64) {
+        if self.toggles.try_iter().count() % 2 == 1 {
+            self.toggle(ctx);
+        }
+        let pad: Vec<Nav> = self
+            .pad_input
+            .as_ref()
+            .map(|input| input.try_iter().collect())
+            .unwrap_or_default();
+
+        let pointer_on = ctx.input(|i| i.pointer.hover_pos().is_some());
+        if !self.shell.accepts_input() {
+            // Closed: the pill grows under the pointer, and the panel opens
+            // on a click, or once the pointer has rested there a moment.
+            self.hovering = pointer_on;
+            if !pointer_on {
+                self.hover_since = None;
+                self.dwell_armed = true;
+            }
+            if self.shell.phase() != Phase::Closed {
+                return;
+            }
+            if ctx.input(|i| i.pointer.primary_clicked()) {
+                self.open(ctx);
+            } else if pointer_on && self.dwell_armed {
+                let since = *self.hover_since.get_or_insert(now);
+                if now - since >= DWELL {
+                    self.open_with(ctx, false);
+                    self.opened_by_hover = true;
+                } else {
+                    ctx.request_repaint_after(Duration::from_secs_f64(DWELL - (now - since)));
+                }
+            }
+            return;
+        }
+        self.hovering = false;
+
+        // Once the pointer has been on the panel, however it was opened, the
+        // panel closes when the pointer goes away. Using the keyboard or
+        // the controller while the pointer is elsewhere keeps it open.
+        if pointer_on {
+            self.opened_by_hover = true;
+            self.left_since = None;
+        } else if !pad.is_empty() {
+            self.opened_by_hover = false;
+        }
+        if self.opened_by_hover && self.shell.phase() == Phase::Open {
+            if pointer_on {
+                self.left_since = None;
+            } else {
+                let since = *self.left_since.get_or_insert(now);
+                if now - since >= LEAVE {
+                    self.close(true);
+                    return;
+                }
+                ctx.request_repaint_after(Duration::from_secs_f64(LEAVE - (now - since)));
+            }
+        }
+
+        for nav in pad {
+            self.pad_last = true;
+            self.act(nav, ctx, now);
+        }
+        self.handle_keys(ctx, now);
+        self.handle_pointer(ctx, window, now);
+
+        // Clicking any other window takes the keyboard away, and that closes
+        // the panel. It only counts once the panel has actually had it.
+        if self.shell.wants_open() {
+            if ctx.input(|i| i.focused) {
+                self.had_focus = true;
+            } else if self.had_focus {
+                self.close(false);
+            }
+        }
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context, now: f64) {
+        let mut actions: Vec<Nav> = Vec::new();
+        let mut typed = String::new();
+        let mut erase = false;
+        let mut own_cover = false;
+        ctx.input(|i| {
+            // Shift+F4 chooses a picture file; plain F4 steps through covers.
+            own_cover = i.key_pressed(Key::F4) && i.modifiers.shift;
+            for (key, nav) in [
+                (Key::ArrowLeft, Nav::Left),
+                (Key::ArrowRight, Nav::Right),
+                (Key::ArrowUp, Nav::Up),
+                (Key::ArrowDown, Nav::Down),
+                (Key::Enter, Nav::Accept),
+                (Key::Escape, Nav::Back),
+                (Key::Delete, Nav::Menu),
+                (Key::F2, Nav::Hide),
+                (Key::F3, Nav::Move),
+                (Key::F4, Nav::Cover),
+            ] {
+                if i.key_pressed(key) && !(nav == Nav::Cover && own_cover) {
+                    actions.push(nav);
+                }
+            }
+            if i.key_pressed(Key::Tab) {
+                actions.push(if i.modifiers.shift {
+                    Nav::Prev
+                } else {
+                    Nav::Next
+                });
+            }
+            erase = i.key_pressed(Key::Backspace);
+            for event in &i.events {
+                if let egui::Event::Text(text) = event {
+                    typed.push_str(text);
+                }
+            }
+        });
+        if own_cover && self.browse.screen == Screen::Library {
+            self.opened_by_hover = false;
+            self.library_own_cover(ctx, now);
+        }
+        if !actions.is_empty() || !typed.is_empty() || erase {
+            // The keyboard is in use: the panel no longer follows the pointer.
+            self.opened_by_hover = false;
+        }
+        // Typing on Home goes into the search field.
+        if self.browse.screen == Screen::Home && (!typed.is_empty() || erase) {
+            if erase {
+                self.query.pop();
+            }
+            for c in typed.chars().filter(|c| !c.is_control()) {
+                if self.query.chars().count() < 40 {
+                    self.query.push(c);
+                }
+            }
+            if self.query.trim().is_empty() {
+                self.query.clear();
+            }
+            self.result_focus = 0;
+            self.update_results();
+        }
+        for action in actions {
+            self.pad_last = false;
+            self.act(action, ctx, now);
+        }
+    }
+
+    fn handle_pointer(&mut self, ctx: &egui::Context, window: Rect, now: f64) {
+        let (pos, clicked, menu_click, hide_click, scroll) = ctx.input(|i| {
+            // Wheel events are read directly; egui's smoothed value trails
+            // off over many frames, which makes stepping feel late.
+            let scroll: f32 = i
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                        egui::MouseWheelUnit::Line => delta.y * WHEEL_STEP,
+                        egui::MouseWheelUnit::Page => delta.y * WHEEL_STEP * 4.0,
+                        egui::MouseWheelUnit::Point => delta.y,
+                    }),
+                    _ => None,
+                })
+                .sum();
+            (
+                i.pointer.hover_pos(),
+                i.pointer.primary_clicked(),
+                i.pointer.secondary_clicked(),
+                i.pointer.button_clicked(egui::PointerButton::Middle),
+                scroll,
+            )
+        });
+        // A pointer that is merely resting on a tile must not pull the focus
+        // back while the keyboard or a controller is moving it.
+        let moved = match (pos, self.last_pointer) {
+            (Some(now_at), Some(before)) => now_at != before,
+            _ => false,
+        };
+        if pos.is_some() {
+            self.last_pointer = pos;
+        }
+        if moved || clicked || menu_click || hide_click {
+            self.pad_last = false;
+        }
+        let pos = pos.filter(|pos| window.contains(*pos));
+        let target = pos.and_then(|pos| hit::target_at(&self.hits, pos));
+        // The lists scroll under the wheel, so what is under a resting pointer
+        // changes: it takes the focus. Elsewhere the wheel steps the focus,
+        // and a pointer that trembles while the wheel turns must not pull it
+        // back.
+        let scrolls = matches!(
+            self.browse.screen,
+            Screen::Library | Screen::Apps | Screen::Optimize
+        );
+        let wheeling = now < self.wheel_until;
+        let touched = if scrolls {
+            moved || wheeling || clicked || menu_click || hide_click
+        } else {
+            (moved && !wheeling) || clicked || menu_click || hide_click
+        };
+        match target {
+            Some(Target::Tab(index)) => {
+                if clicked && let Some(screen) = Screen::ALL.get(index) {
+                    self.go(*screen, ctx);
+                }
+            }
+            Some(Target::Game(index)) if touched => {
+                self.home.zone = Zone::Games;
+                self.home.game = index;
+            }
+            Some(Target::App(index)) if touched => {
+                self.home.zone = Zone::Apps;
+                self.home.app = index;
+            }
+            Some(Target::Item(index)) if touched => match self.browse.screen {
+                Screen::Home => self.result_focus = index,
+                Screen::Library => self.browse.library.focus = index,
+                Screen::Apps => self.browse.apps.focus = index,
+                Screen::Power => self.browse.power.focus_on(index),
+                Screen::Optimize => self.optimize.focus_on(index),
+                Screen::Desktop => {
+                    if let Some((action, _)) = self.desktop_rows().get(index) {
+                        self.desktop_focus = *action;
+                    }
+                }
+            },
+            _ => {}
+        }
+        if target.is_some_and(|target| !matches!(target, Target::Tab(_))) {
+            if clicked {
+                self.act(Nav::Accept, ctx, now);
+            } else if menu_click {
+                self.act(Nav::Menu, ctx, now);
+            } else if hide_click {
+                self.act(Nav::Hide, ctx, now);
+            }
+        }
+
+        if scroll != 0.0 {
+            self.wheel_until = now + 0.35;
+        }
+        // The lists scroll freely under the wheel.
+        let list = match self.browse.screen {
+            Screen::Library => Some(&mut self.browse.library),
+            Screen::Apps => Some(&mut self.browse.apps),
+            Screen::Optimize => Some(&mut self.optimize.list),
+            _ => None,
+        };
+        if let Some(list) = list {
+            if scroll != 0.0 {
+                list.free = true;
+                // Clamped to the ends of the list when it is next drawn.
+                list.scroll = (list.scroll - scroll * WHEEL_SCROLL).max(0.0);
+                ctx.request_repaint();
+            }
+            return;
+        }
+
+        // Elsewhere the wheel moves the focus a step at a time; on Home it
+        // steps along the games.
+        self.wheel -= scroll;
+        let steps = (self.wheel / WHEEL_STEP).trunc();
+        self.wheel -= steps * WHEEL_STEP;
+        let nav = match (self.browse.screen, steps > 0.0) {
+            (Screen::Home, true) => Nav::Right,
+            (Screen::Home, false) => Nav::Left,
+            (_, true) => Nav::Down,
+            (_, false) => Nav::Up,
+        };
+        if self.browse.screen == Screen::Home && steps != 0.0 && self.query.is_empty() {
+            self.home.zone = Zone::Games;
+        }
+        for _ in 0..steps.abs() as usize {
+            self.act(nav, ctx, now);
+        }
+    }
+
+    // ----- drawing --------------------------------------------------------
+
+    /// The short line at the right of the tab row: a message if there is
+    /// one, otherwise what the buttons do here.
+    fn note(&mut self, now: f64) -> (String, bool) {
+        if let Some((text, until)) = &self.toast {
+            if *until > now {
+                return (text.clone(), true);
+            }
+            self.toast = None;
+        }
+        // The keys shown are the controller's after a controller was used,
+        // and the keyboard's otherwise.
+        let pad = self.pad_last;
+        let key = |on_pad: &str, on_keys: &str, does: &str| {
+            format!("{}  {does}", if pad { on_pad } else { on_keys })
+        };
+        let pin = key("\u{2261}", "Del", "Pin");
+        let on_home = key("\u{2261}", "Del", "On Home");
+        let hide = key("X", "F2", "Hide");
+        let close = key("B", "Esc", "Close");
+        let confirm = vec![key("A", "Enter", "Confirm"), key("B", "Esc", "Cancel")];
+        let parts: Vec<String> = match self.browse.screen {
+            Screen::Home if !self.query.is_empty() => {
+                vec!["Enter  Open".to_owned(), "Esc  Clear".to_owned()]
+            }
+            Screen::Home => vec![key("A", "Enter", "Open"), pin, hide, close],
+            Screen::Library => {
+                let from_apps = matches!(
+                    screens::library_item(
+                        &self.content.all_games,
+                        &self.content.hidden_games,
+                        self.browse.library.focus,
+                    ),
+                    Some(LibraryItem::Game(game) | LibraryItem::Hidden(game))
+                        if game.id.starts_with("app:")
+                );
+                let cover = if self.pad_last {
+                    key("R3", "F4", "Cover")
+                } else {
+                    "F4  Cover   \u{b7}   Shift+F4  Own picture".to_owned()
+                };
+                if from_apps {
+                    vec![key("A", "Enter", "Play"), hide, key("L3", "F3", "To Apps"), cover]
+                } else {
+                    vec![key("A", "Enter", "Play"), pin, hide, cover]
+                }
+            }
+            Screen::Apps => vec![
+                key("A", "Enter", "Open"),
+                on_home,
+                hide,
+                key("L3", "F3", "To Library"),
+            ],
+            Screen::Optimize if self.optimize.confirming.is_some() => confirm,
+            Screen::Power if self.browse.power.confirming.is_some() => confirm,
+            Screen::Optimize => vec![key("A", "Enter", "Tick or choose"), close],
+            Screen::Desktop | Screen::Power => vec![key("A", "Enter", "Choose"), close],
+        };
+        let hint = parts.join("   \u{b7}   ");
+        (hint, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        ui: &egui::Ui,
+        window: Rect,
+        peek: f32,
+        progress: f32,
+        dt: f32,
+        clock: Now,
+        now: f64,
+    ) {
+        let painter = ui.painter();
+        let card = geometry::card_rect(window);
+
+        // While a game is drawing, the pill shows the graphics card's and
+        // the processor's temperature and the frame rate: in small text at
+        // rest, and beside the clock under the pointer. A thread reads them
+        // and asks for a frame only when the line has changed.
+        let line = self.stats.lock().ok().and_then(|line| line.clone());
+        let rest = if line.is_some() {
+            geometry::READOUT
+        } else {
+            geometry::SLIVER
+        };
+        let panel_rect = geometry::shown_rect(window, rest, peek, progress);
+
+        // The panel takes on the colour of the focused game's cover.
+        let focused_cover = match self.browse.screen {
+            Screen::Home if self.home.zone == Zone::Games => self
+                .content
+                .games
+                .get(self.home.game)
+                .and_then(|game| game.cover.as_deref()),
+            Screen::Library => match screens::library_item(
+                &self.content.all_games,
+                &self.content.hidden_games,
+                self.browse.library.focus,
+            ) {
+                Some(LibraryItem::Game(game) | LibraryItem::Hidden(game)) => game.cover.as_deref(),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(average) = focused_cover.and_then(|path| self.images.average(path)) {
+            let tint = panel::ambient(average);
+            self.tint = [tint.r(), tint.g(), tint.b()];
+        }
+        let mut channel = |name: &str, target: u8| {
+            self.springs
+                .value(widgets::key(name, 0), f32::from(target), dt)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        let tint = egui::Color32::from_rgb(
+            channel("tint-r", self.tint[0]),
+            channel("tint-g", self.tint[1]),
+            channel("tint-b", self.tint[2]),
+        );
+        let tab_fade = widgets::ease_out(self.springs.value(widgets::key("tab-fade", 0), 1.0, dt));
+
+        // A notch: flush with the top edge, rounded below.
+        let rest_radius = widgets::lerp(rest.y / 2.0, geometry::PILL.y / 2.0, peek);
+        let radius = widgets::lerp(rest_radius, PANEL_RADIUS, progress).round() as u8;
+        panel::backdrop(
+            painter,
+            panel_rect,
+            radius,
+            tint,
+            progress,
+            self.glass.as_ref().map(|texture| (texture, card)),
+        );
+
+        // Cut the window to the panel's current shape, so the glass and
+        // everything else stop exactly at its edge while it grows and shrinks.
+        let shape = geometry::window_shape(
+            panel_rect,
+            window,
+            f32::from(radius),
+            ui.ctx().pixels_per_point(),
+        );
+        if shape != self.shape {
+            self.shape = shape;
+            if let Some(win) = &self.win {
+                win.set_shape(shape);
+            }
+        }
+
+        // At rest the sliver is a light bar, so it can be found on a dark
+        // screen; it darkens into the pill as it grows. The strip with the
+        // readings stays dark, so its small text can be read.
+        let shown = peek.max(progress);
+        match &line {
+            None if shown < 1.0 => {
+                painter.rect_filled(
+                    panel_rect,
+                    radius,
+                    egui::Color32::from_gray(190).gamma_multiply(1.0 - shown),
+                );
+            }
+            Some(line) if shown < 0.5 => {
+                painter.text(
+                    panel_rect.center(),
+                    Align2::CENTER_CENTER,
+                    line,
+                    widgets::font(10.5, Weight::Semibold),
+                    INK.gamma_multiply(1.0 - shown * 2.0),
+                );
+            }
+            _ => {}
+        }
+
+        let pill = geometry::pill_rect(window);
+        let reading = shown > 0.5 && progress < 0.5;
+        let line = line.filter(|_| reading);
+        if let Some(line) = &line {
+            painter.text(
+                Pos2::new(pill.right() - 16.0, pill.center().y),
+                Align2::RIGHT_CENTER,
+                line,
+                widgets::font(13.0, Weight::Regular),
+                MUTED.gamma_multiply(((shown - 0.5) * 2.0) * (1.0 - progress * 2.0)),
+            );
+        }
+
+        // The clock sits in the middle of the pill, or at its left when the
+        // readings are beside it, and slides to the panel's top-left corner
+        // as it opens. The sliver is too small to hold it.
+        let pill_centre = if line.is_some() {
+            Pos2::new(pill.left() + 46.0, pill.center().y)
+        } else {
+            pill.center()
+        };
+        let open_spot = Pos2::new(panel_rect.left() + 76.0, panel_rect.top() + 36.0);
+        let spot = pill_centre + (open_spot - pill_centre) * progress;
+        if shown > 0.5 {
+            painter.text(
+                spot,
+                Align2::CENTER_CENTER,
+                clock.time_text(),
+                widgets::font(widgets::lerp(15.0, 24.0, progress), Weight::Semibold),
+                INK.gamma_multiply((shown - 0.5) * 2.0),
+            );
+        }
+        self.hits.clear();
+        if progress <= 0.01 {
+            return;
+        }
+        // The contents fade in over the second half of the opening, once
+        // the panel is large enough to hold them.
+        let enter = ((progress - 0.45) / 0.55).clamp(0.0, 1.0);
+        let alpha = widgets::ease_out(enter);
+        // The date follows the clock; the tabs have the right of the header.
+        painter.text(
+            Pos2::new(panel_rect.left() + 138.0, panel_rect.top() + 37.0),
+            Align2::LEFT_CENTER,
+            clock.date_text(),
+            widgets::font(13.0, Weight::Regular),
+            MUTED.gamma_multiply(alpha),
+        );
+        if alpha <= 0.0 {
+            return;
+        }
+        let icon_cache = self.data_dir.join("cache");
+        // Lay out against the full-size panel so nothing shifts as it grows.
+        // A tab that has just been switched to fades in and rises a little.
+        let frame = Frame {
+            ui,
+            area: panel::content_area(card).translate(egui::vec2(0.0, (1.0 - tab_fade) * 10.0)),
+            alpha: alpha * tab_fade,
+            enter,
+            fade: tab_fade,
+            dt,
+            icon_cache: &icon_cache,
+        };
+        match self.browse.screen {
+            Screen::Home => panel::home(
+                &frame,
+                &self.content,
+                self.loaded,
+                self.home,
+                &self.query,
+                &self.results,
+                self.result_focus,
+                &mut self.images,
+                &mut self.springs,
+                &mut self.hits,
+            ),
+            Screen::Library => panel::library(
+                &frame,
+                &self.content.all_games,
+                &self.content.hidden_games,
+                &self.content.game_pins,
+                &mut self.browse.library,
+                &mut self.images,
+                &mut self.springs,
+                &mut self.hits,
+            ),
+            Screen::Apps => panel::apps(
+                &frame,
+                &self.content.all_apps,
+                &self.content.hidden_apps,
+                &mut self.browse.apps,
+                &mut self.images,
+                &mut self.springs,
+                &mut self.hits,
+            ),
+            Screen::Desktop => {
+                let rows: Vec<DesktopRow> = self
+                    .desktop_rows()
+                    .into_iter()
+                    .map(|(_, row)| row)
+                    .collect();
+                let focus = self.desktop_focus_index();
+                panel::desktop(
+                    &frame,
+                    &rows,
+                    focus,
+                    &self.desktop_summary,
+                    &mut self.springs,
+                    &mut self.hits,
+                );
+            }
+            Screen::Optimize => panel::optimize(
+                &frame,
+                &mut self.optimize,
+                &self.settings.baseline,
+                &mut self.springs,
+                &mut self.hits,
+            ),
+            Screen::Power => panel::power(
+                &frame,
+                &self.browse.power,
+                &mut self.springs,
+                &mut self.hits,
+            ),
+        }
+        let (note, is_message) = self.note(now);
+        panel::tabs(ui.painter(), card, alpha, self.browse.screen, &mut self.hits);
+        // The Home tab's tiles carry no names, so the footer names the one
+        // in focus.
+        let title = match (self.browse.screen, self.home.zone) {
+            (Screen::Home, _) if !self.query.is_empty() => None,
+            (Screen::Home, Zone::Games) => {
+                self.content.games.get(self.home.game).map(|game| game.name.clone())
+            }
+            (Screen::Home, Zone::Apps) => {
+                self.content.apps.get(self.home.app).map(|app| app.name.clone())
+            }
+            _ => None,
+        };
+        panel::footer(
+            ui.painter(),
+            card,
+            PANEL_RADIUS,
+            alpha,
+            title.as_deref(),
+            is_message.then_some(note.as_str()),
+            if is_message { "" } else { &note },
+        );
+        if is_message {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    // ----- test hook ------------------------------------------------------
+
+    /// The name of whatever has the focus, for the control hook's report.
+    fn focused_name(&self) -> String {
+        let c = &self.content;
+        match self.browse.screen {
+            Screen::Home if !self.query.is_empty() => match self.results.get(self.result_focus) {
+                Some(Found::Game(i)) => c.all_games.get(*i).map(|g| g.name.clone()),
+                Some(Found::App(i)) => c.all_apps.get(*i).map(|a| a.name.clone()),
+                None => None,
+            },
+            Screen::Home => match self.home.zone {
+                Zone::Games => c.games.get(self.home.game).map(|g| g.name.clone()),
+                Zone::Apps => c.apps.get(self.home.app).map(|a| a.name.clone()),
+            },
+            Screen::Library => {
+                screens::library_item(&c.all_games, &c.hidden_games, self.browse.library.focus).map(
+                    |item| match item {
+                        LibraryItem::Game(game) => game.name.clone(),
+                        LibraryItem::Hidden(game) => format!("{} (hidden)", game.name),
+                        LibraryItem::Add => "Add a game".to_owned(),
+                    },
+                )
+            }
+            Screen::Apps => {
+                let focus = self.browse.apps.focus;
+                let shown = c.all_apps.len();
+                Some(if let Some(app) = c.all_apps.get(focus) {
+                    if app.pinned {
+                        format!("{} (pinned)", app.name)
+                    } else {
+                        app.name.clone()
+                    }
+                } else if let Some(app) = c.hidden_apps.get(focus - shown) {
+                    format!("{} (hidden)", app.name)
+                } else {
+                    "Add an app".to_owned()
+                })
+            }
+            Screen::Desktop => {
+                self.desktop_rows()
+                    .get(self.desktop_focus_index())
+                    .map(|(_, row)| match row.on {
+                        Some(on) => format!("{} ({})", row.title, if on { "on" } else { "off" }),
+                        None => row.title.to_owned(),
+                    })
+            }
+            Screen::Optimize => match self.optimize.entry(self.optimize.list.focus) {
+                Some(OptimizeEntry::Item(at)) => self.optimize.rows.get(at).map(|row| {
+                    format!(
+                        "{} [{}] {}",
+                        row.name,
+                        if row.ticked { "x" } else { " " },
+                        row.state_text
+                    )
+                }),
+                Some(OptimizeEntry::Action(action)) => Some(self.optimize.action_text(action)),
+                None => None,
+            },
+            Screen::Power => PowerEntry::ALL.get(self.browse.power.focus).map(|entry| {
+                if self.browse.power.confirming.is_some() {
+                    format!("{} (confirming)", entry.title())
+                } else {
+                    entry.title().to_owned()
+                }
+            }),
+        }
+        .unwrap_or_default()
+    }
+
+    /// The control test hook. Commands, one per line in `cmd.txt`:
+    /// `toggle`, `key <name>`, `pad <name>`, `text <words>`, `snap <file>`.
+    fn run_control(&mut self, ctx: &egui::Context, progress: f32) {
+        let Some(dir) = self.launch.control.clone() else {
+            return;
+        };
+        while let Ok(line) = self.snapshots.1.try_recv() {
+            let _ = std::fs::write(dir.join("snap.txt"), line);
+        }
+        let command_file = dir.join("cmd.txt");
+        // An empty file is one still being written; leave it for the next frame.
+        if let Ok(text) = std::fs::read_to_string(&command_file)
+            && !text.trim().is_empty()
+        {
+            let _ = std::fs::remove_file(&command_file);
+            for line in text.lines() {
+                let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
+                match command {
+                    "toggle" => self.toggle(ctx),
+                    "key" => {
+                        let key = match rest {
+                            "Left" => Some(Key::ArrowLeft),
+                            "Right" => Some(Key::ArrowRight),
+                            "Up" => Some(Key::ArrowUp),
+                            "Down" => Some(Key::ArrowDown),
+                            "Enter" => Some(Key::Enter),
+                            "Escape" => Some(Key::Escape),
+                            "Delete" => Some(Key::Delete),
+                            "Tab" => Some(Key::Tab),
+                            "Backspace" => Some(Key::Backspace),
+                            _ => None,
+                        };
+                        self.control_events.extend(key.map(|key| egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }));
+                    }
+                    "text" => self.control_events.push(egui::Event::Text(rest.to_owned())),
+                    "pad" => {
+                        let nav = match rest {
+                            "Left" => Some(Nav::Left),
+                            "Right" => Some(Nav::Right),
+                            "Up" => Some(Nav::Up),
+                            "Down" => Some(Nav::Down),
+                            "Accept" => Some(Nav::Accept),
+                            "Back" => Some(Nav::Back),
+                            "Menu" => Some(Nav::Menu),
+                            "Hide" => Some(Nav::Hide),
+                            "Move" => Some(Nav::Move),
+                            "Cover" => Some(Nav::Cover),
+                            "Next" => Some(Nav::Next),
+                            "Prev" => Some(Nav::Prev),
+                            _ => None,
+                        };
+                        if let (Some(nav), Some(tx)) = (nav, &self.pad_test) {
+                            let _ = tx.send(nav);
+                        }
+                    }
+                    "snap" => {
+                        let path = dir.join(rest);
+                        let name = rest.to_owned();
+                        let done = self.snapshots.0.clone();
+                        let wake = ctx.clone();
+                        let callback = egui::ScreenshotCallback::new(move |image| {
+                            let bytes: Vec<u8> =
+                                image.pixels().iter().flat_map(|c| c.to_array()).collect();
+                            let saved = image::RgbaImage::from_raw(
+                                image.width() as u32,
+                                image.height() as u32,
+                                bytes,
+                            )
+                            .is_some_and(|img| img.save(&path).is_ok());
+                            let _ = done
+                                .send(format!("{name} {}", if saved { "saved" } else { "FAILED" }));
+                            wake.request_repaint();
+                        });
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(callback));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let c = &self.content;
+        let state = format!(
+            "glass={}\ntaskbar_visible={}\nguards_showing={}\ndesktop={}\nframe={}\nphase={:?}\nprogress={progress:.2}\nfocused_window={}\nin_front={}\nhidden={}\nloaded={}\nsettled={}\nscreen={:?}\nfocused={}\nquery={}\nresults={}\ntoast={}\ncounts={} home games, {} home apps, {} games, {} hidden, {} apps\n",
+            self.glass.is_some(),
+            taskbar::is_visible(),
+            taskbar::guards_showing(),
+            self.desktop_summary,
+            self.frames,
+            self.shell.phase(),
+            ctx.input(|i| i.focused),
+            self.win.as_ref().is_some_and(Win::is_in_front),
+            self.win.as_ref().is_some_and(Win::is_hidden),
+            self.loaded,
+            !self.springs.moving() && self.images.idle() && self.loading.is_none(),
+            self.browse.screen,
+            self.focused_name(),
+            self.query,
+            self.results.len(),
+            self.toast
+                .as_ref()
+                .map(|(text, _)| text.as_str())
+                .unwrap_or(""),
+            c.games.len(),
+            c.apps.len(),
+            c.all_games.len(),
+            c.hidden_games.len(),
+            c.all_apps.len(),
+        );
+        let state = format!(
+            "{state}optimize={} | busy={} | {}\n",
+            self.optimize.summary(&self.settings.baseline),
+            self.optimize.busy,
+            self.optimize.last_result,
+        );
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("state.txt"), state);
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+}
+
+impl eframe::App for PillApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Everything outside the pill and panel is see-through.
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        raw_input.events.append(&mut self.control_events);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        taskbar::restore_on_exit();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.frames += 1;
+        let now = ctx.input(|i| i.time);
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        let window = ui.max_rect();
+
+        if self.frames == 2 {
+            // The pill is on screen; read the library so the first opening
+            // has something to show.
+            self.start_loading(&ctx);
+        }
+        if self.frames == 4 && self.launch.welcome {
+            // Just set up on this PC: show the panel once and say so.
+            self.open(&ctx);
+            self.toast = Some((crate::setup::WELCOME.to_owned(), now + 15.0));
+        }
+        if self.frames < 5 {
+            ctx.request_repaint();
+        }
+        self.finish_loading();
+        self.look_for_artwork(&ctx);
+        self.finish_cover_change(&ctx, now);
+        self.take_glass_picture(&ctx);
+        if let Some(answer) = self
+            .autostart_check
+            .as_ref()
+            .and_then(|check| check.try_recv().ok())
+        {
+            self.starts_at_sign_in = answer;
+            self.autostart_check = None;
+        }
+        self.take_optimize_news(now);
+        self.follow_pointer();
+        self.handle_input(&ctx, window, now);
+        self.place_window(&ctx);
+
+        self.springs.begin_frame();
+        let progress = self
+            .springs
+            .value(widgets::key("pill-open", 0), self.shell.target(), dt);
+        let opening = self.springs.moving();
+        let was = self.shell.phase();
+        self.shell.tick(!opening);
+        if was == Phase::Closing && self.shell.phase() == Phase::Closed {
+            // The panel has shrunk away; make the window the pill again.
+            self.place_window(&ctx);
+            self.forget_at = Some(now + FORGET_AFTER);
+            ctx.request_repaint_after(Duration::from_secs_f64(FORGET_AFTER));
+        }
+        if self.shell.phase() == Phase::Closed
+            && self.forget_at.is_some_and(|at| now >= at)
+        {
+            // Closed for a while: let go of the covers, the icons and the
+            // glass picture, so they hold no graphics memory during a game.
+            self.forget_at = None;
+            self.images.forget();
+            self.glass = None;
+        }
+
+        // The sliver grows into the pill under the pointer, and whenever
+        // the panel is opening or open.
+        let peek_target = if self.hovering || self.shell.window_open() {
+            1.0
+        } else {
+            0.0
+        };
+        let peek = self
+            .springs
+            .value(widgets::key("pill-peek", 0), peek_target, dt)
+            .clamp(0.0, 1.0);
+
+        let clock = Now::read();
+        self.draw(ui, window, peek, progress, dt, clock, now);
+
+        if self.springs.moving() || self.shell.phase() == Phase::Opening {
+            ctx.request_repaint();
+        } else {
+            // Wake once a minute for the clock; otherwise stay idle.
+            ctx.request_repaint_after(Duration::from_secs(u64::from(60 - clock.second.min(59))));
+        }
+        self.run_control(&ctx, progress);
+    }
+}

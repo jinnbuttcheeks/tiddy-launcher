@@ -1,0 +1,367 @@
+//! Which screen is showing, and the state of the screens other than Home.
+
+use crate::model::Game;
+use crate::power::PowerAction;
+
+/// A top-level screen. The bumpers (or Tab) move between them in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Home,
+    Library,
+    Apps,
+    /// Desktop tidy-up and the taskbar switch.
+    Desktop,
+    /// The boot-time trimmer: what starts with Windows, and what is off.
+    Optimize,
+    Power,
+}
+
+impl Screen {
+    pub const ALL: [Screen; 6] = [
+        Screen::Home,
+        Screen::Library,
+        Screen::Apps,
+        Screen::Desktop,
+        Screen::Optimize,
+        Screen::Power,
+    ];
+
+    /// The name shown on the screen's tab.
+    pub fn title(self) -> &'static str {
+        match self {
+            Screen::Home => "Home",
+            Screen::Library => "Library",
+            Screen::Apps => "Apps",
+            Screen::Desktop => "Desktop",
+            Screen::Optimize => "Optimize",
+            Screen::Power => "Power",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
+    }
+
+    /// The screen to the right, wrapping round to Home.
+    pub fn next(self) -> Screen {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    /// The screen to the left, wrapping round to Power.
+    pub fn previous(self) -> Screen {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+/// Focus and scroll position of one grid screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridState {
+    pub focus: usize,
+    /// Columns in the grid as last drawn; needed to move up and down.
+    pub cols: usize,
+    /// Where the grid wants to be scrolled to.
+    pub scroll: f32,
+    /// True while the mouse wheel has set the scroll. The grid then stays
+    /// where the wheel put it instead of following the focused tile, until
+    /// the keyboard or a controller moves the focus again.
+    pub free: bool,
+}
+
+impl Default for GridState {
+    fn default() -> Self {
+        Self {
+            focus: 0,
+            cols: 1,
+            scroll: 0.0,
+            free: false,
+        }
+    }
+}
+
+/// One tile on the Library screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryItem<'a> {
+    Game(&'a Game),
+    /// A game the owner hid. Shown dimmed after the visible games.
+    Hidden(&'a Game),
+    /// The tile that adds a game by hand. Always last.
+    Add,
+}
+
+/// Number of tiles on the Library screen.
+pub fn library_len(games: &[Game], hidden: &[Game]) -> usize {
+    games.len() + hidden.len() + 1
+}
+
+/// The Library tile at `index`: visible games, then hidden ones, then Add.
+pub fn library_item<'a>(
+    games: &'a [Game],
+    hidden: &'a [Game],
+    index: usize,
+) -> Option<LibraryItem<'a>> {
+    if let Some(game) = games.get(index) {
+        Some(LibraryItem::Game(game))
+    } else if let Some(game) = hidden.get(index - games.len()) {
+        Some(LibraryItem::Hidden(game))
+    } else if index == games.len() + hidden.len() {
+        Some(LibraryItem::Add)
+    } else {
+        None
+    }
+}
+
+/// A row on the Power screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerEntry {
+    Pc(PowerAction),
+    /// Close Tiddy, leaving the desktop without the pill.
+    CloseTiddy,
+}
+
+impl PowerEntry {
+    pub const ALL: [PowerEntry; 5] = [
+        PowerEntry::Pc(PowerAction::Sleep),
+        PowerEntry::Pc(PowerAction::Restart),
+        PowerEntry::Pc(PowerAction::ShutDown),
+        PowerEntry::Pc(PowerAction::SignOut),
+        PowerEntry::CloseTiddy,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            PowerEntry::Pc(PowerAction::Sleep) => "Sleep",
+            PowerEntry::Pc(PowerAction::Restart) => "Restart",
+            PowerEntry::Pc(PowerAction::ShutDown) => "Shut down",
+            PowerEntry::Pc(PowerAction::SignOut) => "Sign out",
+            PowerEntry::CloseTiddy => "Close Tiddy",
+        }
+    }
+
+    /// What the row says while it waits for a second press.
+    pub fn confirm_text(self) -> &'static str {
+        match self {
+            PowerEntry::Pc(PowerAction::Restart) => "Press again to restart the PC",
+            PowerEntry::Pc(PowerAction::ShutDown) => "Press again to shut down the PC",
+            PowerEntry::Pc(PowerAction::SignOut) => "Press again to sign out of Windows",
+            _ => "",
+        }
+    }
+
+    /// True for actions that end the session and so ask before running.
+    pub fn needs_confirmation(self) -> bool {
+        matches!(
+            self,
+            PowerEntry::Pc(PowerAction::Restart | PowerAction::ShutDown | PowerAction::SignOut)
+        )
+    }
+}
+
+/// Focus and pending confirmation on the Power screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PowerState {
+    pub focus: usize,
+    /// The row waiting for a second press, if any.
+    pub confirming: Option<usize>,
+}
+
+impl PowerState {
+    /// Moves the focus by `delta` rows. Moving away cancels a confirmation.
+    pub fn move_by(&mut self, delta: i32) {
+        let last = PowerEntry::ALL.len() as i32 - 1;
+        let focus = (self.focus as i32 + delta).clamp(0, last) as usize;
+        if focus != self.focus {
+            self.confirming = None;
+        }
+        self.focus = focus;
+    }
+
+    /// Puts the focus on `row`, as the pointer does.
+    pub fn focus_on(&mut self, row: usize) {
+        self.move_by(row as i32 - self.focus as i32);
+    }
+
+    /// Accept was pressed. Returns the entry to carry out now, if any: some
+    /// entries run at once, the rest only on a second press.
+    pub fn accept(&mut self) -> Option<PowerEntry> {
+        let entry = *PowerEntry::ALL.get(self.focus)?;
+        if entry.needs_confirmation() && self.confirming != Some(self.focus) {
+            self.confirming = Some(self.focus);
+            return None;
+        }
+        self.confirming = None;
+        Some(entry)
+    }
+
+    /// Back was pressed. Returns true if it cancelled a confirmation, in
+    /// which case the screen stays put.
+    pub fn back(&mut self) -> bool {
+        self.confirming.take().is_some()
+    }
+}
+
+/// State of everything except the Home screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Browse {
+    pub screen: Screen,
+    pub library: GridState,
+    pub apps: GridState,
+    pub power: PowerState,
+}
+
+impl Default for Browse {
+    fn default() -> Self {
+        Self {
+            screen: Screen::Home,
+            library: GridState::default(),
+            apps: GridState::default(),
+            power: PowerState::default(),
+        }
+    }
+}
+
+impl Browse {
+    /// Switches screen. Leaving or entering the Power screen resets it.
+    pub fn go(&mut self, screen: Screen) {
+        if screen != self.screen {
+            // Arriving on Power always starts on Sleep with nothing pending,
+            // so a remembered focus on Restart or Shut down cannot be
+            // confirmed by two quick presses.
+            self.power = PowerState::default();
+        }
+        self.screen = screen;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{LaunchSpec, Source};
+
+    fn game(name: &str) -> Game {
+        Game {
+            id: format!("steam:{name}"),
+            source: Source::Steam,
+            name: name.to_owned(),
+            cover: None,
+            hero: None,
+            logo: None,
+            launch: LaunchSpec::SteamApp { appid: 1 },
+            last_played: None,
+            install_dir: None,
+            process_name: None,
+            missing: false,
+        }
+    }
+
+    #[test]
+    fn bumpers_cycle_through_the_screens_and_wrap() {
+        assert_eq!(Screen::Home.next(), Screen::Library);
+        assert_eq!(Screen::Library.next(), Screen::Apps);
+        assert_eq!(Screen::Apps.next(), Screen::Desktop);
+        assert_eq!(Screen::Desktop.next(), Screen::Optimize);
+        assert_eq!(Screen::Optimize.next(), Screen::Power);
+        assert_eq!(Screen::Power.next(), Screen::Home);
+        assert_eq!(Screen::Home.previous(), Screen::Power);
+        assert_eq!(Screen::Library.previous(), Screen::Home);
+    }
+
+    #[test]
+    fn library_lists_games_then_hidden_then_add() {
+        let games = [game("A"), game("B")];
+        let hidden = [game("H")];
+        assert_eq!(library_len(&games, &hidden), 4);
+        assert_eq!(
+            library_item(&games, &hidden, 0),
+            Some(LibraryItem::Game(&games[0]))
+        );
+        assert_eq!(
+            library_item(&games, &hidden, 1),
+            Some(LibraryItem::Game(&games[1]))
+        );
+        assert_eq!(
+            library_item(&games, &hidden, 2),
+            Some(LibraryItem::Hidden(&hidden[0]))
+        );
+        assert_eq!(library_item(&games, &hidden, 3), Some(LibraryItem::Add));
+        assert_eq!(library_item(&games, &hidden, 4), None);
+    }
+
+    #[test]
+    fn an_empty_library_still_offers_add() {
+        assert_eq!(library_len(&[], &[]), 1);
+        assert_eq!(library_item(&[], &[], 0), Some(LibraryItem::Add));
+    }
+
+    #[test]
+    fn sleep_and_exit_run_at_once() {
+        let mut power = PowerState::default();
+        assert_eq!(power.accept(), Some(PowerEntry::Pc(PowerAction::Sleep)));
+        power.focus_on(4);
+        assert_eq!(power.accept(), Some(PowerEntry::CloseTiddy));
+    }
+
+    #[test]
+    fn restart_shut_down_and_sign_out_need_a_second_press() {
+        for (row, action) in [
+            (1, PowerAction::Restart),
+            (2, PowerAction::ShutDown),
+            (3, PowerAction::SignOut),
+        ] {
+            let mut power = PowerState::default();
+            power.focus_on(row);
+            assert_eq!(power.accept(), None);
+            assert_eq!(power.confirming, Some(row));
+            assert_eq!(power.accept(), Some(PowerEntry::Pc(action)));
+            assert_eq!(power.confirming, None);
+        }
+    }
+
+    #[test]
+    fn moving_away_or_pressing_back_cancels_a_confirmation() {
+        let mut power = PowerState::default();
+        power.focus_on(2);
+        power.accept();
+        power.move_by(1);
+        assert_eq!(power.confirming, None);
+        // The new row needs its own two presses.
+        assert_eq!(power.accept(), None);
+        assert!(power.back());
+        assert_eq!(power.confirming, None);
+        assert!(!power.back());
+        // After a cancel, one press is again not enough.
+        assert_eq!(power.accept(), None);
+    }
+
+    #[test]
+    fn power_focus_stays_within_the_list() {
+        let mut power = PowerState::default();
+        power.move_by(-3);
+        assert_eq!(power.focus, 0);
+        power.move_by(99);
+        assert_eq!(power.focus, 4);
+    }
+
+    #[test]
+    fn leaving_the_power_screen_cancels_a_confirmation() {
+        let mut browse = Browse::default();
+        browse.go(Screen::Power);
+        browse.power.focus_on(1);
+        browse.power.accept();
+        browse.go(Screen::Home);
+        browse.go(Screen::Power);
+        assert_eq!(browse.power.confirming, None);
+        // It also comes back on Sleep, not on the row it was left on.
+        assert_eq!(browse.power.focus, 0);
+    }
+
+    #[test]
+    fn staying_on_the_power_screen_keeps_its_state() {
+        let mut browse = Browse::default();
+        browse.go(Screen::Power);
+        browse.power.focus_on(2);
+        browse.power.accept();
+        browse.go(Screen::Power);
+        assert_eq!(browse.power.focus, 2);
+        assert_eq!(browse.power.confirming, Some(2));
+    }
+}
