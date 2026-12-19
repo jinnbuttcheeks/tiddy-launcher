@@ -46,15 +46,32 @@ struct Spring {
 }
 
 /// A set of named springs that remembers whether anything is still moving.
-#[derive(Default)]
 pub struct Springs {
     map: HashMap<u64, Spring>,
     moving: bool,
+    /// Seconds a spring takes to visibly settle. `None` is no movement at
+    /// all: every value is at its target in the frame it is asked for.
+    response: Option<f32>,
+}
+
+impl Default for Springs {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            moving: false,
+            response: Some(Self::RESPONSE),
+        }
+    }
 }
 
 impl Springs {
-    /// Seconds the spring takes to visibly settle.
+    /// Seconds the spring takes to visibly settle, unless told otherwise.
     const RESPONSE: f32 = 0.28;
+
+    /// Sets how long movements take; `None` makes every change immediate.
+    pub fn set_response(&mut self, response: Option<f32>) {
+        self.response = response;
+    }
 
     /// Marks the start of a frame.
     pub fn begin_frame(&mut self) {
@@ -73,7 +90,13 @@ impl Springs {
             pos: target,
             vel: 0.0,
         });
-        let omega = std::f32::consts::TAU / Self::RESPONSE;
+        let Some(response) = self.response else {
+            // No movement: there is nothing to draw a second frame for.
+            spring.pos = target;
+            spring.vel = 0.0;
+            return target;
+        };
+        let omega = std::f32::consts::TAU / response;
         // Integrate in small steps so a long frame cannot make the spring unstable.
         let mut left = dt.clamp(0.0, 0.1);
         while left > 0.0 {

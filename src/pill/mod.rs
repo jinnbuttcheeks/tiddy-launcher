@@ -2356,6 +2356,7 @@ impl eframe::App for PillApp {
         self.handle_input(&ctx, window, now);
         self.place_window(&ctx);
 
+        self.springs.set_response(self.settings.animation.response());
         self.springs.begin_frame();
         let progress = self
             .springs

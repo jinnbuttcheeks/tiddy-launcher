@@ -5,4 +5,5 @@ pub mod grid;
 pub mod optimize;
 pub mod screens;
 pub mod search;
+pub mod theme;
 pub mod widgets;

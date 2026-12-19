@@ -32,6 +32,10 @@ pub struct Settings {
     /// Start Tiddy with administrator rights at sign-in, so that games
     /// which need them can be started without a prompt.
     pub run_as_admin: bool,
+    /// How much the interface moves. Instant unless the owner chooses more.
+    pub animation: crate::ui::theme::Animation,
+    /// Which look is in use.
+    pub look: crate::ui::theme::Look,
     /// Keep Steam running with administrator rights while Tiddy has them,
     /// so Steam can pass a controller to games that need those rights. Off
     /// unless the owner turns it on: everything Steam starts then has
@@ -118,6 +122,8 @@ impl Default for Settings {
             taskbar_auto_hide_before: false,
             run_as_admin: false,
             steam_as_admin: false,
+            animation: crate::ui::theme::Animation::Instant,
+            look: crate::ui::theme::Look::Dark,
             baseline_processes: 221,
             owner_apps: [
                 "claude.exe",
