@@ -1978,6 +1978,7 @@ dependencies = [
  "tempfile",
  "wgpu",
  "windows 0.101.0",
+ "windows-numerics 0.101.0",
  "winreg",
  "winresource",
 ]

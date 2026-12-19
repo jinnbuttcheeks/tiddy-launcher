@@ -1,6 +1,7 @@
 //! Tiddy as a pill: a small clock at the top of the desktop that opens into a
 //! compact panel.
 
+pub mod backdrop;
 pub mod fullscreen;
 pub mod geometry;
 pub mod ghost;
@@ -36,8 +37,6 @@ use hit::{Hit, Target};
 use panel::{DesktopRow, Found, Frame, HomeFocus, INK, MUTED, Zone};
 use state::{Phase, Shell};
 
-/// Radius of the panel's lower corners when fully open.
-const PANEL_RADIUS: f32 = crate::ui::theme::radius::PANEL;
 /// How long the pointer may be off a panel it opened by resting, before
 /// the panel closes again, in seconds.
 const LEAVE: f64 = 0.05;
@@ -61,9 +60,10 @@ pub struct PillLaunch {
 }
 
 /// The viewport the pill's window is created with: transparent, borderless,
-/// always on top, pill-sized, and not taking the focus.
-pub fn viewport(display: [f32; 2]) -> egui::ViewportBuilder {
-    let rect = geometry::window_rect(display_rect(display), false);
+/// always on top, sized for the closed pill in a look of `form`, and not
+/// taking the focus.
+pub fn viewport(display: [f32; 2], form: crate::ui::theme::Form) -> egui::ViewportBuilder {
+    let rect = geometry::window_rect(display_rect(display), false, form);
     egui::ViewportBuilder::default()
         .with_title("Tiddy")
         .with_decorations(false)
@@ -157,6 +157,11 @@ fn scan_for_optimize(data_dir: &std::path::Path, owner_apps: &[String]) -> Optim
     }
 }
 
+/// What the blur behind a glass capsule was last set to: whether it
+/// shows, its rectangle in screen pixels as `(x, y, width, height)`, and its
+/// corner radius in pixels.
+type BlurKey = (bool, Option<(i32, i32, i32, i32)>, i32);
+
 /// Application state for the pill and its panel.
 pub struct PillApp {
     launch: PillLaunch,
@@ -166,9 +171,18 @@ pub struct PillApp {
     shell: Shell,
     springs: Springs,
     images: Images,
-    /// What the window was last placed for: open or closed, and on which
-    /// display.
-    placed: Option<(bool, Option<Monitor>)>,
+    /// What the window was last placed for: open or closed, on which
+    /// display, and for which look's form.
+    placed: Option<(bool, Option<Monitor>, crate::ui::theme::Form)>,
+    /// The live blur behind a glass capsule, made the first time a glass
+    /// look is drawn.
+    backdrop: Option<backdrop::Backdrop>,
+    /// True once making the blur has been tried, so a failure is not
+    /// retried on every frame.
+    backdrop_tried: bool,
+    /// What the blur was last set to: whether it shows, its rectangle in
+    /// screen pixels, and its corner radius in pixels.
+    blur_key: Option<BlurKey>,
     /// How many more frames the window's place is checked after it was
     /// moved to a display with another scale, where Windows resizes it.
     settle: u8,
@@ -221,6 +235,9 @@ pub struct PillApp {
     /// True while the pointer is on the closed pill, which makes it grow
     /// from its sliver.
     hovering: bool,
+    /// Test hook: the pointer taken as on the closed pill, or as off it,
+    /// whatever the real pointer does. It never opens the panel.
+    peek_forced: Option<bool>,
     /// When the pointer came to rest on the closed pill.
     hover_since: Option<f64>,
     /// False from a close until the pointer has left the pill, so that a
@@ -324,6 +341,9 @@ impl PillApp {
             springs: Springs::default(),
             images: Images::default(),
             placed: None,
+            backdrop: None,
+            backdrop_tried: false,
+            blur_key: None,
             settle: 0,
             monitor: None,
             monitor_shared,
@@ -353,6 +373,7 @@ impl PillApp {
             hits: Vec::new(),
             last_pointer: None,
             hovering: false,
+            peek_forced: None,
             hover_since: None,
             dwell_armed: true,
             opened_by_hover: false,
@@ -493,18 +514,15 @@ impl PillApp {
     // ----- opening and closing -------------------------------------------
 
     /// Resizes and moves the window to suit the shell's phase.
+    ///
+    /// The window's size depends on the look, since a floating capsule needs
+    /// room round it, so a change of look while running places it again.
     fn place_window(&mut self, ctx: &egui::Context) {
         let open = self.shell.window_open();
-        let size = if open {
-            (
-                geometry::PANEL.x + geometry::SHADOW * 2.0,
-                geometry::PANEL.y + geometry::SHADOW,
-            )
-        } else {
-            (geometry::PILL.x, geometry::PILL.y)
-        };
-        let wanted = self.monitor.map(|monitor| monitor.top_centre(size));
-        if self.placed == Some((open, self.monitor)) {
+        let form = self.settings.look.theme().form;
+        let size = geometry::window_size(open, form);
+        let wanted = self.monitor.map(|monitor| monitor.top_centre((size.x, size.y)));
+        if self.placed == Some((open, self.monitor, form)) {
             // Moving to a display with another scale makes Windows resize
             // the window on its own; put it right for a few frames after.
             if self.settle > 0 {
@@ -518,7 +536,7 @@ impl PillApp {
             }
             return;
         }
-        self.placed = Some((open, self.monitor));
+        self.placed = Some((open, self.monitor, form));
         match (&self.win, wanted) {
             // On a display the pointer chose, the window is placed in that
             // display's own pixels.
@@ -528,10 +546,54 @@ impl PillApp {
                 ctx.request_repaint();
             }
             _ => {
-                let rect = geometry::window_rect(display_rect(self.launch.display), open);
+                let rect = geometry::window_rect(display_rect(self.launch.display), open, form);
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(rect.size()));
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(rect.min));
             }
+        }
+    }
+
+    /// Puts the live blur behind the `capsule`, drawn in `window` with
+    /// corners of `radius` points, or hides it. It shows only for a glass
+    /// look, while the capsule is more than the resting sliver (`amount`
+    /// above zero), and while no full-screen program is in front. It is made
+    /// the first time a glass look needs it.
+    ///
+    /// Windows is told only when one of those, the capsule's place or the
+    /// window's place has changed, so an idle pill costs nothing here.
+    fn place_blur(&mut self, ctx: &egui::Context, window: Rect, capsule: Rect, radius: f32, amount: f32) {
+        let glass = self.settings.look.theme().glass.is_some();
+        let scale = ctx.pixels_per_point();
+        let origin = ctx.input(|i| i.viewport().inner_rect).map(|inner| {
+            (
+                (inner.left() * scale).round() as i32,
+                (inner.top() * scale).round() as i32,
+            )
+        });
+        let (left, top, right, bottom) = geometry::to_pixels(capsule, window, scale);
+        let wanted = glass
+            && amount > 0.0
+            && !self.win.as_ref().is_some_and(Win::is_hidden)
+            && !fullscreen::full_screen_in_front();
+        let rect = origin.map(|(x, y)| (x + left, y + top, right - left, bottom - top));
+        let key = (wanted, rect, (radius * scale).round() as i32);
+        if self.blur_key == Some(key) {
+            return;
+        }
+        self.blur_key = Some(key);
+        if glass && self.backdrop.is_none() && !self.backdrop_tried {
+            self.backdrop_tried = true;
+            self.backdrop = self.win.as_ref().and_then(|win| backdrop::Backdrop::create(win.raw()));
+        }
+        let Some(blur) = &mut self.backdrop else {
+            return;
+        };
+        match rect.filter(|_| wanted) {
+            Some(rect) => {
+                blur.set_rect(rect, radius * scale);
+                blur.show();
+            }
+            None => blur.hide(),
         }
     }
 
@@ -571,6 +633,10 @@ impl PillApp {
         self.start_loading(ctx);
         self.forget_at = None;
         if let Some(win) = &self.win {
+            // Whether a game is in front decides whether the panel may have
+            // the blur behind it. It is looked at now, before the panel
+            // takes the keyboard, rather than up to a second late.
+            fullscreen::check_now(win.raw());
             win.set_panel_open(true);
             if take_keyboard {
                 win.take_focus();
@@ -1680,7 +1746,7 @@ impl PillApp {
         if !self.shell.accepts_input() {
             // Closed: the pill grows under the pointer, and the panel opens
             // on a click, or once the pointer has rested there a moment.
-            self.hovering = pointer_on;
+            self.hovering = self.peek_forced.unwrap_or(pointer_on);
             if !pointer_on {
                 self.hover_since = None;
                 self.dwell_armed = true;
@@ -2027,7 +2093,8 @@ impl PillApp {
         now: f64,
     ) {
         let painter = ui.painter();
-        let card = geometry::card_rect(window);
+        let form = self.settings.look.theme().form;
+        let card = geometry::card_rect(window, form);
 
         // While a game is drawing, the pill shows the graphics card's and
         // the processor's temperature and the frame rate: in small text at
@@ -2045,7 +2112,7 @@ impl PillApp {
         } else {
             geometry::SLIVER
         };
-        let panel_rect = geometry::shown_rect(window, rest, peek, progress);
+        let panel_rect = geometry::shown_rect(window, form, rest, peek, progress);
 
         // The panel takes on the colour of the focused game's cover.
         let focused_cover = match self.browse.screen {
@@ -2087,30 +2154,52 @@ impl PillApp {
         );
         let tab_fade = widgets::ease_out(self.springs.value(widgets::key("tab-fade", 0), 1.0, dt));
 
-        // A notch: flush with the top edge, rounded below.
+        // The sliver's ends are round; the pill is round at the ends; the
+        // panel's corners are the look's own.
+        let shown = geometry::amount(peek, progress);
         let rest_radius = widgets::lerp(rest.y / 2.0, geometry::PILL.y / 2.0, peek);
-        let radius = widgets::lerp(rest_radius, PANEL_RADIUS, progress).round() as u8;
-        panel::backdrop(painter, panel_rect, radius, theme.ground, theme.line, progress);
+        let radius = widgets::lerp(rest_radius, form.panel_radius, progress).round() as u8;
+        // A floating capsule is rounded all round. One on the top edge is a
+        // notch, square above and rounded below, except that the light
+        // sliver at rest is round at all four corners, and the ground under
+        // it must not show past them.
+        let top = if form.floats() {
+            radius
+        } else if line.is_none() {
+            (f32::from(radius) * (1.0 - shown)).round() as u8
+        } else {
+            0
+        };
+        let corners = egui::CornerRadius {
+            nw: top,
+            ne: top,
+            sw: radius,
+            se: radius,
+        };
 
-        // Cut the window to the panel's current rectangle while it grows and
-        // shrinks, so clicks beside it reach whatever is underneath.
-        let shape = geometry::window_shape(panel_rect, window, ui.ctx().pixels_per_point());
+        // Cut the window to the capsule's current rectangle while it grows
+        // and shrinks, so clicks beside it reach whatever is underneath, and
+        // put the blur behind it.
+        let scale = ui.ctx().pixels_per_point();
+        let shape = geometry::window_shape(panel_rect, window, form, shown, scale);
         if shape != self.shape {
             self.shape = shape;
             if let Some(win) = &self.win {
                 win.set_shape(shape);
             }
         }
+        self.place_blur(ui.ctx(), window, panel_rect, f32::from(radius), shown);
+        let blurred = self.backdrop.as_ref().is_some_and(backdrop::Backdrop::is_showing);
+        panel::backdrop(painter, panel_rect, corners, &theme, progress, shown, blurred);
 
         // At rest the sliver is a light bar, so it can be found on a dark
         // screen; it darkens into the pill as it grows. The strip with the
         // readings stays dark, so its small text can be read.
-        let shown = peek.max(progress);
         match &line {
             None if shown < 1.0 => {
                 painter.rect_filled(
                     panel_rect,
-                    radius,
+                    corners,
                     egui::Color32::from_gray(190).gamma_multiply(1.0 - shown),
                 );
             }
@@ -2126,7 +2215,7 @@ impl PillApp {
             _ => {}
         }
 
-        let pill = geometry::pill_rect(window);
+        let pill = geometry::pill_rect(window, form, shown);
         let reading = shown > 0.5 && progress < 0.5;
         let line = line.filter(|_| reading);
         if let Some(line) = &line {
@@ -2386,7 +2475,12 @@ impl PillApp {
     }
 
     /// The control test hook. Commands, one per line in `cmd.txt`:
-    /// `toggle`, `key <name>`, `pad <name>`, `text <words>`, `snap <file>`.
+    /// `toggle`, `key <name>`, `pad <name>`, `text <words>`, `snap <file>`,
+    /// `look dark|amoled|liquid` (the look, in memory only: the settings
+    /// file is not written, so the owner's own choice is untouched), and
+    /// `peek on|off` (the pointer taken as on the closed pill or off it,
+    /// whatever the real pointer does, so the pill can be seen grown
+    /// without a mouse; it never opens the panel).
     fn run_control(&mut self, ctx: &egui::Context, progress: f32) {
         let Some(dir) = self.launch.control.clone() else {
             return;
@@ -2426,6 +2520,25 @@ impl PillApp {
                         }));
                     }
                     "text" => self.control_events.push(egui::Event::Text(rest.to_owned())),
+                    "look" => {
+                        use crate::ui::theme::Look;
+                        if let Some(look) = match rest {
+                            "dark" => Some(Look::Dark),
+                            "amoled" => Some(Look::Amoled),
+                            "liquid" => Some(Look::Liquid),
+                            _ => None,
+                        } {
+                            // Deliberately not saved.
+                            self.settings.look = look;
+                        }
+                    }
+                    "peek" => {
+                        self.peek_forced = match rest {
+                            "on" => Some(true),
+                            "off" => Some(false),
+                            _ => None,
+                        };
+                    }
                     "pad" => {
                         let nav = match rest {
                             "Left" => Some(Nav::Left),
@@ -2473,7 +2586,9 @@ impl PillApp {
         }
         let c = &self.content;
         let state = format!(
-            "taskbar_visible={}\nguards_showing={}\ndesktop={}\nframe={}\nphase={:?}\nprogress={progress:.2}\nfocused_window={}\nin_front={}\nhidden={}\nloaded={}\nsettled={}\nscreen={:?}\nfocused={}\nquery={}\nresults={}\ntoast={}\ncounts={} home games, {} home apps, {} games, {} hidden, {} apps\n",
+            "look={:?}\nblur={}\ntaskbar_visible={}\nguards_showing={}\ndesktop={}\nframe={}\nphase={:?}\nprogress={progress:.2}\nfocused_window={}\nin_front={}\nhidden={}\nloaded={}\nsettled={}\nscreen={:?}\nfocused={}\nquery={}\nresults={}\ntoast={}\ncounts={} home games, {} home apps, {} games, {} hidden, {} apps\n",
+            self.settings.look,
+            self.backdrop.as_ref().is_some_and(backdrop::Backdrop::is_showing),
             taskbar::is_visible(),
             taskbar::guards_showing(),
             self.desktop_summary,

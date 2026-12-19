@@ -71,6 +71,46 @@ pub fn is_full_screen(foreground: Foreground) -> bool {
     foreground.shell_says_busy || (foreground.covers_display && !foreground.maximized)
 }
 
+/// True while a full-screen program, exclusive or borderless, is in front,
+/// as last found. The blur behind a glass capsule is kept off while it is,
+/// because Windows would otherwise work the blur out again for every frame
+/// the program draws.
+static FULL_SCREEN_IN_FRONT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a full-screen program was in front when last looked at: once a
+/// second by [`watch`], and by [`check_now`].
+pub fn full_screen_in_front() -> bool {
+    FULL_SCREEN_IN_FRONT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Looks at the window in front now, rather than waiting up to a second
+/// for [`watch`], and returns whether it is a full-screen program. `own` is
+/// Tiddy's window handle. While Tiddy itself is in front, the program
+/// behind it keeps the answer it had, since it is still drawing there.
+pub fn check_now(own: isize) -> bool {
+    note(own, read(own));
+    full_screen_in_front()
+}
+
+/// Records whether `foreground` is a full-screen program, unless the window
+/// in front is Tiddy's own: the panel holding the keyboard over a game does
+/// not stop the game drawing behind it.
+fn note(own: isize, foreground: Foreground) {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    // SAFETY: GetForegroundWindow takes no arguments.
+    if unsafe { GetForegroundWindow() }.0 as isize == own {
+        return;
+    }
+    let full = is_full_screen(foreground);
+    FULL_SCREEN_IN_FRONT.store(full, std::sync::atomic::Ordering::Relaxed);
+    if full {
+        // Off at once, from this thread: the pill may be idle and not
+        // drawing, and a blur left over a game would cost it every frame.
+        super::backdrop::hide_from_any_thread();
+    }
+}
+
 /// Window classes that belong to the Windows shell and cover the display
 /// without being a full-screen program.
 pub fn is_shell_class(class: &str) -> bool {
@@ -172,6 +212,7 @@ pub fn watch(win: crate::win::Win) {
             win.note_foreground();
             // An open panel is Tiddy in front, which never counts.
             let foreground = read(win.raw());
+            note(win.raw(), foreground);
             // The taskbar's guard windows step aside for a full-screen
             // program, whether or not the panel happens to be open.
             crate::taskbar::set_full_screen_in_front(is_full_screen(foreground));
