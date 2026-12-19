@@ -39,8 +39,6 @@ use state::{Phase, Shell};
 
 /// Radius of the panel's lower corners when fully open.
 const PANEL_RADIUS: f32 = crate::ui::theme::radius::PANEL;
-/// How long the pointer rests on the pill before the panel opens, in seconds.
-const DWELL: f64 = 0.4;
 /// How long the pointer may be off a panel it opened by resting, before
 /// the panel closes again, in seconds.
 const LEAVE: f64 = 0.05;
@@ -93,6 +91,31 @@ enum DesktopAction {
     StartAtSignIn,
     RunAsAdmin,
     SteamAdmin,
+    /// Settings: which look.
+    Look,
+    /// Settings: how much moves.
+    Animation,
+    /// Settings: how long the pointer rests before the panel opens.
+    HoverOpen,
+    /// Settings: temperatures and frame rate on the pill during a game.
+    Readings,
+}
+
+/// The choices for how long the pointer rests on the pill before the
+/// panel opens, with what each is called. `None` is a click only.
+const HOVER_CHOICES: [(Option<u32>, &str); 5] = [
+    (Some(0), "At once"),
+    (Some(200), "0.2 s"),
+    (Some(400), "0.4 s"),
+    (Some(800), "0.8 s"),
+    (None, "Click only"),
+];
+
+/// The value after `current` in `choices`, going round. A value that is
+/// not among them is followed by the first.
+fn next_choice<T: PartialEq + Copy>(choices: &[T], current: T) -> T {
+    let at = choices.iter().position(|choice| *choice == current);
+    choices[at.map_or(0, |at| (at + 1) % choices.len())]
 }
 
 /// What a background thread reports to the Optimize tab.
@@ -219,6 +242,8 @@ pub struct PillApp {
     tint: [u8; 3],
     /// Which row of the Desktop tab has the focus.
     desktop_focus: DesktopAction,
+    /// The control in focus on the Settings screen.
+    settings_focus: DesktopAction,
     /// What the Desktop tab says about the icons, or why it cannot tidy.
     desktop_summary: String,
     /// Whether Tiddy is registered to start at sign-in, as last checked.
@@ -324,6 +349,7 @@ impl PillApp {
             shape: (0, 0, 0, 0, 0),
             tint: [70, 70, 70],
             desktop_focus: DesktopAction::Tidy,
+            settings_focus: DesktopAction::Look,
             desktop_summary: String::new(),
             starts_at_sign_in: false,
             autostart_check: None,
@@ -1007,6 +1033,78 @@ impl PillApp {
         )
     }
 
+    /// The rows of the list screen that is showing: Desktop or Settings.
+    fn list_rows(&self) -> Vec<(DesktopAction, DesktopRow)> {
+        if self.browse.screen == Screen::Settings {
+            self.settings_rows()
+        } else {
+            self.desktop_rows()
+        }
+    }
+
+    /// The control in focus on the list screen that is showing.
+    fn list_focus(&self) -> DesktopAction {
+        if self.browse.screen == Screen::Settings {
+            self.settings_focus
+        } else {
+            self.desktop_focus
+        }
+    }
+
+    fn set_list_focus(&mut self, action: DesktopAction) {
+        if self.browse.screen == Screen::Settings {
+            self.settings_focus = action;
+        } else {
+            self.desktop_focus = action;
+        }
+    }
+
+    /// The rows of the Settings screen, in order: how Tiddy looks and
+    /// moves, how it opens, what it shows, and how it starts.
+    fn settings_rows(&self) -> Vec<(DesktopAction, DesktopRow)> {
+        let choice = |title: &'static str, value: &'static str| DesktopRow {
+            title,
+            on: None,
+            value: Some(value),
+        };
+        let switch = |title: &'static str, on: bool| DesktopRow {
+            title,
+            on: Some(on),
+            value: None,
+        };
+        let hover = HOVER_CHOICES
+            .iter()
+            .find(|(ms, _)| *ms == self.settings.hover_open_ms)
+            .map_or("Custom", |(_, name)| name);
+        let mut rows = vec![
+            (DesktopAction::Look, choice("Look", self.settings.look.title())),
+            (
+                DesktopAction::Animation,
+                choice("Animation", self.settings.animation.title()),
+            ),
+            (DesktopAction::HoverOpen, choice("Open when the pointer rests", hover)),
+            (
+                DesktopAction::Readings,
+                switch("Temperatures and frame rate in games", self.settings.show_readings),
+            ),
+            (
+                DesktopAction::StartAtSignIn,
+                switch("Start at sign-in", self.starts_at_sign_in),
+            ),
+            (
+                DesktopAction::RunAsAdmin,
+                switch("Run as administrator", self.settings.run_as_admin),
+            ),
+        ];
+        if self.settings.run_as_admin {
+            rows.push((
+                DesktopAction::SteamAdmin,
+                switch("Steam as administrator", self.settings.steam_as_admin),
+            ));
+        }
+        rows
+    }
+
     /// The rows of the Desktop tab, in order.
     fn desktop_rows(&self) -> Vec<(DesktopAction, DesktopRow)> {
         let mut rows = vec![(
@@ -1014,6 +1112,7 @@ impl PillApp {
             DesktopRow {
                 title: "Tidy desktop now",
                 on: None,
+                value: None,
             },
         )];
         if desktop::has_record(&self.data_dir) {
@@ -1022,6 +1121,7 @@ impl PillApp {
                 DesktopRow {
                     title: "Put icons back",
                     on: None,
+                    value: None,
                 },
             ));
         }
@@ -1030,6 +1130,7 @@ impl PillApp {
             DesktopRow {
                 title: "Keep tidy",
                 on: Some(self.settings.keep_tidy),
+                value: None,
             },
         ));
         rows.push((
@@ -1037,31 +1138,9 @@ impl PillApp {
             DesktopRow {
                 title: "Hide taskbar",
                 on: Some(self.settings.hide_taskbar),
+                value: None,
             },
         ));
-        rows.push((
-            DesktopAction::StartAtSignIn,
-            DesktopRow {
-                title: "Start at sign-in",
-                on: Some(self.starts_at_sign_in),
-            },
-        ));
-        rows.push((
-            DesktopAction::RunAsAdmin,
-            DesktopRow {
-                title: "Run as administrator",
-                on: Some(self.settings.run_as_admin),
-            },
-        ));
-        if self.settings.run_as_admin {
-            rows.push((
-                DesktopAction::SteamAdmin,
-                DesktopRow {
-                    title: "Steam as administrator",
-                    on: Some(self.settings.steam_as_admin),
-                },
-            ));
-        }
         rows
     }
 
@@ -1070,9 +1149,10 @@ impl PillApp {
     /// when the "Put icons back" row appears or goes. If the focused control
     /// has gone, the first row has it.
     fn desktop_focus_index(&self) -> usize {
-        self.desktop_rows()
+        let focus = self.list_focus();
+        self.list_rows()
             .iter()
-            .position(|(action, _)| *action == self.desktop_focus)
+            .position(|(action, _)| *action == focus)
             .unwrap_or(0)
     }
 
@@ -1141,6 +1221,24 @@ impl PillApp {
                         Err(error) => self.complain(error, now),
                     }
                 }
+            }
+            DesktopAction::Look => {
+                self.settings.look = next_choice(&crate::ui::theme::Look::ALL, self.settings.look);
+                self.save_settings();
+            }
+            DesktopAction::Animation => {
+                self.settings.animation =
+                    next_choice(&crate::ui::theme::Animation::ALL, self.settings.animation);
+                self.save_settings();
+            }
+            DesktopAction::HoverOpen => {
+                let choices = HOVER_CHOICES.map(|(ms, _)| ms);
+                self.settings.hover_open_ms = next_choice(&choices, self.settings.hover_open_ms);
+                self.save_settings();
+            }
+            DesktopAction::Readings => {
+                self.settings.show_readings = !self.settings.show_readings;
+                self.save_settings();
             }
             DesktopAction::SteamAdmin => {
                 // For games that need administrator rights and a controller
@@ -1403,20 +1501,25 @@ impl PillApp {
                     _ => {}
                 }
             }
-            Screen::Desktop => {
-                let rows = self.desktop_rows();
+            Screen::Desktop | Screen::Settings => {
+                let rows = self.list_rows();
                 let at = self.desktop_focus_index();
                 let step = |to: usize| rows.get(to).map(|(action, _)| *action);
                 match nav {
                     Nav::Up => {
-                        self.desktop_focus =
-                            step(at.saturating_sub(1)).unwrap_or(self.desktop_focus)
+                        if let Some(action) = step(at.saturating_sub(1)) {
+                            self.set_list_focus(action);
+                        }
                     }
-                    Nav::Down => self.desktop_focus = step(at + 1).unwrap_or(self.desktop_focus),
+                    Nav::Down => {
+                        if let Some(action) = step(at + 1) {
+                            self.set_list_focus(action);
+                        }
+                    }
                     Nav::Accept => {
                         // Act on the row that is actually showing the focus.
                         if let Some(action) = step(at) {
-                            self.desktop_focus = action;
+                            self.set_list_focus(action);
                             self.run_desktop(action, now);
                         }
                     }
@@ -1462,7 +1565,8 @@ impl PillApp {
 
     /// Switches tab.
     fn go(&mut self, screen: Screen, ctx: &egui::Context) {
-        if screen == Screen::Desktop && self.browse.screen != Screen::Desktop {
+        // Both list screens show switches whose state is read from Windows.
+        if matches!(screen, Screen::Desktop | Screen::Settings) && self.browse.screen != screen {
             self.refresh_desktop_summary();
         }
         if screen == Screen::Optimize && self.browse.screen != Screen::Optimize {
@@ -1528,13 +1632,17 @@ impl PillApp {
             }
             if ctx.input(|i| i.pointer.primary_clicked()) {
                 self.open(ctx);
-            } else if pointer_on && self.dwell_armed {
+            } else if pointer_on
+                && self.dwell_armed
+                && let Some(rest) = self.settings.hover_open_ms
+            {
+                let rest = f64::from(rest) / 1000.0;
                 let since = *self.hover_since.get_or_insert(now);
-                if now - since >= DWELL {
+                if now - since >= rest {
                     self.open_with(ctx, false);
                     self.opened_by_hover = true;
                 } else {
-                    ctx.request_repaint_after(Duration::from_secs_f64(DWELL - (now - since)));
+                    ctx.request_repaint_after(Duration::from_secs_f64(rest - (now - since)));
                 }
             }
             return;
@@ -1721,9 +1829,9 @@ impl PillApp {
                 Screen::Apps => self.browse.apps.focus = index,
                 Screen::Power => self.browse.power.focus_on(index),
                 Screen::Optimize => self.optimize.focus_on(index),
-                Screen::Desktop => {
-                    if let Some((action, _)) = self.desktop_rows().get(index) {
-                        self.desktop_focus = *action;
+                Screen::Desktop | Screen::Settings => {
+                    if let Some((action, _)) = self.list_rows().get(index) {
+                        self.set_list_focus(*action);
                     }
                 }
             },
@@ -1835,6 +1943,7 @@ impl PillApp {
             Screen::Optimize if self.optimize.confirming.is_some() => confirm,
             Screen::Power if self.browse.power.confirming.is_some() => confirm,
             Screen::Optimize => vec![key("A", "Enter", "Tick or choose"), close],
+            Screen::Settings => vec![key("A", "Enter", "Change"), close],
             Screen::Desktop | Screen::Power => vec![key("A", "Enter", "Choose"), close],
         };
         let hint = parts.join("   \u{b7}   ");
@@ -1859,7 +1968,12 @@ impl PillApp {
         // the processor's temperature and the frame rate: in small text at
         // rest, and beside the clock under the pointer. A thread reads them
         // and asks for a frame only when the line has changed.
-        let line = self.stats.lock().ok().and_then(|line| line.clone());
+        let line = self
+            .stats
+            .lock()
+            .ok()
+            .and_then(|line| line.clone())
+            .filter(|_| self.settings.show_readings);
         let stats_text = line.clone();
         let rest = if line.is_some() {
             geometry::READOUT
@@ -2028,6 +2142,8 @@ impl PillApp {
             fade: tab_fade,
             dt,
             icon_cache: &icon_cache,
+            theme,
+            accent: tint,
         };
         match self.browse.screen {
             Screen::Home => shell::home(
@@ -2070,18 +2186,23 @@ impl PillApp {
                 &mut self.springs,
                 &mut self.hits,
             ),
-            Screen::Desktop => {
+            Screen::Desktop | Screen::Settings => {
                 let rows: Vec<DesktopRow> = self
-                    .desktop_rows()
+                    .list_rows()
                     .into_iter()
                     .map(|(_, row)| row)
                     .collect();
                 let focus = self.desktop_focus_index();
+                let about = concat!("Tiddy ", env!("CARGO_PKG_VERSION"));
                 panel::desktop(
                     &frame,
                     &rows,
                     focus,
-                    &self.desktop_summary,
+                    if self.browse.screen == Screen::Settings {
+                        about
+                    } else {
+                        &self.desktop_summary
+                    },
                     &mut self.springs,
                     &mut self.hits,
                 );
@@ -2176,12 +2297,15 @@ impl PillApp {
                     "Add an app".to_owned()
                 })
             }
-            Screen::Desktop => {
-                self.desktop_rows()
+            Screen::Desktop | Screen::Settings => {
+                self.list_rows()
                     .get(self.desktop_focus_index())
-                    .map(|(_, row)| match row.on {
-                        Some(on) => format!("{} ({})", row.title, if on { "on" } else { "off" }),
-                        None => row.title.to_owned(),
+                    .map(|(_, row)| match (row.value, row.on) {
+                        (Some(value), _) => format!("{} ({value})", row.title),
+                        (None, Some(on)) => {
+                            format!("{} ({})", row.title, if on { "on" } else { "off" })
+                        }
+                        (None, None) => row.title.to_owned(),
                     })
             }
             Screen::Optimize => match self.optimize.entry(self.optimize.list.focus) {

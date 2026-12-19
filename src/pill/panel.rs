@@ -79,6 +79,10 @@ pub struct Frame<'a> {
     pub dt: f32,
     /// Folder where extracted app icons are cached.
     pub icon_cache: &'a Path,
+    /// The look in use.
+    pub theme: crate::ui::theme::Theme,
+    /// The colour the focused game lends, or the look's own accent.
+    pub accent: Color32,
 }
 
 impl Frame<'_> {
@@ -211,7 +215,23 @@ fn focus_frame(painter: &Painter, frame: &Frame<'_>, rect: Rect, strength: f32) 
         painter.rect_stroke(
             rect.expand(3.0),
             RADIUS + 3.0,
-            Stroke::new(2.0, frame.c(INK).gamma_multiply(strength)),
+            Stroke::new(2.0, frame.c(frame.accent).gamma_multiply(strength)),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+/// Corner radius of a row in a list.
+const ROW_RADIUS: f32 = crate::ui::theme::radius::ROW;
+
+/// The thin outline, in the accent, of the row in focus. `strength` is how
+/// far the focus has arrived, 0 to 1.
+fn row_edge(painter: &Painter, frame: &Frame<'_>, rect: Rect, strength: f32) {
+    if strength > 0.01 {
+        painter.rect_stroke(
+            rect,
+            ROW_RADIUS,
+            Stroke::new(1.0, frame.c(frame.accent).gamma_multiply(0.42 * strength)),
             StrokeKind::Inside,
         );
     }
@@ -400,7 +420,12 @@ pub(super) fn search_results(
             Pos2::new(frame.area.left(), top + index as f32 * (row_h + 6.0)),
             Vec2::new(frame.area.width(), row_h),
         );
-        painter.rect_filled(row, RADIUS, frame.c(lerp_color(GROUND, TILE, f)));
+        painter.rect_filled(
+            row,
+            RADIUS,
+            frame.c(lerp_color(frame.theme.ground, frame.theme.selected, f)),
+        );
+        row_edge(painter, frame, row, f);
         let thumb = Rect::from_center_size(
             Pos2::new(row.left() + 34.0, row.center().y),
             Vec2::splat(40.0),
@@ -724,7 +749,12 @@ pub fn power(frame: &Frame<'_>, state: &PowerState, springs: &mut Springs, hits:
         );
         // The focused row is filled with ink and its text takes the ground
         // colour, so the choice reads at a glance.
-        painter.rect_filled(rect, RADIUS, frame.c(lerp_color(TILE, INK, f)));
+        painter.rect_filled(
+            rect,
+            ROW_RADIUS,
+            frame.c(lerp_color(frame.theme.raised, frame.theme.selected, f)),
+        );
+        row_edge(painter, frame, rect, f);
         let text = if state.confirming == Some(index) {
             entry.confirm_text()
         } else {
@@ -736,7 +766,7 @@ pub fn power(frame: &Frame<'_>, state: &PowerState, springs: &mut Springs, hits:
             Align2::LEFT_CENTER,
             text,
             w::font(16.0, Weight::Semibold),
-            frame.c(lerp_color(INK, GROUND, f)),
+            frame.c(lerp_color(frame.theme.mid, frame.theme.ink, f)),
         );
         hits.push(Hit {
             rect,
@@ -751,6 +781,9 @@ pub struct DesktopRow {
     pub title: &'static str,
     /// For a switch, whether it is on. `None` for a button.
     pub on: Option<bool>,
+    /// For a choice among several, the one chosen. Shown in place of On
+    /// and Off.
+    pub value: Option<&'static str>,
 }
 
 /// The Desktop tab: tidy-up and the taskbar switch.
@@ -763,7 +796,7 @@ pub fn desktop(
     hits: &mut Vec<Hit>,
 ) {
     let painter = frame.ui.painter();
-    let size = Vec2::new(420.0, 52.0);
+    let size = Vec2::new(480.0, 48.0);
     let mut bottom = frame.area.top();
     for (index, row) in rows.iter().enumerate() {
         let focused = index == focus;
@@ -775,13 +808,18 @@ pub fn desktop(
         let rect = Rect::from_min_size(
             Pos2::new(
                 frame.area.left(),
-                frame.area.top() + 8.0 + index as f32 * (size.y + 8.0),
+                frame.area.top() + 8.0 + index as f32 * (size.y + 6.0),
             ),
             size,
         );
         bottom = rect.bottom();
-        painter.rect_filled(rect, RADIUS, frame.c(lerp_color(TILE, INK, f)));
-        let ink = frame.c(lerp_color(INK, GROUND, f));
+        painter.rect_filled(
+            rect,
+            ROW_RADIUS,
+            frame.c(lerp_color(frame.theme.raised, frame.theme.selected, f)),
+        );
+        row_edge(painter, frame, rect, f);
+        let ink = frame.c(lerp_color(frame.theme.mid, frame.theme.ink, f));
         w::text(
             painter,
             Pos2::new(rect.left() + 20.0, rect.center().y),
@@ -790,14 +828,17 @@ pub fn desktop(
             w::font(16.0, Weight::Semibold),
             ink,
         );
-        if let Some(on) = row.on {
+        let value = row.value.or(row.on.map(|on| if on { "On" } else { "Off" }));
+        if let Some(value) = value {
+            // A switch that is off is quieter than one that is on.
+            let lit = row.on != Some(false);
             w::text(
                 painter,
                 Pos2::new(rect.right() - 20.0, rect.center().y),
                 Align2::RIGHT_CENTER,
-                if on { "On" } else { "Off" },
-                w::font(15.0, if on { Weight::Bold } else { Weight::Regular }),
-                ink,
+                value,
+                w::font(14.0, if lit { Weight::Semibold } else { Weight::Regular }),
+                frame.c(if lit { frame.theme.ink } else { frame.theme.low }),
             );
         }
         hits.push(Hit {
@@ -881,9 +922,14 @@ pub fn optimize(
             if index == state.list.focus { 1.0 } else { 0.0 },
             frame.dt,
         );
-        painter.rect_filled(rect, RADIUS, frame.c(lerp_color(TILE, INK, f)));
-        let ink = frame.c(lerp_color(INK, GROUND, f));
-        let soft = frame.c(lerp_color(MUTED, Color32::from_gray(70), f));
+        painter.rect_filled(
+            rect,
+            ROW_RADIUS,
+            frame.c(lerp_color(frame.theme.raised, frame.theme.selected, f)),
+        );
+        row_edge(&painter, frame, rect, f);
+        let ink = frame.c(lerp_color(frame.theme.mid, frame.theme.ink, f));
+        let soft = frame.c(lerp_color(frame.theme.low, frame.theme.mid, f));
         match entry {
             Entry::Item(at) => {
                 let row = &state.rows[at];

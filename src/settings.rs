@@ -36,6 +36,11 @@ pub struct Settings {
     pub animation: crate::ui::theme::Animation,
     /// Which look is in use.
     pub look: crate::ui::theme::Look,
+    /// How long the pointer rests on the pill before the panel opens, in
+    /// milliseconds. `None` opens on a click only.
+    pub hover_open_ms: Option<u32>,
+    /// Show the temperatures and frame rate on the pill during a game.
+    pub show_readings: bool,
     /// Keep Steam running with administrator rights while Tiddy has them,
     /// so Steam can pass a controller to games that need those rights. Off
     /// unless the owner turns it on: everything Steam starts then has
@@ -124,6 +129,8 @@ impl Default for Settings {
             steam_as_admin: false,
             animation: crate::ui::theme::Animation::Instant,
             look: crate::ui::theme::Look::Dark,
+            hover_open_ms: Some(400),
+            show_readings: true,
             baseline_processes: 221,
             owner_apps: [
                 "claude.exe",

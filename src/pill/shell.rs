@@ -17,7 +17,7 @@ use crate::ui::widgets::{self as w, Springs, Weight};
 /// The screens the rail shows at its top: the ones used every day.
 const PRIMARY: [Screen; 3] = [Screen::Home, Screen::Library, Screen::Apps];
 /// The ones at its foot: set up once, then seldom opened.
-const UTILITY: [Screen; 3] = [Screen::Desktop, Screen::Optimize, Screen::Power];
+const UTILITY: [Screen; 4] = [Screen::Desktop, Screen::Optimize, Screen::Settings, Screen::Power];
 
 fn icon_of(screen: Screen) -> Icon {
     match screen {
@@ -26,6 +26,7 @@ fn icon_of(screen: Screen) -> Icon {
         Screen::Apps => Icon::Apps,
         Screen::Desktop => Icon::Desktop,
         Screen::Optimize => Icon::Optimize,
+        Screen::Settings => Icon::Settings,
         Screen::Power => Icon::Power,
     }
 }

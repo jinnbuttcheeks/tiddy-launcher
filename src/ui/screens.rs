@@ -13,16 +13,19 @@ pub enum Screen {
     Desktop,
     /// The boot-time trimmer: what starts with Windows, and what is off.
     Optimize,
+    /// How Tiddy looks, moves, opens and starts.
+    Settings,
     Power,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 6] = [
+    pub const ALL: [Screen; 7] = [
         Screen::Home,
         Screen::Library,
         Screen::Apps,
         Screen::Desktop,
         Screen::Optimize,
+        Screen::Settings,
         Screen::Power,
     ];
 
@@ -34,6 +37,7 @@ impl Screen {
             Screen::Apps => "Apps",
             Screen::Desktop => "Desktop",
             Screen::Optimize => "Optimize",
+            Screen::Settings => "Settings",
             Screen::Power => "Power",
         }
     }
@@ -259,7 +263,8 @@ mod tests {
         assert_eq!(Screen::Library.next(), Screen::Apps);
         assert_eq!(Screen::Apps.next(), Screen::Desktop);
         assert_eq!(Screen::Desktop.next(), Screen::Optimize);
-        assert_eq!(Screen::Optimize.next(), Screen::Power);
+        assert_eq!(Screen::Optimize.next(), Screen::Settings);
+        assert_eq!(Screen::Settings.next(), Screen::Power);
         assert_eq!(Screen::Power.next(), Screen::Home);
         assert_eq!(Screen::Home.previous(), Screen::Power);
         assert_eq!(Screen::Library.previous(), Screen::Home);
