@@ -4,6 +4,7 @@
 pub mod backdrop;
 pub mod fullscreen;
 pub mod geometry;
+pub mod glass;
 pub mod ghost;
 pub mod hit;
 pub mod panel;
@@ -92,6 +93,8 @@ enum DesktopAction {
     SteamAdmin,
     /// Settings: which look.
     Look,
+    /// Settings: how much of the blurred screen shows through glass.
+    Glass,
     /// Settings: how much moves.
     Animation,
     /// Settings: how long the pointer rests before the panel opens.
@@ -161,6 +164,38 @@ fn scan_for_optimize(data_dir: &std::path::Path, owner_apps: &[String]) -> Optim
 /// shows, its rectangle in screen pixels as `(x, y, width, height)`, and its
 /// corner radius in pixels.
 type BlurKey = (bool, Option<(i32, i32, i32, i32)>, i32);
+
+/// Whether the live blur behind a glass capsule is running, as the Settings
+/// screen tells the owner. An installed copy may run with administrator
+/// rights, where nothing outside it can see whether the blur was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlurState {
+    /// Showing behind the capsule.
+    On,
+    /// Kept off because a full-screen program is in front.
+    FullScreen,
+    /// Making the blur's window failed, so there is none on this PC.
+    Unavailable,
+    /// Not showing for none of those reasons: not made yet, or the capsule
+    /// is at rest.
+    Off,
+}
+
+/// The Settings screen's summary line: Tiddy's name and version, and in a
+/// glass look whether its live blur is running.
+fn about_line(look: crate::ui::theme::Look, blur: BlurState) -> String {
+    let about = concat!("Tiddy ", env!("CARGO_PKG_VERSION"));
+    if look.theme().glass.is_none() {
+        return about.to_owned();
+    }
+    let state = match blur {
+        BlurState::On => "live blur on",
+        BlurState::FullScreen => "live blur off: a full-screen program is in front",
+        BlurState::Unavailable => "live blur unavailable on this PC",
+        BlurState::Off => "live blur off",
+    };
+    format!("{about} · {state}")
+}
 
 /// Application state for the pill and its panel.
 pub struct PillApp {
@@ -594,6 +629,16 @@ impl PillApp {
                 blur.show();
             }
             None => blur.hide(),
+        }
+    }
+
+    /// Whether the live blur is running, for the Settings screen.
+    fn blur_state(&self) -> BlurState {
+        match &self.backdrop {
+            None if self.backdrop_tried => BlurState::Unavailable,
+            _ if fullscreen::full_screen_in_front() => BlurState::FullScreen,
+            Some(blur) if blur.is_showing() => BlurState::On,
+            _ => BlurState::Off,
         }
     }
 
@@ -1137,6 +1182,8 @@ impl PillApp {
             .map_or("Custom", |(_, name)| name);
         let mut rows = vec![
             (DesktopAction::Look, choice("Look", self.settings.look.title())),
+            // Listed in every look, though only a glass look uses it.
+            (DesktopAction::Glass, choice("Glass", self.settings.glass.title())),
             (
                 DesktopAction::Animation,
                 choice("Animation", self.settings.animation.title()),
@@ -1317,6 +1364,11 @@ impl PillApp {
             }
             DesktopAction::Look => {
                 self.settings.look = next_choice(&crate::ui::theme::Look::ALL, self.settings.look);
+                self.save_settings();
+            }
+            DesktopAction::Glass => {
+                self.settings.glass =
+                    next_choice(&crate::ui::theme::GlassStrength::ALL, self.settings.glass);
                 self.save_settings();
             }
             DesktopAction::Animation => {
@@ -2190,7 +2242,16 @@ impl PillApp {
         }
         self.place_blur(ui.ctx(), window, panel_rect, f32::from(radius), shown);
         let blurred = self.backdrop.as_ref().is_some_and(backdrop::Backdrop::is_showing);
-        panel::backdrop(painter, panel_rect, corners, &theme, progress, shown, blurred);
+        panel::backdrop(
+            painter,
+            panel_rect,
+            corners,
+            &theme,
+            self.settings.glass,
+            progress,
+            shown,
+            blurred,
+        );
 
         // At rest the sliver is a light bar, so it can be found on a dark
         // screen; it darkens into the pill as it grows. The strip with the
@@ -2336,13 +2397,13 @@ impl PillApp {
                     .map(|(_, row)| row)
                     .collect();
                 let focus = self.desktop_focus_index();
-                let about = concat!("Tiddy ", env!("CARGO_PKG_VERSION"));
+                let about = about_line(self.settings.look, self.blur_state());
                 panel::desktop(
                     &frame,
                     &rows,
                     focus,
                     if self.browse.screen == Screen::Settings {
-                        about
+                        &about
                     } else {
                         &self.desktop_summary
                     },
@@ -2477,8 +2538,9 @@ impl PillApp {
     /// The control test hook. Commands, one per line in `cmd.txt`:
     /// `toggle`, `key <name>`, `pad <name>`, `text <words>`, `snap <file>`,
     /// `look dark|amoled|liquid` (the look, in memory only: the settings
-    /// file is not written, so the owner's own choice is untouched), and
-    /// `peek on|off` (the pointer taken as on the closed pill or off it,
+    /// file is not written, so the owner's own choice is untouched),
+    /// `glass clear|frosted|smoked` (the glass strength, in memory only in
+    /// the same way), and `peek on|off` (the pointer taken as on the closed pill or off it,
     /// whatever the real pointer does, so the pill can be seen grown
     /// without a mouse; it never opens the panel).
     fn run_control(&mut self, ctx: &egui::Context, progress: f32) {
@@ -2530,6 +2592,18 @@ impl PillApp {
                         } {
                             // Deliberately not saved.
                             self.settings.look = look;
+                        }
+                    }
+                    "glass" => {
+                        use crate::ui::theme::GlassStrength;
+                        if let Some(strength) = match rest {
+                            "clear" => Some(GlassStrength::Clear),
+                            "frosted" => Some(GlassStrength::Frosted),
+                            "smoked" => Some(GlassStrength::Smoked),
+                            _ => None,
+                        } {
+                            // Deliberately not saved.
+                            self.settings.glass = strength;
                         }
                     }
                     "peek" => {
@@ -2586,8 +2660,9 @@ impl PillApp {
         }
         let c = &self.content;
         let state = format!(
-            "look={:?}\nblur={}\ntaskbar_visible={}\nguards_showing={}\ndesktop={}\nframe={}\nphase={:?}\nprogress={progress:.2}\nfocused_window={}\nin_front={}\nhidden={}\nloaded={}\nsettled={}\nscreen={:?}\nfocused={}\nquery={}\nresults={}\ntoast={}\ncounts={} home games, {} home apps, {} games, {} hidden, {} apps\n",
+            "look={:?}\nglass={:?}\nblur={}\ntaskbar_visible={}\nguards_showing={}\ndesktop={}\nframe={}\nphase={:?}\nprogress={progress:.2}\nfocused_window={}\nin_front={}\nhidden={}\nloaded={}\nsettled={}\nscreen={:?}\nfocused={}\nquery={}\nresults={}\ntoast={}\ncounts={} home games, {} home apps, {} games, {} hidden, {} apps\n",
             self.settings.look,
+            self.settings.glass,
             self.backdrop.as_ref().is_some_and(backdrop::Backdrop::is_showing),
             taskbar::is_visible(),
             taskbar::guards_showing(),
@@ -2723,5 +2798,27 @@ impl eframe::App for PillApp {
             ctx.request_repaint_after(Duration::from_secs(u64::from(60 - clock.second.min(59))));
         }
         self.run_control(&ctx, progress);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::Look;
+
+    #[test]
+    fn the_about_line_tells_the_blurs_state_only_in_a_glass_look() {
+        let version = concat!("Tiddy ", env!("CARGO_PKG_VERSION"));
+        assert_eq!(about_line(Look::Dark, BlurState::Unavailable), version);
+        assert_eq!(about_line(Look::Amoled, BlurState::On), version);
+        assert_eq!(about_line(Look::Liquid, BlurState::On), format!("{version} · live blur on"));
+        assert!(about_line(Look::Liquid, BlurState::FullScreen).ends_with("a full-screen program is in front"));
+        assert!(about_line(Look::Liquid, BlurState::Unavailable).ends_with("live blur unavailable on this PC"));
+    }
+
+    #[test]
+    fn the_glass_strength_goes_round_its_three_choices() {
+        let strengths = crate::ui::theme::GlassStrength::ALL;
+        assert_eq!(next_choice(&strengths, strengths[2]), strengths[0]);
     }
 }

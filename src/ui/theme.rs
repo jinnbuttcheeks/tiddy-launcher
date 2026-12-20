@@ -117,55 +117,127 @@ impl Form {
     }
 }
 
+/// How much of the blurred screen shows through a glass body. The owner
+/// chooses; it matters only in a glass look.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GlassStrength {
+    /// Thin: the most of what is behind shows through.
+    Clear,
+    /// Between the two. The default.
+    #[default]
+    Frosted,
+    /// Dense: the least shows through, for busy bright screens.
+    Smoked,
+}
+
+impl GlassStrength {
+    pub const ALL: [Self; 3] = [Self::Clear, Self::Frosted, Self::Smoked];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Clear => "Clear",
+            Self::Frosted => "Frosted",
+            Self::Smoked => "Smoked",
+        }
+    }
+
+    /// The body's opacity over the blur at this strength.
+    pub fn opacity(self) -> f32 {
+        match self {
+            Self::Clear => OPACITY_CLEAR,
+            Self::Frosted => OPACITY_FROSTED,
+            Self::Smoked => OPACITY_SMOKED,
+        }
+    }
+}
+
 /// The material of a look whose capsule is glass: a tinted body over the
-/// blurred screen behind it, a fine edge, and a shadow.
+/// blurred screen behind it, a sheen, a lit rim with a shaded foot, and a
+/// shadow that falls only outside it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Glass {
     /// The body's colour, before its opacity is applied.
     pub body: Color32,
-    /// The body's opacity while the blur is showing behind it.
-    pub over_blur: f32,
     /// The body's opacity when there is no blur behind it, so what is behind
-    /// stays quiet enough for the text on it to be read.
+    /// stays quiet enough for the text on it to be read. With the blur, the
+    /// owner's [`GlassStrength`] decides.
     pub alone: f32,
-    /// The hairline all round the capsule.
-    pub edge: Color32,
-    /// The line of light along the inside of the capsule's top edge.
-    pub highlight: Color32,
-    /// The shadow under the capsule.
+    /// The veil of light over the body at its top edge, fading down to
+    /// [`Glass::sheen_bottom`]. Without its own light a dark body over a dark
+    /// screen is only a dark panel.
+    pub sheen_top: Color32,
+    /// The sheen at the body's bottom edge.
+    pub sheen_bottom: Color32,
+    /// The width of the rim, the top light and the foot, in points.
+    pub hairline: f32,
+    /// The hairline all round the inside of the capsule's edge.
+    pub rim: Color32,
+    /// The brighter light on the edge across the top, following the top
+    /// corners' curve down to one corner radius.
+    pub top_light: Color32,
+    /// The shaded hairline just inside the rim along the bottom, up to one
+    /// corner radius, so the capsule has a lit top and a foot.
+    pub foot: Color32,
+    /// The shadow's colour where it meets the capsule's edge. It falls to
+    /// nothing at its outer edge, and there is none under the capsule.
     pub shadow: Color32,
-    /// How far the shadow is blurred, in points.
-    pub shadow_blur: f32,
-    /// How far below the capsule the shadow falls, in points.
+    /// How far out the shadow's middle ring sits, as a share of the spread
+    /// and the drop.
+    pub shadow_middle_at: f32,
+    /// The shadow's strength at its middle ring, as a share of its strength
+    /// at the edge. Less than the share of the way out, so the shadow falls
+    /// off quickly near the capsule and lingers further out.
+    pub shadow_middle_strength: f32,
+    /// How far the shadow's outer edge lies beyond the capsule's, in points.
+    pub shadow_spread: f32,
+    /// How far the shadow's outer edge is moved down, in points. Less than
+    /// the spread, so the outer edge never crosses the capsule's: above the
+    /// capsule the shadow reaches `spread - drop`, which must fit in the
+    /// form's gap, and below it `spread + drop`, which must fit in the
+    /// margin.
     pub shadow_drop: f32,
 }
 
 impl Glass {
-    /// Dark glass: a near-black body, white edges, a soft deep shadow.
+    /// Dark glass: a cool near-black body, a white sheen and rim, a dark
+    /// foot, a soft shadow outside it.
     pub const DARK: Self = Self {
-        body: Color32::from_rgb(22, 22, 26),
-        over_blur: OPACITY_OVER_BLUR,
+        body: Color32::from_rgb(26, 28, 34),
         alone: OPACITY_ALONE,
-        // White at 6 % and 14 %, with the alpha multiplied in.
-        edge: Color32::from_rgba_premultiplied(15, 15, 15, 15),
-        highlight: Color32::from_rgba_premultiplied(36, 36, 36, 36),
-        // Black at 43 %.
-        shadow: Color32::from_black_alpha(110),
-        shadow_blur: 28.0,
-        shadow_drop: 10.0,
+        // White at 9 % and 2 %, with the alpha multiplied in.
+        sheen_top: Color32::from_rgba_premultiplied(23, 23, 23, 23),
+        sheen_bottom: Color32::from_rgba_premultiplied(5, 5, 5, 5),
+        hairline: 1.0,
+        // White at 16 % and 34 %, with the alpha multiplied in.
+        rim: Color32::from_rgba_premultiplied(41, 41, 41, 41),
+        top_light: Color32::from_rgba_premultiplied(87, 87, 87, 87),
+        // Black at 20 %.
+        foot: Color32::from_black_alpha(51),
+        // Black at 35 %.
+        shadow: Color32::from_black_alpha(89),
+        shadow_middle_at: 0.4,
+        shadow_middle_strength: 0.35,
+        shadow_spread: 16.0,
+        shadow_drop: 8.0,
     };
 
-    /// The body, at the opacity for whether the blur is behind it.
-    pub fn body_color(&self, blurred: bool) -> Color32 {
-        let opacity = if blurred { self.over_blur } else { self.alone };
+    /// The body, at the opacity for whether the blur is behind it and, if
+    /// it is, the owner's `strength`.
+    pub fn body_color(&self, blurred: bool, strength: GlassStrength) -> Color32 {
+        let opacity = if blurred { strength.opacity() } else { self.alone };
         self.body.gamma_multiply(opacity)
     }
 }
 
-/// The glass body's opacity while Windows blurs the screen behind it.
-pub const OPACITY_OVER_BLUR: f32 = 0.58;
+/// The glass body's opacity over the blur when the owner chooses Clear.
+pub const OPACITY_CLEAR: f32 = 0.26;
+/// The glass body's opacity over the blur when the owner chooses Frosted.
+pub const OPACITY_FROSTED: f32 = 0.40;
+/// The glass body's opacity over the blur when the owner chooses Smoked.
+pub const OPACITY_SMOKED: f32 = 0.58;
 /// The glass body's opacity without the blur: over a full-screen program,
-/// or when the blur could not be set up.
+/// or when the blur could not be set up. The same at every strength.
 pub const OPACITY_ALONE: f32 = 0.90;
 
 /// The colours of a look.
@@ -339,9 +411,30 @@ mod tests {
     #[test]
     fn the_glass_is_thinner_over_the_blur_than_without_it() {
         let glass = Glass::DARK;
-        assert!(glass.body_color(true).a() < glass.body_color(false).a());
-        assert!(glass.body_color(false).a().abs_diff(230) <= 1);
-        assert!(glass.body_color(true).a().abs_diff(148) <= 1);
+        // Without the blur the strength makes no difference.
+        for strength in GlassStrength::ALL {
+            assert!(glass.body_color(true, strength).a() < glass.body_color(false, strength).a());
+            assert!(glass.body_color(false, strength).a().abs_diff(230) <= 1);
+        }
+        assert!(glass.body_color(true, GlassStrength::Clear).a().abs_diff(66) <= 1);
+        assert!(glass.body_color(true, GlassStrength::Frosted).a().abs_diff(102) <= 1);
+        assert!(glass.body_color(true, GlassStrength::Smoked).a().abs_diff(148) <= 1);
+        assert_eq!(GlassStrength::default(), GlassStrength::Frosted);
+        assert_eq!(serde_json::to_string(&GlassStrength::Smoked).unwrap(), "\"smoked\"");
+    }
+
+    #[test]
+    fn the_shadow_fits_round_a_floating_capsule() {
+        let glass = Glass::DARK;
+        let form = Form::FLOATING;
+        // The outer edge never crosses the capsule's.
+        assert!(glass.shadow_drop < glass.shadow_spread);
+        // Above, below and at the sides it stays inside the window.
+        assert!(glass.shadow_spread - glass.shadow_drop <= form.gap);
+        assert!(glass.shadow_spread + glass.shadow_drop <= form.margin);
+        assert!(glass.shadow_spread <= form.margin);
+        // It falls off faster than a straight line.
+        assert!(glass.shadow_middle_strength < 1.0 - glass.shadow_middle_at);
     }
 
     #[test]

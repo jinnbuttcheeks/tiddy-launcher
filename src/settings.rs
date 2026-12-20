@@ -36,6 +36,8 @@ pub struct Settings {
     pub animation: crate::ui::theme::Animation,
     /// Which look is in use.
     pub look: crate::ui::theme::Look,
+    /// How much of the blurred screen shows through a glass look's body.
+    pub glass: crate::ui::theme::GlassStrength,
     /// How long the pointer rests on the pill before the panel opens, in
     /// milliseconds. `None` opens on a click only.
     pub hover_open_ms: Option<u32>,
@@ -139,6 +141,7 @@ impl Default for Settings {
             steam_as_admin: false,
             animation: crate::ui::theme::Animation::Instant,
             look: crate::ui::theme::Look::Dark,
+            glass: crate::ui::theme::GlassStrength::Frosted,
             hover_open_ms: Some(400),
             show_readings: true,
             readings: crate::afterburner::Shown::default(),
@@ -190,6 +193,7 @@ mod tests {
         assert_eq!(old.baseline, Baseline::default());
         assert!(old.baseline.estimated);
         assert!(old.owner_apps.iter().any(|app| app == "claude.exe"));
+        assert_eq!(old.glass, crate::ui::theme::GlassStrength::Frosted);
         assert_eq!(
             old.baseline.describe(),
             "about 138, an estimate made on 2026-12-14"

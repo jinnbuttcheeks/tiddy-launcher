@@ -155,15 +155,19 @@ pub fn ambient(average: [u8; 3]) -> Color32 {
 /// The capsule itself, in `rect` with `corners`.
 ///
 /// A solid look draws its ground with a hairline edge that comes in as the
-/// panel opens (`open`, 0 to 1). Glass draws, behind the capsule, a shadow
+/// panel opens (`open`, 0 to 1). Glass draws, round the capsule, a shadow
 /// that grows with `amount` (how far the capsule has come out of its resting
-/// sliver, 0 to 1), then the tinted body, thinner when `blurred` says the
-/// blur is showing behind it, then its edge and the light along its top.
+/// sliver, 0 to 1); then the tinted body, at the owner's `strength` when
+/// `blurred` says the blur is showing behind it; then a sheen fading down
+/// over it, a rim, a light across the top that follows the top corners,
+/// and a shaded foot.
+#[allow(clippy::too_many_arguments)]
 pub fn backdrop(
     painter: &Painter,
     rect: Rect,
     corners: eframe::egui::CornerRadius,
     theme: &crate::ui::theme::Theme,
+    strength: crate::ui::theme::GlassStrength,
     open: f32,
     amount: f32,
     blurred: bool,
@@ -181,36 +185,64 @@ pub fn backdrop(
         return;
     };
     if amount > 0.0 {
-        // egui blurs the edge of a filled rounded rectangle by feathering
-        // it over the blur's width, half outside the shape: with the drop
-        // below, that reaches exactly the margin's depth.
-        let shadow = eframe::egui::epaint::RectShape::filled(
-            rect.translate(Vec2::new(0.0, glass.shadow_drop * amount)),
-            corners,
-            glass.shadow.gamma_multiply(amount),
-        )
-        .with_blur_width(glass.shadow_blur * amount);
-        painter.add(shadow);
+        // The shadow lies only outside the capsule: the body is see-through,
+        // and darkness under it would make it read as a solid dark panel.
+        painter.add(eframe::egui::Shape::mesh(super::glass::shadow(
+            rect, corners, &glass, amount,
+        )));
     }
-    painter.rect_filled(rect, corners, glass.body_color(blurred));
-    if amount > 0.0 {
-        painter.rect_stroke(
+    painter.rect_filled(rect, corners, glass.body_color(blurred, strength));
+    if amount <= 0.0 {
+        return;
+    }
+    painter.add(eframe::egui::Shape::mesh(super::glass::sheen(
+        rect,
+        corners,
+        glass.sheen_top.gamma_multiply(amount),
+        glass.sheen_bottom.gamma_multiply(amount),
+    )));
+    painter.rect_stroke(
+        rect,
+        corners,
+        Stroke::new(glass.hairline, glass.rim.gamma_multiply(amount)),
+        StrokeKind::Inside,
+    );
+    // The top light is the capsule's own outline, cut off one corner radius
+    // down, so it follows the curve of the top corners and stops on the
+    // straight sides.
+    let top_reach = f32::from(corners.nw.max(corners.ne));
+    painter
+        .with_clip_rect(Rect::from_min_max(
+            rect.min,
+            Pos2::new(rect.right(), rect.top() + top_reach),
+        ))
+        .rect_stroke(
             rect,
             corners,
-            Stroke::new(1.0, glass.edge.gamma_multiply(amount)),
+            Stroke::new(glass.hairline, glass.top_light.gamma_multiply(amount)),
             StrokeKind::Inside,
         );
-        // The light runs along the straight part of the top edge, just
-        // inside the hairline.
-        let inset = f32::from(corners.nw.max(corners.ne));
-        let y = rect.top() + 1.5;
-        if rect.width() > inset * 2.0 {
-            painter.line_segment(
-                [Pos2::new(rect.left() + inset, y), Pos2::new(rect.right() - inset, y)],
-                Stroke::new(1.0, glass.highlight.gamma_multiply(amount)),
-            );
-        }
-    }
+    // The foot runs just inside the rim, so the two do not cancel out, and
+    // is cut off one corner radius up.
+    let inset = |radius: u8| (f32::from(radius) - glass.hairline).max(0.0).round() as u8;
+    let foot_corners = eframe::egui::CornerRadius {
+        nw: inset(corners.nw),
+        ne: inset(corners.ne),
+        sw: inset(corners.sw),
+        se: inset(corners.se),
+    };
+    let bottom_reach = f32::from(corners.sw.max(corners.se));
+    painter
+        .with_clip_rect(Rect::from_min_max(
+            Pos2::new(rect.left(), rect.bottom() - bottom_reach),
+            rect.max,
+        ))
+        .rect_stroke(
+            rect.shrink(glass.hairline),
+            foot_corners,
+            Stroke::new(glass.hairline, glass.foot.gamma_multiply(amount)),
+            StrokeKind::Inside,
+        );
 }
 
 fn focus_frame(painter: &Painter, frame: &Frame<'_>, rect: Rect, strength: f32) {
