@@ -207,21 +207,26 @@ pub fn backdrop(
         Stroke::new(glass.hairline, glass.rim.gamma_multiply(amount)),
         StrokeKind::Inside,
     );
-    // The top light is the capsule's own outline, cut off one corner radius
-    // down, so it follows the curve of the top corners and stops on the
-    // straight sides.
+    // The top light is the capsule's own outline, cut into bands down the
+    // top corners, each fainter than the one above, so it follows the curve
+    // and fades out by one corner radius down.
     let top_reach = f32::from(corners.nw.max(corners.ne));
-    painter
-        .with_clip_rect(Rect::from_min_max(
-            rect.min,
-            Pos2::new(rect.right(), rect.top() + top_reach),
-        ))
-        .rect_stroke(
-            rect,
-            corners,
-            Stroke::new(glass.hairline, glass.top_light.gamma_multiply(amount)),
-            StrokeKind::Inside,
-        );
+    let mut band_top = rect.top();
+    for (depth, colour) in glass.top_light {
+        let band_bottom = rect.top() + top_reach * depth;
+        painter
+            .with_clip_rect(Rect::from_min_max(
+                Pos2::new(rect.left(), band_top),
+                Pos2::new(rect.right(), band_bottom),
+            ))
+            .rect_stroke(
+                rect,
+                corners,
+                Stroke::new(glass.hairline, colour.gamma_multiply(amount)),
+                StrokeKind::Inside,
+            );
+        band_top = band_bottom;
+    }
     // The foot runs just inside the rim, so the two do not cancel out, and
     // is cut off one corner radius up.
     let inset = |radius: u8| (f32::from(radius) - glass.hairline).max(0.0).round() as u8;

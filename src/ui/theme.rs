@@ -174,8 +174,10 @@ pub struct Glass {
     /// The hairline all round the inside of the capsule's edge.
     pub rim: Color32,
     /// The brighter light on the edge across the top, following the top
-    /// corners' curve down to one corner radius.
-    pub top_light: Color32,
+    /// corners' curve. Each band is the edge's colour from the band above's
+    /// depth down to its own, the depths as shares of the corner radius, so
+    /// the light fades down the curve rather than stopping at once.
+    pub top_light: [(f32, Color32); 3],
     /// The shaded hairline just inside the rim along the bottom, up to one
     /// corner radius, so the capsule has a lit top and a foot.
     pub foot: Color32,
@@ -205,13 +207,20 @@ impl Glass {
     pub const DARK: Self = Self {
         body: Color32::from_rgb(26, 28, 34),
         alone: OPACITY_ALONE,
-        // White at 9 % and 2 %, with the alpha multiplied in.
-        sheen_top: Color32::from_rgba_premultiplied(23, 23, 23, 23),
-        sheen_bottom: Color32::from_rgba_premultiplied(5, 5, 5, 5),
+        // White at 12 % and 4 %, with the alpha multiplied in: enough to lift
+        // the body off a black window behind it.
+        sheen_top: Color32::from_rgba_premultiplied(31, 31, 31, 31),
+        sheen_bottom: Color32::from_rgba_premultiplied(10, 10, 10, 10),
         hairline: 1.0,
-        // White at 16 % and 34 %, with the alpha multiplied in.
+        // White at 16 %, with the alpha multiplied in.
         rim: Color32::from_rgba_premultiplied(41, 41, 41, 41),
-        top_light: Color32::from_rgba_premultiplied(87, 87, 87, 87),
+        // White at 34 % down to 0.4 of the radius, 20 % to 0.7, 9 % to the
+        // full radius.
+        top_light: [
+            (0.4, Color32::from_rgba_premultiplied(87, 87, 87, 87)),
+            (0.7, Color32::from_rgba_premultiplied(51, 51, 51, 51)),
+            (1.0, Color32::from_rgba_premultiplied(23, 23, 23, 23)),
+        ],
         // Black at 20 %.
         foot: Color32::from_black_alpha(51),
         // Black at 35 %.
@@ -239,6 +248,10 @@ pub const OPACITY_SMOKED: f32 = 0.58;
 /// The glass body's opacity without the blur: over a full-screen program,
 /// or when the blur could not be set up. The same at every strength.
 pub const OPACITY_ALONE: f32 = 0.90;
+
+/// The alpha of Liquid's least important text, white with the alpha
+/// multiplied in: 60 %.
+const LOW_ON_GLASS: u8 = 153;
 
 /// The colours of a look.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -293,7 +306,10 @@ impl Theme {
     };
 
     /// Glass. The areas inside it are veils of white rather than solid
-    /// greys, so the blur keeps showing through them; the text is Dark's.
+    /// greys, so the blur keeps showing through them. The text that matters
+    /// is Dark's; the supporting text is translucent white, which keeps its
+    /// distance from whatever is behind, light or dark, where Dark's solid
+    /// greys sink into a bright blur or into the body's own darkness.
     pub const LIQUID: Self = Self {
         form: Form::FLOATING,
         glass: Some(Glass::DARK),
@@ -303,8 +319,9 @@ impl Theme {
         selected: Color32::from_rgba_premultiplied(26, 26, 26, 26),
         line: Color32::from_rgba_premultiplied(23, 23, 23, 23),
         ink: Self::DARK.ink,
-        mid: Self::DARK.mid,
-        low: Self::DARK.low,
+        // White at 82 % and LOW_ON_GLASS, with the alpha multiplied in.
+        mid: Color32::from_rgba_premultiplied(209, 209, 209, 209),
+        low: Color32::from_rgba_premultiplied(LOW_ON_GLASS, LOW_ON_GLASS, LOW_ON_GLASS, LOW_ON_GLASS),
         accent: Self::DARK.accent,
     };
 }
@@ -435,6 +452,11 @@ mod tests {
         assert!(glass.shadow_spread <= form.margin);
         // It falls off faster than a straight line.
         assert!(glass.shadow_middle_strength < 1.0 - glass.shadow_middle_at);
+        // The top light's bands go down the corner and fade as they go.
+        for pair in glass.top_light.windows(2) {
+            assert!(pair[0].0 < pair[1].0 && pair[0].1.a() > pair[1].1.a());
+        }
+        assert_eq!(glass.top_light[2].0, 1.0);
     }
 
     #[test]

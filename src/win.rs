@@ -361,6 +361,12 @@ unsafe fn fill_black(hwnd: HWND) {
 /// erased, and resizes the surface, at moments of its own choosing; each
 /// time, the surface is filled black again. When Windows asks how much of
 /// the window is frame, the answer is none, so the surface covers it all.
+///
+/// Windows still thinks the window has a frame to paint, and left to the
+/// default handling it paints a classic title bar, with the window's name,
+/// icon and buttons, across the top of the panel when the window is
+/// activated or the theme changes. So nothing of the frame is ever painted:
+/// the requests to paint it are answered without painting.
 unsafe extern "system" fn black_surface_proc(
     hwnd: HWND,
     message: u32,
@@ -371,8 +377,12 @@ unsafe extern "system" fn black_surface_proc(
 ) -> LRESULT {
     use windows::Win32::UI::Shell::DefSubclassProc;
     use windows::Win32::UI::WindowsAndMessaging::{
-        IsZoomed, WM_ERASEBKGND, WM_NCCALCSIZE, WM_SIZE,
+        IsZoomed, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_SIZE,
     };
+    /// Undocumented: asks the window to draw its themed title bar.
+    const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+    /// Undocumented: asks the window to draw its themed frame.
+    const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
     // SAFETY: Windows calls this only for Tiddy's own, live window, and
     // passes every other message on unchanged.
     unsafe {
@@ -381,6 +391,12 @@ unsafe extern "system" fn black_surface_proc(
             // makes the whole window the drawing surface. A maximized
             // window, which Tiddy's never is, is left to winit.
             WM_NCCALCSIZE if wparam.0 != 0 && !IsZoomed(hwnd).as_bool() => LRESULT(0),
+            // The frame is never painted, by any of the routes Windows
+            // uses to paint it.
+            WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => LRESULT(0),
+            // Activation is still recorded, but a last argument of -1 tells
+            // the default handling not to repaint the frame to show it.
+            WM_NCACTIVATE => DefSubclassProc(hwnd, message, wparam, LPARAM(-1)),
             WM_ERASEBKGND => {
                 fill_black(hwnd);
                 // Tells Windows the background has been erased.
