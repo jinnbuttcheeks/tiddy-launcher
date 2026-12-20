@@ -9,7 +9,7 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 
 ![Rust](https://img.shields.io/badge/Rust-100%25-b7410e?style=flat-square)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078d4?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-271%20passing-2ea043?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-315%20passing-2ea043?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-8b949e?style=flat-square)
 ![Controller](https://img.shields.io/badge/controller-supported-6e40c9?style=flat-square)
 
@@ -28,8 +28,8 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 <td width="50%" valign="top">
 
 ### Launch
-- **Home**: the games you played last and the apps you pinned, nothing else
-- **Library**: every game in one grid: Steam, non-Steam shortcuts, Xbox app, anything you add
+- **Home**: the games you played last and the apps you pinned, in the order you arrange them
+- **Library**: every game in one grid: Steam, non-Steam shortcuts, Xbox app, anything you add, filtered to all games, Steam's own or the rest
 - **Apps**: every installed app, Store apps included
 - **Search**: start typing on Home
 
@@ -37,10 +37,11 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 <td width="50%" valign="top">
 
 ### Stay out of the way
-- Rests as a 5-pixel bar; grows under the pointer
-- Opens after a short rest on it, closes the moment you leave
+- Rests as a thin sliver at the top edge; grows into a pill with the clock under the pointer
+- Opens after a short rest on it, or on a click only if you prefer; closes the moment you leave
 - Sits over borderless games, hides for exclusive full screen
 - Never takes the keyboard from a game just because you looked
+- An icon in the notification area, if you want one
 
 </td>
 </tr>
@@ -48,9 +49,9 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 <td width="50%" valign="top">
 
 ### Play
-- **Covers found for you**, by title, for games that have none
+- **Covers found for you**, by title, for games that have none; step through other covers or use your own picture
 - **Controller in admin games**: Steam is kept running as administrator, so Steam Input reaches games that need those rights
-- **Temperatures and frame rate** on the bar while a game is running, from MSI Afterburner
+- **In-game readings** on the pill while a game is running, from MSI Afterburner: graphics card and processor temperatures, graphics card load and frame rate, each one yours to show or leave out
 
 </td>
 <td width="50%" valign="top">
@@ -58,7 +59,8 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 ### Tune
 - **Optimize**: switch off background services and sign-in tasks you do not use, each one undoable
 - **Desktop**: arrange icons into groups, keep them tidy, hide the taskbar
-- **Power**: sleep, restart, shut down, sign out
+- **Power**: a menu beside the Power button for sleep, restart, shut down, sign out and closing Tiddy
+- **Settings**: the look, the animation, how it opens, what it shows and how it starts, all in one list
 
 </td>
 </tr>
@@ -110,7 +112,7 @@ Tiddy uses these when they are there and works the same without them.
 | If you have | Tiddy adds |
 |---|---|
 | Steam | Your library, your non-Steam shortcuts, covers |
-| MSI Afterburner | Temperatures and frame rate on the bar during games |
+| MSI Afterburner | Temperatures, graphics card load and frame rate on the pill during games |
 | RustyFiles | The Files tile opens it instead of File Explorer |
 | A controller | Everything, without the keyboard |
 
@@ -118,19 +120,22 @@ Tiddy uses these when they are there and works the same without them.
 
 | Do this | Keyboard and mouse | Controller |
 |---|---|---|
-| Open or close | Rest on the bar, click it, or `Ctrl+Alt+Home` | Hold View + Menu |
+| Open or close | Rest on the pill, click it, click the tray icon, or `Ctrl+Alt+Home` | Hold View + Menu |
 | Move | Arrow keys, mouse | D-pad, left stick |
 | Open the focused item | `Enter`, click | A |
 | Back, close | `Esc`, move the pointer away | B |
 | Switch tab | `Tab`, `Shift+Tab`, click a tab | Bumpers |
+| Power menu | Click the Power button, or `Tab` one stop past Settings | Bumpers, one stop past Settings |
 | Search | Type on Home | |
 | Pin to Home, or unpin | `Del`, right-click | Menu |
+| Arrange the pins on Home | `Alt` and an arrow key, or drag a pin | Left stick click, then the D-pad |
 | Hide, or show again | `F2`, middle-click | X |
 | Move between Apps and Library | `F3` | Left stick click |
+| Change the Library's filter | `F5`, click the filter | Y |
 | Next cover for a game | `F4` | Right stick click |
 | Use your own picture as a cover | `Shift+F4` | |
 | Scroll a list | Mouse wheel | |
-| Close Tiddy | `Ctrl+Alt+Shift+End` | |
+| Close Tiddy | `Ctrl+Alt+Shift+End`, or Quit in the tray icon's menu | |
 
 The footer of the panel always shows the keys for the tab you are on, and
 switches to controller buttons when you pick up a controller.
@@ -139,11 +144,66 @@ Both global hotkeys can be changed in `%LOCALAPPDATA%\Tiddy\settings.json`.
 
 ## Choosing what is on Home
 
-Home shows exactly the apps you pin, in the order you pinned them, up to
-two rows. Go to **Apps**, focus an app and press `Del` (or Menu on a
-controller). A dot marks every pinned app. Press it again to take it off.
-Games work the same way from **Library**; pinned games come first on Home,
-then the ones you played last.
+Home shows exactly the apps you pin, up to two rows. Go to **Apps**, focus
+an app and press `Del` (or Menu on a controller). A dot marks every pinned
+app. Press it again to take it off. Games work the same way from
+**Library**; pinned games come first on Home, then the ones you played
+last.
+
+New pins join the end of the row. To arrange them, focus a pin on Home and
+press `Alt` with an arrow key to move it one place, or a row with `Alt+Up`
+and `Alt+Down`. With the mouse, drag a pin and drop it where a bar marks
+the gap it will land in. On a controller, click the left stick to pick the
+pin up, move it with the D-pad and press A to put it down. The order is
+kept for next time. The Files tile always stays last.
+
+## Make it yours
+
+Everything here is on the **Settings** tab, and every choice is kept.
+
+- **Look.** Luxury Dark, a deep neutral charcoal; AMOLED Black, true black
+  with nothing lit that need not be; and Liquid Glass, a capsule of dark
+  glass that floats just below the top edge with the screen behind it
+  blurred through it. Liquid Glass has a **Glass** choice of its own:
+  Clear, Frosted or Smoked, from the most of the screen showing through to
+  the least.
+- **Animation.** Instant, Snappy, Smooth or Dynamic. Instant is the
+  default: nothing moves, and every change is drawn in a single frame.
+- **Open on hover.** How long the pointer rests on the pill before the
+  panel opens, from at once to 0.8 seconds, or a click only.
+- **Readings in games.** Whether the pill shows readings while a game is
+  running, and which ones: graphics card temperature, processor
+  temperature, graphics card load and frame rate. They are small at rest
+  and sit beside the clock when the pill grows under the pointer.
+- **Hide over games.** Hides the pill whenever a full-screen program is in
+  front, borderless ones included. The hotkey and the controller still
+  bring it up.
+- **Library.** Order the games by the one played last or by name, and
+  choose large or small covers. The filter at the top of the Library
+  switches between all games, Steam's own and the rest.
+- **Tray icon.** On by default. Click it to open or close the panel;
+  right-click it for Open Tiddy, Settings and Quit.
+- **Start at sign-in** and **Run as administrator.**
+
+Tiddy draws through the graphics card with DirectX 12, presented through
+Windows' composition engine. That is what gives the window real
+see-through edges, and Liquid Glass depends on it; the blur behind the
+glass comes from Windows itself.
+
+## Covers
+
+Games without a cover get one looked up by title, once. If the one found
+is wrong, focus the game in **Library** and press `F4` (right stick click
+on a controller) to step through the other covers found for it, or
+`Shift+F4` to choose a picture file of your own.
+
+## Power
+
+The Power button sits at the foot of the rail on the left. It opens a
+small menu over whatever tab is showing, with Sleep, Restart, Shut down,
+Sign out and Close Tiddy. Restart, Shut down and Sign out ask for a
+second press before they act, and closing the menu or switching tab
+cancels that.
 
 ## Built to cost nothing while you play
 
@@ -201,8 +261,10 @@ None of these opens the panel.
 
 ```
 src/
-  pill/        the bar, the panel, its shape, hover and full-screen rules
-  ui/          grids, search, springs, fonts, the Optimize list
+  pill/        the pill, the panel, its shape, hover and full-screen rules
+  ui/          the looks and their tokens, grids, search, springs, fonts,
+               the Optimize list
+  tray.rs      the icon in the notification area
   trimmer/     the Optimize catalog, its helper and its undo journal
   desktop/     reading and arranging desktop icons
   steam.rs     Steam libraries and non-Steam shortcuts
@@ -217,7 +279,7 @@ src/
 cargo test
 ```
 
-271 unit tests.
+315 unit tests.
 
 ## License
 
