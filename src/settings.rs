@@ -66,6 +66,18 @@ pub struct Settings {
     pub owner_apps: Vec<String>,
     /// The background count the Optimize tab compares with.
     pub baseline: Baseline,
+    /// Tiddy Peek: saved web references shown over a game. Off unless the
+    /// owner turns it on; while off, none of its shortcuts are registered
+    /// and none of its windows or threads exist.
+    pub peek: bool,
+    /// Shortcut that shows or hides Quick Peek. Empty is off.
+    pub peek_quick_hotkey: String,
+    /// Shortcut that pins the reference over the game or takes the pin
+    /// away. Empty is off.
+    pub peek_pin_hotkey: String,
+    /// Shortcut that moves the reference in front to interact with it, and
+    /// back again. Empty is off.
+    pub peek_interact_hotkey: String,
 }
 
 /// The number of background processes the Optimize tab compares the
@@ -182,6 +194,10 @@ impl Default for Settings {
             .map(str::to_owned)
             .to_vec(),
             baseline: Baseline::default(),
+            peek: false,
+            peek_quick_hotkey: "Alt+Q".to_owned(),
+            peek_pin_hotkey: "Alt+Shift+Q".to_owned(),
+            peek_interact_hotkey: "Alt+W".to_owned(),
         }
     }
 }
@@ -210,6 +226,27 @@ mod tests {
             estimated: false,
         };
         assert_eq!(measured.describe(), "130, measured on 2026-12-15");
+    }
+
+    #[test]
+    fn peek_is_off_by_default_and_an_older_file_loads_with_it_off() {
+        assert!(!Settings::default().peek);
+        let old: Settings =
+            serde_json::from_str(r#"{ "name": "x", "tray_icon": false, "look": "amoled" }"#)
+                .unwrap();
+        assert!(!old.peek);
+        assert_eq!(old.peek_quick_hotkey, "Alt+Q");
+        assert_eq!(old.peek_pin_hotkey, "Alt+Shift+Q");
+        assert_eq!(old.peek_interact_hotkey, "Alt+W");
+        assert!(!old.tray_icon);
+        let on = Settings {
+            peek: true,
+            peek_pin_hotkey: String::new(),
+            ..Settings::default()
+        };
+        let loaded: Settings = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert!(loaded.peek);
+        assert_eq!(loaded.peek_pin_hotkey, "");
     }
 
     #[test]
