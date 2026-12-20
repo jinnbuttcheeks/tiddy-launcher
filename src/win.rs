@@ -224,6 +224,11 @@ impl Win {
         unsafe { GetForegroundWindow() }.0 as isize == self.hwnd
     }
 
+    /// The interface's context, which any thread can wake.
+    pub fn context(&self) -> &egui::Context {
+        &self.ctx
+    }
+
     /// Asks the interface to draw a frame, from any thread.
     pub fn request_repaint(&self) {
         self.ctx.request_repaint();

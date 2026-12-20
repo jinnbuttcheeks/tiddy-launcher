@@ -23,6 +23,7 @@ pub mod setup;
 pub mod steam;
 pub mod store;
 pub mod taskbar;
+pub mod tray;
 pub mod trimmer;
 pub mod ui;
 pub mod usage;

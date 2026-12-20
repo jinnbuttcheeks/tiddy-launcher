@@ -58,6 +58,9 @@ pub struct Settings {
     /// unless the owner turns it on: everything Steam starts then has
     /// those rights too.
     pub steam_as_admin: bool,
+    /// Show Tiddy's icon in the notification area, which opens the panel
+    /// on a click and has a menu on a right click.
+    pub tray_icon: bool,
     /// The owner's apps, by file name. These and every process started
     /// from them are left out of the background count.
     pub owner_apps: Vec<String>,
@@ -148,6 +151,7 @@ impl Default for Settings {
             library_recent_first: false,
             small_covers: false,
             hide_over_games: false,
+            tray_icon: true,
             baseline_processes: 221,
             owner_apps: [
                 "claude.exe",
@@ -194,6 +198,8 @@ mod tests {
         assert!(old.baseline.estimated);
         assert!(old.owner_apps.iter().any(|app| app == "claude.exe"));
         assert_eq!(old.glass, crate::ui::theme::GlassStrength::Frosted);
+        // A file from before the tray icon shows it.
+        assert!(old.tray_icon);
         assert_eq!(
             old.baseline.describe(),
             "about 138, an estimate made on 2026-12-14"
@@ -204,5 +210,17 @@ mod tests {
             estimated: false,
         };
         assert_eq!(measured.describe(), "130, measured on 2026-12-15");
+    }
+
+    #[test]
+    fn the_tray_icon_is_on_by_default_and_its_choice_is_kept() {
+        assert!(Settings::default().tray_icon);
+        let off = Settings {
+            tray_icon: false,
+            ..Settings::default()
+        };
+        let saved = serde_json::to_string(&off).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert!(!loaded.tray_icon);
     }
 }

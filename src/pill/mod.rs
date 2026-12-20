@@ -107,6 +107,8 @@ enum DesktopAction {
     CoverSize,
     /// Settings: out of the way over every full-screen program.
     HideOverGames,
+    /// Settings: Tiddy's icon in the notification area.
+    TrayIcon,
     /// Settings: one of the readings, shown or not.
     ShowGpuTemp,
     ShowCpuTemp,
@@ -197,6 +199,42 @@ fn about_line(look: crate::ui::theme::Look, blur: BlurState) -> String {
     format!("{about} · {state}")
 }
 
+/// The words shown when the pointer rests on the notification area's icon.
+/// A copy run through the control test hook says so, so it is not taken
+/// for the owner's own.
+fn tray_tip(test_copy: bool) -> &'static str {
+    if test_copy { "Tiddy (test copy)" } else { "Tiddy" }
+}
+
+/// Closes Tiddy: takes its icon out of the notification area and puts the
+/// taskbar back as the owner had it, then ends the program.
+fn quit() -> ! {
+    crate::tray::remove();
+    taskbar::restore_on_exit();
+    std::process::exit(0)
+}
+
+/// How long after the panel closed for losing the keyboard a click on the
+/// notification area's icon still counts as the click that closed it, in
+/// seconds.
+const TRAY_CLICK_CLOSED: f64 = 0.6;
+
+/// What a left click on the notification area's icon does: `Some(true)`
+/// opens the panel, `Some(false)` closes it, `None` leaves it. `open` says
+/// whether the panel is open; `since_focus_close` is how long ago it closed
+/// because another window took the keyboard, if it did.
+fn tray_click(open: bool, since_focus_close: Option<f64>) -> Option<bool> {
+    if open {
+        Some(false)
+    } else if since_focus_close.is_some_and(|since| since < TRAY_CLICK_CLOSED) {
+        // The click itself closed the panel, by taking the keyboard to the
+        // taskbar; opening it again would undo what the owner asked for.
+        None
+    } else {
+        Some(true)
+    }
+}
+
 /// Application state for the pill and its panel.
 pub struct PillApp {
     launch: PillLaunch,
@@ -233,6 +271,17 @@ pub struct PillApp {
     had_focus: bool,
     /// Requests to open or close from the hotkey and the controller chord.
     toggles: Receiver<()>,
+    /// Requests from the icon in the notification area, and where the icon
+    /// sends them.
+    tray: (
+        Sender<crate::tray::TrayCommand>,
+        Receiver<crate::tray::TrayCommand>,
+    ),
+    /// When the panel last closed because another window took the
+    /// keyboard. A click on the notification area's icon does that before
+    /// the icon hears the click, so a click that came just after means
+    /// close, not open again.
+    closed_by_focus_at: Option<f64>,
     pad_input: Option<Receiver<Nav>>,
     /// Sends into `pad_input`, for the control test hook.
     pad_test: Option<Sender<Nav>>,
@@ -360,6 +409,7 @@ impl PillApp {
         {
             ghost::start(win.clone(), monitor_shared.clone(), move_tx);
         }
+        let tray = channel();
         // Switches the owner left on are applied again at start.
         if settings.hide_taskbar {
             taskbar::hide(settings.taskbar_auto_hide_before);
@@ -367,7 +417,7 @@ impl PillApp {
         if settings.keep_tidy {
             desktop::set_keep_tidy(true, data_dir.clone(), settings.clone());
         }
-        Self {
+        let app = Self {
             launch,
             data_dir,
             settings,
@@ -385,6 +435,8 @@ impl PillApp {
             monitor_moves,
             had_focus: false,
             toggles,
+            tray,
+            closed_by_focus_at: None,
             pad_input,
             pad_test,
             frames: 0,
@@ -432,6 +484,55 @@ impl PillApp {
             optimize_news: None,
             control_events: Vec::new(),
             snapshots: channel(),
+        };
+        app.place_tray_icon();
+        app
+    }
+
+    /// Adds the icon to the notification area or takes it away, as the
+    /// owner chose.
+    fn place_tray_icon(&self) {
+        match &self.win {
+            Some(win) if self.settings.tray_icon => {
+                crate::tray::add(
+                    win.raw(),
+                    tray_tip(self.launch.control.is_some()),
+                    self.tray.0.clone(),
+                    win.context().clone(),
+                );
+            }
+            _ => crate::tray::remove(),
+        }
+    }
+
+    /// Carries out what the notification area's icon asked for.
+    fn take_tray_commands(&mut self, ctx: &egui::Context, now: f64) {
+        use crate::tray::TrayCommand;
+        let commands: Vec<TrayCommand> = self.tray.1.try_iter().collect();
+        for command in commands {
+            if command == TrayCommand::Quit {
+                quit();
+            }
+            if let Some(win) = &self.win {
+                // The pill may be hidden for a full-screen program.
+                win.show_quietly();
+            }
+            match command {
+                TrayCommand::Toggle => {
+                    let since = self.closed_by_focus_at.map(|at| now - at);
+                    match tray_click(self.shell.wants_open(), since) {
+                        Some(true) => self.open(ctx),
+                        Some(false) => self.close(true),
+                        None => {}
+                    }
+                }
+                TrayCommand::Open => self.open(ctx),
+                TrayCommand::Settings => {
+                    self.open(ctx);
+                    self.go(Screen::Settings, ctx);
+                }
+                TrayCommand::Quit => {}
+            }
         }
     }
 
@@ -1228,6 +1329,10 @@ impl PillApp {
                 ),
             ),
             (
+                DesktopAction::TrayIcon,
+                switch("Tray icon", self.settings.tray_icon),
+            ),
+            (
                 DesktopAction::StartAtSignIn,
                 switch("Start at sign-in", self.starts_at_sign_in),
             ),
@@ -1405,6 +1510,11 @@ impl PillApp {
                 self.save_settings();
                 fullscreen::set_hide_over_games(self.settings.hide_over_games);
             }
+            DesktopAction::TrayIcon => {
+                self.settings.tray_icon = !self.settings.tray_icon;
+                self.save_settings();
+                self.place_tray_icon();
+            }
             DesktopAction::LibraryOrder => {
                 self.settings.library_recent_first = !self.settings.library_recent_first;
                 self.save_settings();
@@ -1441,8 +1551,7 @@ impl PillApp {
                         self.starts_at_sign_in = true;
                         // Start again through the task, so it takes effect now.
                         if autostart::restart_through_task() {
-                            taskbar::restore_on_exit();
-                            std::process::exit(0);
+                            quit();
                         }
                         self.say("This takes effect the next time you sign in", now);
                     }
@@ -1578,10 +1687,7 @@ impl PillApp {
     fn run_power(&mut self, entry: PowerEntry, now: f64) {
         self.browse.close_power();
         match entry {
-            PowerEntry::CloseTiddy => {
-                taskbar::restore_on_exit();
-                std::process::exit(0)
-            }
+            PowerEntry::CloseTiddy => quit(),
             PowerEntry::Pc(action) if self.launch.control.is_some() => {
                 self.say(
                     format!("Test copy: would {}", PowerEntry::Pc(action).title()),
@@ -1880,6 +1986,7 @@ impl PillApp {
                 self.had_focus = true;
             } else if self.had_focus {
                 self.close(false);
+                self.closed_by_focus_at = Some(now);
             }
         }
     }
@@ -2620,8 +2727,11 @@ impl PillApp {
     /// the same way), `peek on|off` (the pointer taken as on the closed pill or off it,
     /// whatever the real pointer does, so the pill can be seen grown
     /// without a mouse; it never opens the panel), and `power open|close`
-    /// (the Power menu over the screen that is showing). A copy run through
-    /// this hook never carries out Sleep, Restart, Shut down or Sign out.
+    /// (the Power menu over the screen that is showing), `tray
+    /// click|open|settings|quit` (as if the notification area's icon was
+    /// clicked or its menu used) and `quit` (close this copy). A copy run
+    /// through this hook never carries out Sleep, Restart, Shut down or Sign
+    /// out.
     fn run_control(&mut self, ctx: &egui::Context, progress: f32) {
         let Some(dir) = self.launch.control.clone() else {
             return;
@@ -2690,6 +2800,24 @@ impl PillApp {
                         "close" => self.browse.close_power(),
                         _ => {}
                     },
+                    // As if the notification area's icon had been clicked,
+                    // or its menu used.
+                    "tray" => {
+                        use crate::tray::TrayCommand;
+                        if let Some(command) = match rest {
+                            "click" => Some(TrayCommand::Toggle),
+                            "open" => Some(TrayCommand::Open),
+                            "settings" => Some(TrayCommand::Settings),
+                            "quit" => Some(TrayCommand::Quit),
+                            _ => None,
+                        } {
+                            let _ = self.tray.0.send(command);
+                            ctx.request_repaint();
+                        }
+                    }
+                    // Closes this copy the way Quit does, taking its icon
+                    // out of the notification area.
+                    "quit" => quit(),
                     "peek" => {
                         self.peek_forced = match rest {
                             "on" => Some(true),
@@ -2744,7 +2872,7 @@ impl PillApp {
         }
         let c = &self.content;
         let state = format!(
-            "look={:?}\nglass={:?}\nblur={}\ntaskbar_visible={}\nguards_showing={}\ndesktop={}\nframe={}\nphase={:?}\nprogress={progress:.2}\nfocused_window={}\nin_front={}\nhidden={}\nloaded={}\nsettled={}\nscreen={:?}\npower_menu={}\nfocused={}\nquery={}\nresults={}\ntoast={}\ncounts={} home games, {} home apps, {} games, {} hidden, {} apps\n",
+            "look={:?}\nglass={:?}\nblur={}\ntaskbar_visible={}\nguards_showing={}\ndesktop={}\nframe={}\nphase={:?}\nprogress={progress:.2}\nfocused_window={}\nin_front={}\nhidden={}\nloaded={}\nsettled={}\nscreen={:?}\npower_menu={}\ntray={}\nfocused={}\nquery={}\nresults={}\ntoast={}\ncounts={} home games, {} home apps, {} games, {} hidden, {} apps\n",
             self.settings.look,
             self.settings.glass,
             self.backdrop.as_ref().is_some_and(backdrop::Backdrop::is_showing),
@@ -2760,6 +2888,7 @@ impl PillApp {
             !self.springs.moving() && self.images.idle() && self.loading.is_none(),
             self.browse.screen,
             self.browse.power_open(),
+            crate::tray::is_shown(),
             self.focused_name(),
             self.query,
             self.results.len(),
@@ -2796,6 +2925,7 @@ impl eframe::App for PillApp {
     }
 
     fn on_exit(&mut self) {
+        crate::tray::remove();
         taskbar::restore_on_exit();
     }
 
@@ -2835,6 +2965,7 @@ impl eframe::App for PillApp {
         }
         self.take_optimize_news(now);
         self.follow_pointer();
+        self.take_tray_commands(&ctx, now);
         self.handle_input(&ctx, window, now);
         self.place_window(&ctx);
 
@@ -2899,6 +3030,23 @@ mod tests {
         assert_eq!(about_line(Look::Liquid, BlurState::On), format!("{version} · live blur on"));
         assert!(about_line(Look::Liquid, BlurState::FullScreen).ends_with("a full-screen program is in front"));
         assert!(about_line(Look::Liquid, BlurState::Unavailable).ends_with("live blur unavailable on this PC"));
+    }
+
+    #[test]
+    fn a_click_on_the_tray_icon_opens_or_closes_the_panel() {
+        assert_eq!(tray_click(false, None), Some(true));
+        assert_eq!(tray_click(true, None), Some(false));
+        // The same click took the keyboard to the taskbar and closed the
+        // panel a moment ago: it stays closed.
+        assert_eq!(tray_click(false, Some(0.1)), None);
+        // A later click opens it again.
+        assert_eq!(tray_click(false, Some(5.0)), Some(true));
+    }
+
+    #[test]
+    fn a_test_copys_tray_icon_says_it_is_one() {
+        assert_eq!(tray_tip(false), "Tiddy");
+        assert_ne!(tray_tip(true), tray_tip(false));
     }
 
     #[test]
