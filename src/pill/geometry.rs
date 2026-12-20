@@ -25,18 +25,50 @@ pub const READOUT: Vec2 = Vec2::new(150.0, 16.0);
 /// Size of the open panel, in points.
 pub const PANEL: Vec2 = Vec2::new(860.0, 600.0);
 
+/// The panel's size on the Peek tab, in points, for each of the owner's
+/// three choices. The smallest suits a 1920 by 1080 display at 100 %, the
+/// largest nearly fills one; on a 4K display at 150 % (2560 by 1440 points)
+/// all three leave room around them.
+pub const PEEK_PANELS: [Vec2; 3] = [
+    Vec2::new(1180.0, 740.0),
+    Vec2::new(1440.0, 880.0),
+    Vec2::new(1800.0, 1040.0),
+];
+
+/// Height of the strip of references between the header and the page on
+/// the Peek tab, in points.
+pub const PEEK_STRIP: f32 = 44.0;
+
 /// The window's size, closed or open, in points: the capsule with the gap
 /// above it and the margin at its sides and below.
 pub fn window_size(open: bool, form: Form) -> Vec2 {
-    let capsule = if open { PANEL } else { PILL };
-    capsule + Vec2::new(form.margin * 2.0, form.gap + form.margin)
+    if open {
+        open_window_size(PANEL, form)
+    } else {
+        PILL + room(form)
+    }
+}
+
+/// The open window's size for a panel of `panel` points.
+pub fn open_window_size(panel: Vec2, form: Form) -> Vec2 {
+    panel + room(form)
+}
+
+/// The gap above the capsule and the margin at its sides and below.
+fn room(form: Form) -> Vec2 {
+    Vec2::new(form.margin * 2.0, form.gap + form.margin)
 }
 
 /// The window's rectangle on `display`, closed or open: centred across the
 /// top and touching the top edge, its size from [`window_size`]. A display
 /// narrower or shorter than that gets a window that fits it.
 pub fn window_rect(display: Rect, open: bool, form: Form) -> Rect {
-    let wanted = window_size(open, form);
+    sized_window_rect(display, window_size(open, form))
+}
+
+/// A window of `wanted` points hung from the top centre of `display`, cut
+/// down to the display if it is larger.
+pub fn sized_window_rect(display: Rect, wanted: Vec2) -> Rect {
     let size = Vec2::new(
         wanted.x.min(display.width()),
         wanted.y.min(display.height()),
@@ -45,6 +77,48 @@ pub fn window_rect(display: Rect, open: bool, form: Form) -> Rect {
         Pos2::new(display.center().x - size.x / 2.0, display.top()),
         size,
     )
+}
+
+/// The panel's size on the Peek tab for choice `choice` (0 to 2) on a
+/// display of `display` points: the chosen size, made smaller where the
+/// display cannot hold it with the look's room around it. It is never made
+/// smaller than the ordinary panel unless the display is smaller still.
+pub fn peek_panel(choice: usize, display: Vec2, form: Form) -> Vec2 {
+    let wanted = PEEK_PANELS[choice.min(PEEK_PANELS.len() - 1)];
+    let most = (display - room(form)).max(Vec2::ZERO);
+    let floor = PANEL.min(most);
+    wanted.min(most).max(floor)
+}
+
+/// How far in from a rounded corner of `radius` the page's corner must
+/// stay to be inside the curve, with a point to spare.
+pub fn corner_inset(radius: f32) -> f32 {
+    (radius * (1.0 - std::f32::consts::FRAC_1_SQRT_2)).ceil() + 1.0
+}
+
+/// Where the reference's page goes inside the open `card` on the Peek tab:
+/// right of the rail, below the header and the strip of references, and
+/// kept clear of the panel's rounded corners on the right and below.
+pub fn peek_page(card: Rect, radius: f32) -> Rect {
+    use crate::ui::theme::size;
+    let inset = corner_inset(radius);
+    Rect::from_min_max(
+        Pos2::new(card.left() + size::RAIL, card.top() + size::HEADER + PEEK_STRIP),
+        Pos2::new(card.right() - inset, card.bottom() - inset),
+    )
+}
+
+/// True when `point` is inside a rectangle with corners rounded by
+/// `radius` (all four), edges included.
+pub fn inside_rounded(rect: Rect, radius: f32, point: Pos2) -> bool {
+    if !rect.contains(point) {
+        return false;
+    }
+    let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let cx = point.x.clamp(rect.left() + r, rect.right() - r);
+    let cy = point.y.clamp(rect.top() + r, rect.bottom() - r);
+    let (dx, dy) = (point.x - cx, point.y - cy);
+    dx * dx + dy * dy <= r * r + 1e-3
 }
 
 /// The capsule's full-size rectangle inside `window`: the window without
@@ -335,6 +409,56 @@ mod tests {
         assert_eq!(shown_rect(open, FLAT, SLIVER, 0.0, 0.0).size(), SLIVER);
         assert_eq!(shown_rect(open, FLAT, SLIVER, 0.0, 1.0), card_rect(open, FLAT));
         assert_eq!(shown_rect(open, FLAT, SLIVER, 1.0, 0.5), panel_rect(open, FLAT, 0.5));
+    }
+
+    #[test]
+    fn the_peek_sizes_fit_the_display_they_are_on() {
+        let hd = Vec2::new(1920.0, 1080.0);
+        // On a 1920 by 1080 display all three fit as they are, floating
+        // look included.
+        for (choice, wanted) in PEEK_PANELS.iter().enumerate() {
+            assert_eq!(peek_panel(choice, hd, FLAT), *wanted);
+            assert_eq!(peek_panel(choice, hd, GLASS), *wanted);
+            let window = open_window_size(*wanted, GLASS);
+            assert!(window.x <= hd.x && window.y <= hd.y);
+        }
+        // A 4K display at 150 % is 2560 by 1440 points: all fit.
+        assert_eq!(peek_panel(2, Vec2::new(2560.0, 1440.0), GLASS), PEEK_PANELS[2]);
+        // A smaller display gets the largest panel it can hold.
+        let small = Vec2::new(1366.0, 768.0);
+        assert_eq!(peek_panel(2, small, FLAT), small);
+        assert_eq!(peek_panel(2, small, GLASS), Vec2::new(1318.0, 736.0));
+        // A display just larger than the ordinary panel is filled; one
+        // smaller still gets a panel of its own size.
+        assert_eq!(peek_panel(0, Vec2::new(900.0, 640.0), FLAT), Vec2::new(900.0, 640.0));
+        assert_eq!(peek_panel(0, Vec2::new(700.0, 500.0), FLAT), Vec2::new(700.0, 500.0));
+        // An out-of-range choice is the largest.
+        assert_eq!(peek_panel(9, hd, FLAT), PEEK_PANELS[2]);
+    }
+
+    #[test]
+    fn the_page_sits_inside_the_panel_clear_of_its_rounded_corners() {
+        use crate::ui::theme::size;
+        for form in [FLAT, GLASS] {
+            for choice in 0..PEEK_PANELS.len() {
+                let card = Rect::from_min_size(Pos2::new(100.0, 8.0), PEEK_PANELS[choice]);
+                let radius = form.panel_radius;
+                let page = peek_page(card, radius);
+                assert_eq!(page.left(), card.left() + size::RAIL);
+                assert_eq!(page.top(), card.top() + size::HEADER + PEEK_STRIP);
+                // Every corner of the page is inside the rounded panel.
+                for corner in [page.left_top(), page.right_top(), page.left_bottom(), page.right_bottom()] {
+                    assert!(inside_rounded(card, radius, corner), "{corner:?} in {card:?}");
+                }
+                // And the page keeps most of the panel.
+                assert!(page.width() > card.width() - size::RAIL - 16.0);
+            }
+        }
+        // A square-cornered page corner at the panel's own corner would not
+        // be inside the curve: the inset is needed.
+        let card = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        assert!(!inside_rounded(card, 28.0, card.right_bottom()));
+        assert!(inside_rounded(card, 28.0, card.right_bottom() - Vec2::splat(corner_inset(28.0))));
     }
 
     #[test]
