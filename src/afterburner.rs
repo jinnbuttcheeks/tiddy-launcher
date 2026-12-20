@@ -62,9 +62,12 @@ impl Shown {
 /// It starts as the default choice: both temperatures and the frame rate.
 static SHOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0b1011);
 
-/// Sets which readings the bar shows. Takes effect at the next reading.
+/// Sets which readings the bar shows. The reading thread is woken, so the
+/// change shows at once.
 pub fn set_shown(shown: Shown) {
-    SHOWN.store(shown.bits(), std::sync::atomic::Ordering::Relaxed);
+    if SHOWN.swap(shown.bits(), std::sync::atomic::Ordering::Relaxed) != shown.bits() {
+        crate::quiet::ring();
+    }
 }
 
 impl Stats {
@@ -121,37 +124,20 @@ fn text(field: &[u8]) -> &str {
 /// Reads the readings out of a copy of the shared block. `None` when the
 /// block is not Afterburner's or is cut short.
 pub fn parse(block: &[u8]) -> Option<Stats> {
-    if number(block, 0)? != SIGNATURE {
-        return None;
-    }
-    let header = number(block, 8)? as usize;
-    let count = number(block, 12)? as usize;
-    let size = number(block, 16)? as usize;
-    if size < VALUE_AT + 4 || count > 4096 {
-        return None;
-    }
-    let mut stats = Stats::default();
-    for index in 0..count {
-        let entry = block.get(header + index * size..header + (index + 1) * size)?;
-        let value = f32::from_le_bytes(entry[VALUE_AT..VALUE_AT + 4].try_into().ok()?);
+    let layout = Layout::find(block)?;
+    let value = |index: Option<usize>| {
+        let at = layout.value_at(index?);
+        let value = f32::from_le_bytes(block.get(at..at + 4)?.try_into().ok()?);
         // Afterburner marks a reading it could not take with the largest
         // number there is.
-        if !value.is_finite() || value >= f32::MAX {
-            continue;
-        }
-        let slot = match text(&entry[..TEXT]) {
-            // With more than one graphics card the first is numbered.
-            "GPU temperature" | "GPU1 temperature" => &mut stats.gpu_temp,
-            "CPU temperature" => &mut stats.cpu_temp,
-            "Framerate" => &mut stats.fps,
-            "GPU usage" | "GPU1 usage" => &mut stats.gpu_load,
-            _ => continue,
-        };
-        if slot.is_none() {
-            *slot = Some(value);
-        }
-    }
-    Some(stats)
+        (value.is_finite() && value < f32::MAX).then_some(value)
+    };
+    Some(Stats {
+        gpu_temp: value(layout.gpu_temp),
+        cpu_temp: value(layout.cpu_temp),
+        fps: value(layout.fps),
+        gpu_load: value(layout.gpu_load),
+    })
 }
 
 /// The largest block that is copied. Afterburner's is a few hundred
@@ -190,36 +176,264 @@ pub fn read() -> Option<Stats> {
     }
 }
 
+/// Where in Afterburner's block each reading Tiddy shows sits: the block's
+/// layout, and the entry index of each reading, found by name once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Layout {
+    header: usize,
+    count: usize,
+    size: usize,
+    gpu_temp: Option<usize>,
+    cpu_temp: Option<usize>,
+    fps: Option<usize>,
+    gpu_load: Option<usize>,
+}
+
+impl Layout {
+    /// Finds the readings in a copy of the block's header and entries, the
+    /// same way [`parse`] does.
+    pub fn find(block: &[u8]) -> Option<Layout> {
+        if number(block, 0)? != SIGNATURE {
+            return None;
+        }
+        let header = number(block, 8)? as usize;
+        let count = number(block, 12)? as usize;
+        let size = number(block, 16)? as usize;
+        if size < VALUE_AT + 4 || count > 4096 {
+            return None;
+        }
+        let mut layout = Layout {
+            header,
+            count,
+            size,
+            ..Layout::default()
+        };
+        for index in 0..count {
+            let entry = block.get(header + index * size..header + (index + 1) * size)?;
+            let slot = match text(&entry[..TEXT]) {
+                // With more than one graphics card the first is numbered.
+                "GPU temperature" | "GPU1 temperature" => &mut layout.gpu_temp,
+                "CPU temperature" => &mut layout.cpu_temp,
+                "Framerate" => &mut layout.fps,
+                "GPU usage" | "GPU1 usage" => &mut layout.gpu_load,
+                _ => continue,
+            };
+            if slot.is_none() {
+                *slot = Some(index);
+            }
+        }
+        Some(layout)
+    }
+
+    /// Where the value of entry `index` is, from the start of the block.
+    fn value_at(&self, index: usize) -> usize {
+        self.header + index * self.size + VALUE_AT
+    }
+
+    /// The bytes the header and all the entries take.
+    fn length(&self) -> usize {
+        self.header + self.count * self.size
+    }
+}
+
+/// Afterburner's block, kept open between reads. Each read looks at the
+/// header and the few values Tiddy shows, instead of copying the whole
+/// block; the entries are searched by name again only when the block's
+/// layout changes.
+#[derive(Default)]
+pub struct Reader {
+    /// The mapping's handle and the address and length of its view.
+    open: Option<(isize, usize, usize)>,
+    layout: Option<Layout>,
+}
+
+impl Reader {
+    /// The readings right now. `None` when Afterburner is not running.
+    pub fn read(&mut self) -> Option<Stats> {
+        if self.open.is_none() {
+            self.open = open_block();
+            self.layout = None;
+        }
+        let (_, address, length) = self.open?;
+        let bytes = |at: usize, count: usize| -> Option<Vec<u8>> {
+            (at + count <= length).then(|| {
+                // SAFETY: the range lies inside the mapped view, which stays
+                // mapped until `close`. Afterburner may be writing it at the
+                // same time; the bytes are copied out and checked before use.
+                unsafe { std::slice::from_raw_parts((address + at) as *const u8, count).to_vec() }
+            })
+        };
+        let header = bytes(0, 20);
+        let current = header.as_deref().and_then(|header| {
+            (number(header, 0)? == SIGNATURE).then_some((
+                number(header, 8)? as usize,
+                number(header, 12)? as usize,
+                number(header, 16)? as usize,
+            ))
+        });
+        let Some((header, count, size)) = current else {
+            // Afterburner has closed and marked its block so.
+            self.close();
+            return None;
+        };
+        let known = self
+            .layout
+            .as_ref()
+            .is_some_and(|l| (l.header, l.count, l.size) == (header, count, size));
+        if !known {
+            let whole = header.checked_add(count.checked_mul(size)?)?;
+            self.layout = bytes(0, whole).as_deref().and_then(Layout::find);
+        }
+        let layout = self.layout.clone()?;
+        if layout.length() > length {
+            self.close();
+            return None;
+        }
+        let value = |index: Option<usize>| -> Option<f32> {
+            let raw = bytes(layout.value_at(index?), 4)?;
+            let value = f32::from_le_bytes(raw.try_into().ok()?);
+            // Afterburner marks a reading it could not take with the
+            // largest number there is.
+            (value.is_finite() && value < f32::MAX).then_some(value)
+        };
+        Some(Stats {
+            gpu_temp: value(layout.gpu_temp),
+            cpu_temp: value(layout.cpu_temp),
+            fps: value(layout.fps),
+            gpu_load: value(layout.gpu_load),
+        })
+    }
+
+    /// Lets go of the block.
+    pub fn close(&mut self) {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        if let Some((mapping, address, _)) = self.open.take() {
+            // SAFETY: the view and the handle were made by `open_block` and
+            // are released exactly once.
+            unsafe {
+                let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: address as *mut _,
+                });
+                let _ = CloseHandle(HANDLE(mapping as *mut _));
+            }
+        }
+        self.layout = None;
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Opens Afterburner's block for reading: the mapping's handle and the
+/// address and length of a view of it.
+fn open_block() -> Option<(isize, usize, usize)> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Memory::{
+        FILE_MAP_READ, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
+        VirtualQuery,
+    };
+    use windows::core::w;
+    // SAFETY: the mapping is opened for reading only; a view that cannot be
+    // measured is released again at once.
+    unsafe {
+        let mapping = OpenFileMappingW(FILE_MAP_READ.0, false, w!("MAHMSharedMemory")).ok()?;
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        let mut about = MEMORY_BASIC_INFORMATION::default();
+        let known = !view.Value.is_null()
+            && VirtualQuery(
+                Some(view.Value),
+                &mut about,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            ) != 0;
+        if !known {
+            if !view.Value.is_null() {
+                let _ = UnmapViewOfFile(view);
+            }
+            let _ = CloseHandle(mapping);
+            return None;
+        }
+        Some((
+            mapping.0 as isize,
+            view.Value as usize,
+            about.RegionSize.min(LARGEST),
+        ))
+    }
+}
+
 /// The line the pill shows, kept up to date by [`watch`]. `None` while no
 /// game is drawing or Afterburner is not running.
 pub type Line = std::sync::Arc<std::sync::Mutex<Option<String>>>;
 
-/// Starts a thread that reads the readings once a second during a game,
-/// and every three seconds otherwise to notice one starting. `changed` is
-/// called only when the line to show is different, so nothing is drawn
-/// for a reading that has not moved.
-pub fn watch(changed: impl Fn() + Send + 'static) -> Line {
+/// The owner's choice to show the readings at all, shared with the thread
+/// that reads them.
+static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Switches the readings on or off. While off, nothing is read.
+pub fn set_enabled(enabled: bool) {
+    if ENABLED.swap(enabled, std::sync::atomic::Ordering::Relaxed) != enabled {
+        crate::quiet::ring();
+    }
+}
+
+/// How long the reading thread waits before its next read: once a second
+/// while a game is drawing, every three seconds otherwise to notice one
+/// starting, and not at all (`None`: until it is woken) while the readings
+/// cannot be seen, because they are switched off or the pill is hidden.
+pub fn next_read(wanted: bool, in_game: bool) -> Option<std::time::Duration> {
+    match (wanted, in_game) {
+        (false, _) => None,
+        (true, true) => Some(std::time::Duration::from_secs(1)),
+        (true, false) => Some(std::time::Duration::from_secs(3)),
+    }
+}
+
+/// Starts a thread that keeps the readings up to date on the schedule of
+/// [`next_read`]. `visible` says whether the pill can be seen. `changed` is
+/// called only when the line to show is different and can be seen, so
+/// nothing is drawn for a reading that has not moved.
+pub fn watch(
+    visible: impl Fn() -> bool + Send + 'static,
+    changed: impl Fn() + Send + 'static,
+) -> Line {
     let line = Line::default();
     let shared = line.clone();
     crate::quiet::spawn("tiddy-readings", move || {
+        crate::quiet::background_thread();
+        let doorbell = crate::quiet::Doorbell::new();
+        let mut reader = Reader::default();
         loop {
-            crate::quiet::count(crate::quiet::Source::ReadingsRead);
-            let now = read()
-                .filter(Stats::in_game)
-                .map(|stats| {
-                    let shown = SHOWN.load(std::sync::atomic::Ordering::Relaxed);
-                    stats.line_of(Shown::from_bits(shown))
-                })
-                .filter(|line| !line.is_empty());
+            let wanted = ENABLED.load(std::sync::atomic::Ordering::Relaxed) && visible();
+            let now = if wanted {
+                crate::quiet::count(crate::quiet::Source::ReadingsRead);
+                reader
+                    .read()
+                    .filter(Stats::in_game)
+                    .map(|stats| {
+                        let shown = SHOWN.load(std::sync::atomic::Ordering::Relaxed);
+                        stats.line_of(Shown::from_bits(shown))
+                    })
+                    .filter(|line| !line.is_empty())
+            } else {
+                // Nothing can be seen: let go of the block, and forget the
+                // line so an old one never shows when the pill comes back.
+                reader.close();
+                None
+            };
             let in_game = now.is_some();
             if let Ok(mut shown) = shared.lock()
                 && *shown != now
             {
                 *shown = now;
                 drop(shown);
-                changed();
+                if wanted {
+                    changed();
+                }
             }
-            std::thread::sleep(std::time::Duration::from_secs(if in_game { 1 } else { 3 }));
+            doorbell.wait(next_read(wanted, in_game));
         }
     });
     line
@@ -302,6 +516,31 @@ mod tests {
         assert_eq!(stats.line(), "55\u{b0}");
         // No game drawing: the frame rate reads zero.
         assert!(!parse(&block(&[("Framerate", 0.0)])).unwrap().in_game());
+    }
+
+    #[test]
+    fn the_layout_points_at_each_readings_value() {
+        let whole = block(&[
+            ("Fan speed", 40.0),
+            ("Framerate", 120.0),
+            ("GPU1 temperature", 61.0),
+        ]);
+        let layout = Layout::find(&whole).unwrap();
+        assert_eq!(layout.fps, Some(1));
+        assert_eq!(layout.gpu_temp, Some(2));
+        assert_eq!(layout.cpu_temp, None);
+        let at = layout.value_at(1);
+        assert_eq!(f32::from_le_bytes(whole[at..at + 4].try_into().unwrap()), 120.0);
+        assert_eq!(layout.length(), whole.len());
+    }
+
+    #[test]
+    fn readings_are_read_only_while_they_can_be_seen() {
+        use std::time::Duration;
+        assert_eq!(next_read(false, true), None);
+        assert_eq!(next_read(false, false), None);
+        assert_eq!(next_read(true, true), Some(Duration::from_secs(1)));
+        assert_eq!(next_read(true, false), Some(Duration::from_secs(3)));
     }
 
     #[test]

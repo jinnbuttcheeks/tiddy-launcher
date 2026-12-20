@@ -437,6 +437,7 @@ impl PillApp {
         let data_dir = store::data_dir();
         let settings: Settings = store::load(&data_dir, "settings.json");
         crate::afterburner::set_shown(settings.readings);
+        crate::afterburner::set_enabled(settings.show_readings);
         // A reference window that a crash left moved is put back first.
         crate::peek::put_everything_back();
 
@@ -472,6 +473,17 @@ impl PillApp {
         if let Some(dir) = launch.control.as_ref().filter(|_| launch.control_quiet) {
             watch_control_folder(dir, cc.egui_ctx.clone());
         }
+        let stats = {
+            let ctx = cc.egui_ctx.clone();
+            let shown = win.clone();
+            crate::afterburner::watch(
+                move || shown.as_ref().is_none_or(|win| !win.is_hidden()),
+                // One frame for a new reading. A plain repaint request makes
+                // egui draw two frames, the second to let layout settle,
+                // which a line of text does not need.
+                move || ctx.request_repaint_after(Duration::from_millis(1)),
+            )
+        };
         let tray = channel();
         // Switches the owner left on are applied again at start.
         if settings.hide_taskbar {
@@ -513,10 +525,7 @@ impl PillApp {
             artwork_asked: Vec::new(),
             cover_change: None,
             admin_ask: None,
-            stats: {
-                let ctx = cc.egui_ctx.clone();
-                crate::afterburner::watch(move || ctx.request_repaint())
-            },
+            stats,
             forget_at: None,
             browse: Browse::default(),
             home: HomeFocus::default(),
@@ -1792,6 +1801,7 @@ impl PillApp {
             DesktopAction::Readings => {
                 self.settings.show_readings = !self.settings.show_readings;
                 self.save_settings();
+                crate::afterburner::set_enabled(self.settings.show_readings);
             }
             DesktopAction::ShowGpuTemp
             | DesktopAction::ShowCpuTemp
