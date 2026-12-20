@@ -250,12 +250,18 @@ pub fn backdrop(
         );
 }
 
+/// The ring, in the accent, round the tile in focus. `strength` is how far
+/// the focus has arrived, 0 to 1.
 fn focus_frame(painter: &Painter, frame: &Frame<'_>, rect: Rect, strength: f32) {
+    use crate::ui::theme::{radius, size};
     if strength > 0.01 {
         painter.rect_stroke(
-            rect.expand(3.0),
-            RADIUS + 3.0,
-            Stroke::new(2.0, frame.c(frame.accent).gamma_multiply(strength)),
+            rect.expand(size::FOCUS_RING_GAP),
+            radius::TILE + size::FOCUS_RING_GAP,
+            Stroke::new(
+                size::FOCUS_RING,
+                frame.c(frame.accent).gamma_multiply(strength),
+            ),
             StrokeKind::Inside,
         );
     }
@@ -277,14 +283,67 @@ fn row_edge(painter: &Painter, frame: &Frame<'_>, rect: Rect, strength: f32) {
     }
 }
 
+/// The line above a grid or a list, which says how many there are.
 fn label(painter: &Painter, frame: &Frame<'_>, pos: Pos2, text: &str) {
     w::text(
         painter,
         pos,
         Align2::LEFT_CENTER,
         text,
-        w::font(13.0, Weight::Semibold),
-        frame.c(MUTED),
+        w::font(crate::ui::theme::type_size::NOTE, Weight::Semibold),
+        frame.c(frame.theme.mid),
+    );
+}
+
+/// A tile's name under it, brighter as the focus arrives (`f`, 0 to 1).
+fn tile_name(painter: &Painter, frame: &Frame<'_>, base: Rect, name: &str, f: f32) {
+    w::text_elided(
+        painter,
+        Pos2::new(base.left(), base.bottom() + 13.0),
+        base.width(),
+        name,
+        w::font(crate::ui::theme::type_size::TILE, Weight::Regular),
+        frame.c(lerp_color(frame.theme.mid, frame.theme.ink, f)),
+    );
+}
+
+/// Dims a tile's picture under a veil and says why on it.
+fn dimmed(painter: &Painter, frame: &Frame<'_>, rect: Rect, note: &str) {
+    use crate::ui::theme::{radius, type_size};
+    painter.rect_filled(rect, radius::TILE, frame.c(frame.theme.dim));
+    w::text(
+        painter,
+        rect.center(),
+        Align2::CENTER_CENTER,
+        note,
+        w::font(type_size::NOTE, Weight::Semibold),
+        frame.c(frame.theme.ink),
+    );
+}
+
+/// The tile that adds a game or an app: a plus on a bare tile.
+fn add_tile(painter: &Painter, frame: &Frame<'_>, rect: Rect, f: f32) {
+    use crate::ui::theme::{radius, type_size};
+    painter.rect_filled(rect, radius::TILE, frame.c(frame.theme.tile));
+    w::text(
+        painter,
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "+",
+        w::font(
+            (rect.width() * type_size::ADD_SHARE).round(),
+            Weight::Regular,
+        ),
+        frame.c(lerp_color(frame.theme.mid, frame.theme.ink, f)),
+    );
+}
+
+/// The dot in a tile's top right corner that marks it as kept on Home.
+fn pin_dot(painter: &Painter, frame: &Frame<'_>, rect: Rect, size: f32, inset: f32) {
+    painter.circle_filled(
+        rect.right_top() + Vec2::new(-inset, inset),
+        size,
+        frame.c(frame.theme.ink),
     );
 }
 
@@ -306,9 +365,10 @@ pub(super) fn cover(
     rect: Rect,
     brightness: f32,
 ) {
+    use crate::ui::theme::{radius, type_size};
     let tint = frame.c(Color32::from_gray((brightness * 255.0) as u8));
     // A small cover gets a small corner, so a thumbnail is not a blob.
-    let radius = RADIUS.min(rect.width() * 0.16);
+    let radius = radius::TILE.min(rect.width() * radius::TILE_SHARE);
     match game
         .cover
         .as_deref()
@@ -316,7 +376,7 @@ pub(super) fn cover(
     {
         Some(texture) => w::image_fill(painter, &texture, rect, radius, tint),
         None => {
-            painter.rect_filled(rect, radius, frame.c(TILE));
+            painter.rect_filled(rect, radius, frame.c(frame.theme.tile));
             // A game that came from the Apps list has no cover: its icon
             // stands in.
             if let crate::model::LaunchSpec::Open { target } = &game.launch
@@ -331,8 +391,8 @@ pub(super) fn cover(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 &initials(&game.name),
-                w::font(rect.width() * 0.3, Weight::Bold),
-                frame.c(MUTED),
+                w::font(rect.width() * type_size::INITIALS_SHARE, Weight::Bold),
+                frame.c(frame.theme.mid),
             );
         }
     }
@@ -340,9 +400,13 @@ pub(super) fn cover(
 
 /// Draws an app's icon on a tile.
 fn app_tile(painter: &Painter, frame: &Frame<'_>, images: &mut Images, app: &App, rect: Rect) {
-    painter.rect_filled(rect, RADIUS, frame.c(TILE));
+    use crate::ui::theme::{radius, size};
+    painter.rect_filled(rect, radius::TILE, frame.c(frame.theme.tile));
     if let Some(texture) = images.icon(frame.ui.ctx(), &app.shortcut, frame.icon_cache) {
-        let icon = Rect::from_center_size(rect.center(), Vec2::splat(rect.width() * 0.56));
+        let icon = Rect::from_center_size(
+            rect.center(),
+            Vec2::splat(rect.width() * size::APP_TILE_ICON),
+        );
         w::image_fill(painter, &texture, icon, 0.0, frame.c(Color32::WHITE));
     }
 }
@@ -559,6 +623,7 @@ pub fn library(
     springs: &mut Springs,
     hits: &mut Vec<Hit>,
 ) {
+    use crate::ui::theme::{size, type_size};
     let mut line = match games.len() {
         1 => "1 game".to_owned(),
         n => format!("{n} games"),
@@ -578,7 +643,7 @@ pub fn library(
         Pos2::new(frame.area.right(), frame.area.top() + 8.0),
         Align2::RIGHT_CENTER,
         &format!("Showing: {filter}"),
-        w::font(13.0, Weight::Semibold),
+        w::font(type_size::NOTE, Weight::Semibold),
         frame.c(frame.theme.mid),
     );
     hits.push(Hit {
@@ -587,19 +652,21 @@ pub fn library(
     });
 
     // Six covers across, or eight of the small ones, whatever the width.
-    let across = if small { 8.0 } else { 6.0 };
-    let gap = if small { 10.0 } else { 14.0 };
-    let width = ((frame.area.width() - gap * (across - 1.0)) / across).floor();
-    let cover_size = Vec2::new(width, (width * 1.5).round());
-    let label_h = 26.0;
+    let (across, gap) = if small {
+        (size::COVERS_ACROSS_SMALL, size::COVER_GAP_SMALL)
+    } else {
+        (size::COVERS_ACROSS, size::COVER_GAP)
+    };
+    let width = ((frame.area.width() - gap[0] * (across - 1.0)) / across).floor();
+    let cover_size = Vec2::new(width, (width * size::COVER_SHAPE).round());
     let len = library_len(games, hidden);
     let (grid, scroll) = prepare_grid(
         frame,
-        frame.area.top() + 26.0,
+        frame.area.top() + size::GRID_LINE,
         state,
         len,
-        Vec2::new(cover_size.x, cover_size.y + label_h),
-        Vec2::new(gap, 8.0),
+        Vec2::new(cover_size.x, cover_size.y + size::COVER_LABEL),
+        Vec2::from(gap),
         springs,
         "library-scroll",
     );
@@ -620,17 +687,13 @@ pub fn library(
             frame.dt,
         );
         let base = Rect::from_min_size(cell.min, cover_size);
-        let rect = w::scaled(base, 1.0 + 0.03 * f);
+        let rect = w::scaled(base, 1.0 + size::COVER_LIFT * f);
         let (name, dim_note) = match item {
             LibraryItem::Game(game) => {
                 cover(&painter, frame, images, game, rect, w::lerp(0.82, 1.0, f));
                 if pins.contains(&game.id) {
                     // A filled dot in the corner marks a game kept on Home.
-                    painter.circle_filled(
-                        rect.right_top() + Vec2::new(-11.0, 11.0),
-                        4.0,
-                        frame.c(INK),
-                    );
+                    pin_dot(&painter, frame, rect, size::PIN_DOT, size::PIN_DOT_INSET);
                 }
                 (game.name.as_str(), game.missing.then_some("Not found"))
             }
@@ -639,42 +702,15 @@ pub fn library(
                 (game.name.as_str(), Some("Hidden"))
             }
             LibraryItem::Add => {
-                painter.rect_filled(rect, RADIUS, frame.c(TILE));
-                w::text(
-                    &painter,
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    "+",
-                    w::font(44.0, Weight::Regular),
-                    frame.c(lerp_color(MUTED, INK, f)),
-                );
+                add_tile(&painter, frame, rect, f);
                 ("Add a game", None)
             }
         };
         if let Some(note) = dim_note {
-            painter.rect_filled(
-                rect,
-                RADIUS,
-                Color32::from_black_alpha(175).gamma_multiply(frame.alpha),
-            );
-            w::text(
-                &painter,
-                rect.center(),
-                Align2::CENTER_CENTER,
-                note,
-                w::font(13.0, Weight::Semibold),
-                frame.c(INK),
-            );
+            dimmed(&painter, frame, rect, note);
         }
         focus_frame(&painter, frame, rect, f);
-        w::text_elided(
-            &painter,
-            Pos2::new(base.left(), base.bottom() + 13.0),
-            base.width(),
-            name,
-            w::font(12.0, Weight::Regular),
-            frame.c(lerp_color(MUTED, INK, f)),
-        );
+        tile_name(&painter, frame, base, name, f);
         hits.push(Hit {
             rect: cell.intersect(grid.view),
             target: Target::Item(index),
@@ -693,6 +729,7 @@ pub fn apps(
     springs: &mut Springs,
     hits: &mut Vec<Hit>,
 ) {
+    use crate::ui::theme::size;
     let pinned = apps.iter().filter(|app| app.pinned).count();
     label(
         frame.ui.painter(),
@@ -709,15 +746,14 @@ pub fn apps(
         },
     );
 
-    let tile = 77.0;
-    let label_h = 28.0;
+    let tile = size::APP_TILE;
     let (grid, scroll) = prepare_grid(
         frame,
-        frame.area.top() + 26.0,
+        frame.area.top() + size::GRID_LINE,
         state,
         apps.len() + hidden.len() + 1,
-        Vec2::new(tile, tile + label_h),
-        Vec2::new(12.5, 6.0),
+        Vec2::new(tile, tile + size::APP_TILE_LABEL),
+        Vec2::from(size::APP_TILE_GAP),
         springs,
         "apps-scroll",
     );
@@ -735,51 +771,30 @@ pub fn apps(
             frame.dt,
         );
         let base = Rect::from_min_size(cell.min, Vec2::splat(tile));
-        let rect = w::scaled(base, 1.0 + 0.04 * f);
+        let rect = w::scaled(base, 1.0 + size::APP_TILE_LIFT * f);
         let name = if let Some(app) = apps.get(index) {
             app_tile(&painter, frame, images, app, rect);
             if app.pinned {
                 // A filled dot in the corner marks an app shown on Home.
-                painter.circle_filled(rect.right_top() + Vec2::new(-10.0, 10.0), 3.5, frame.c(INK));
+                pin_dot(
+                    &painter,
+                    frame,
+                    rect,
+                    size::PIN_DOT_SMALL,
+                    size::PIN_DOT_SMALL_INSET,
+                );
             }
             app.name.as_str()
         } else if let Some(app) = hidden.get(index - apps.len()) {
             app_tile(&painter, frame, images, app, rect);
-            painter.rect_filled(
-                rect,
-                RADIUS,
-                Color32::from_black_alpha(175).gamma_multiply(frame.alpha),
-            );
-            w::text(
-                &painter,
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "Hidden",
-                w::font(12.0, Weight::Semibold),
-                frame.c(INK),
-            );
+            dimmed(&painter, frame, rect, "Hidden");
             app.name.as_str()
         } else {
-            painter.rect_filled(rect, RADIUS, frame.c(TILE));
-            w::text(
-                &painter,
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "+",
-                w::font(32.0, Weight::Regular),
-                frame.c(lerp_color(MUTED, INK, f)),
-            );
+            add_tile(&painter, frame, rect, f);
             "Add an app"
         };
         focus_frame(&painter, frame, rect, f);
-        w::text_elided(
-            &painter,
-            Pos2::new(base.left(), base.bottom() + 13.0),
-            base.width(),
-            name,
-            w::font(12.0, Weight::Regular),
-            frame.c(lerp_color(MUTED, INK, f)),
-        );
+        tile_name(&painter, frame, base, name, f);
         hits.push(Hit {
             rect: cell.intersect(grid.view),
             target: Target::Item(index),

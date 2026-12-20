@@ -253,6 +253,10 @@ pub const OPACITY_ALONE: f32 = 0.90;
 /// multiplied in: 60 %.
 const LOW_ON_GLASS: u8 = 153;
 
+/// White at 8 %, with the alpha multiplied in: the ground of a tile with no
+/// picture, in every look.
+const TILE_VEIL: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
+
 /// The colours of a look.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
@@ -276,6 +280,13 @@ pub struct Theme {
     pub low: Color32,
     /// The accent used until a game lends its own.
     pub accent: Color32,
+    /// The ground of a tile with no picture of its own: an app's icon, a
+    /// game without a cover, the tile that adds one. A thin veil of white,
+    /// so the ground under it shows through.
+    pub tile: Color32,
+    /// The veil laid over a tile's picture to dim it, with a note on top:
+    /// a hidden game or app, a game whose files are gone.
+    pub dim: Color32,
     /// A small menu that opens over a screen, such as the Power menu. In a
     /// glass look it is a denser pane of the same glass, so the screen
     /// behind still shows faintly through it.
@@ -296,6 +307,9 @@ impl Theme {
         mid: Color32::from_rgb(160, 160, 166),
         low: Color32::from_rgb(98, 98, 104),
         accent: Color32::from_rgb(232, 232, 236),
+        tile: TILE_VEIL,
+        // Black at 69 %.
+        dim: Color32::from_black_alpha(175),
         popup: Color32::from_rgb(23, 23, 27),
         // Black at 55 %.
         popup_shadow: Color32::from_black_alpha(140),
@@ -312,6 +326,8 @@ impl Theme {
         mid: Color32::from_rgb(154, 154, 154),
         low: Color32::from_rgb(92, 92, 92),
         accent: Color32::from_rgb(242, 242, 242),
+        tile: TILE_VEIL,
+        dim: Color32::from_black_alpha(175),
         // True black like the rest; its hairline edge sets it apart.
         popup: Color32::BLACK,
         popup_shadow: Color32::from_black_alpha(140),
@@ -335,6 +351,10 @@ impl Theme {
         mid: Color32::from_rgba_premultiplied(209, 209, 209, 209),
         low: Color32::from_rgba_premultiplied(LOW_ON_GLASS, LOW_ON_GLASS, LOW_ON_GLASS, LOW_ON_GLASS),
         accent: Self::DARK.accent,
+        tile: TILE_VEIL,
+        // The glass body's colour at 62 %, with the alpha multiplied in: a
+        // dark veil of the same glass rather than a black box.
+        dim: Color32::from_rgba_premultiplied(16, 17, 21, 158),
         // The glass body's colour at 85 %, with the alpha multiplied in:
         // dense enough to read the menu over bright icons and covers, thin
         // enough that the screen still shows faintly through it.
@@ -373,6 +393,40 @@ pub mod size {
     pub const MENU_PAD: f32 = 6.0;
     /// Space between a popup menu and what it opened from.
     pub const MENU_GAP: f32 = 8.0;
+    /// Covers across the Library, at the large and the small size.
+    pub const COVERS_ACROSS: f32 = 6.0;
+    pub const COVERS_ACROSS_SMALL: f32 = 8.0;
+    /// Space between the Library's covers, across and down, at the large
+    /// and the small size.
+    pub const COVER_GAP: [f32; 2] = [14.0, 8.0];
+    pub const COVER_GAP_SMALL: [f32; 2] = [10.0, 8.0];
+    /// A cover's height for its width: covers are two by three.
+    pub const COVER_SHAPE: f32 = 1.5;
+    /// The room under a cover for the game's name.
+    pub const COVER_LABEL: f32 = 26.0;
+    /// A tile on the Apps screen, which is square.
+    pub const APP_TILE: f32 = 77.0;
+    /// Space between the Apps screen's tiles, across and down.
+    pub const APP_TILE_GAP: [f32; 2] = [12.5, 6.0];
+    /// The room under an app's tile for its name.
+    pub const APP_TILE_LABEL: f32 = 28.0;
+    /// An app's icon on its tile, as a share of the tile's width.
+    pub const APP_TILE_ICON: f32 = 0.56;
+    /// The height of the line above a grid, which says how many there are.
+    pub const GRID_LINE: f32 = 26.0;
+    /// How much a focused cover and a focused app tile grow.
+    pub const COVER_LIFT: f32 = 0.03;
+    pub const APP_TILE_LIFT: f32 = 0.04;
+    /// The width of the ring round a focused tile, and its distance out
+    /// from the tile.
+    pub const FOCUS_RING: f32 = 2.0;
+    pub const FOCUS_RING_GAP: f32 = 3.0;
+    /// The dot in a tile's corner that marks it as kept on Home, and how
+    /// far in from the corner its centre sits, on a cover and on an app tile.
+    pub const PIN_DOT: f32 = 4.0;
+    pub const PIN_DOT_INSET: f32 = 11.0;
+    pub const PIN_DOT_SMALL: f32 = 3.5;
+    pub const PIN_DOT_SMALL_INSET: f32 = 10.0;
 }
 
 /// Corner radii, in points. Each is about half the one above it, so nested
@@ -389,6 +443,11 @@ pub mod radius {
     pub const MENU: f32 = ROW + super::size::MENU_PAD;
     /// Covers and small pictures.
     pub const COVER: f32 = 4.0;
+    /// A tile in the Library or Apps grid, cover or icon. A small cover
+    /// takes a smaller corner, so a thumbnail is not a blob: at most
+    /// [`TILE_SHARE`] of its width.
+    pub const TILE: f32 = 12.0;
+    pub const TILE_SHARE: f32 = 0.16;
 }
 
 /// Type sizes, in points.
@@ -403,6 +462,16 @@ pub mod type_size {
     pub const SMALL: f32 = 12.5;
     /// Section labels and units, set in capitals.
     pub const LABEL: f32 = 10.5;
+    /// The line above a grid, and a note laid over a tile.
+    pub const NOTE: f32 = 13.0;
+    /// A tile's name under it.
+    pub const TILE: f32 = 12.0;
+    /// The plus on a tile that adds something, as a share of the tile's
+    /// width.
+    pub const ADD_SHARE: f32 = 0.4;
+    /// A game's initials on a tile without a cover, as a share of the
+    /// tile's width.
+    pub const INITIALS_SHARE: f32 = 0.3;
 }
 
 /// The colour a game lends the interface: its own, lifted until it reads
@@ -495,6 +564,34 @@ mod tests {
         let teal = accent_from([40, 150, 150]);
         assert!(u32::from(teal.g()) + u32::from(teal.b()) > 380);
         assert_eq!(accent_from([40, 42, 44]), Theme::DARK.accent);
+    }
+
+    #[test]
+    fn on_glass_the_tiles_veils_and_supporting_text_are_see_through() {
+        let liquid = Look::Liquid.theme();
+        let veils = [
+            liquid.tile,
+            liquid.dim,
+            liquid.mid,
+            liquid.low,
+            liquid.selected,
+            liquid.popup,
+        ];
+        for colour in veils {
+            assert!(colour.a() < u8::MAX, "{colour:?}");
+        }
+        // Every look has a tile ground and a dimming veil that let the
+        // ground or the picture under them show.
+        for look in Look::ALL {
+            let theme = look.theme();
+            assert!(theme.tile.a() > 0 && theme.tile.a() < u8::MAX);
+            assert!(theme.dim.a() > 0 && theme.dim.a() < u8::MAX);
+        }
+    }
+
+    #[test]
+    fn a_popup_menus_corners_sit_concentric_with_its_rows() {
+        assert_eq!(radius::MENU - size::MENU_PAD, radius::ROW);
     }
 
     #[test]
