@@ -156,6 +156,7 @@ pub fn spawn(win: Win, home: &str, exit: &str) -> Receiver<String> {
                 HOME_ID => win.come_home(),
                 // Leave at once, without waiting for the interface thread.
                 EXIT_ID => {
+                    crate::peek::on_exit();
                     crate::tray::remove();
                     crate::taskbar::restore_on_exit();
                     std::process::exit(0)

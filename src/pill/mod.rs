@@ -212,6 +212,7 @@ fn tray_tip(test_copy: bool) -> &'static str {
 /// Closes Tiddy: takes its icon out of the notification area and puts the
 /// taskbar back as the owner had it, then ends the program.
 fn quit() -> ! {
+    crate::peek::on_exit();
     crate::tray::remove();
     taskbar::restore_on_exit();
     std::process::exit(0)
@@ -389,6 +390,8 @@ impl PillApp {
         let data_dir = store::data_dir();
         let settings: Settings = store::load(&data_dir, "settings.json");
         crate::afterburner::set_shown(settings.readings);
+        // A reference window that a crash left moved is put back first.
+        crate::peek::put_everything_back();
 
         let (toggle_tx, toggles) = channel();
         let win = Win::new(cc).map(|win| win.with_home_requests(toggle_tx));
@@ -3160,6 +3163,7 @@ impl eframe::App for PillApp {
     }
 
     fn on_exit(&mut self) {
+        crate::peek::on_exit();
         crate::tray::remove();
         taskbar::restore_on_exit();
     }
