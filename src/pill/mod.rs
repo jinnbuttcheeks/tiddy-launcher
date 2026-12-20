@@ -257,6 +257,14 @@ fn quit() -> ! {
     std::process::exit(0)
 }
 
+/// Whether the clock can be seen: in the pill grown under the pointer and in
+/// the open panel, but not in the resting sliver, which is too small for it.
+/// `peek` is how far the pill has grown and `progress` how far the panel has
+/// opened.
+fn clock_showing(peek: f32, progress: f32) -> bool {
+    geometry::amount(peek, progress) > 0.5
+}
+
 /// How long after the panel closed for losing the keyboard a click on the
 /// notification area's icon still counts as the click that closed it, in
 /// seconds.
@@ -3823,10 +3831,12 @@ impl eframe::App for PillApp {
 
         if self.springs.moving() || self.shell.phase() == Phase::Opening {
             ctx.request_repaint();
-        } else {
-            // Wake once a minute for the clock; otherwise stay idle.
+        } else if clock_showing(peek, progress) {
+            // Wake once a minute for the clock while it can be seen.
             ctx.request_repaint_after(Duration::from_secs(u64::from(60 - clock.second.min(59))));
         }
+        // At rest the sliver shows no clock, so nothing is scheduled: the
+        // pill draws again only when something it shows changes.
         self.run_control(&ctx, progress);
     }
 }
@@ -3844,6 +3854,17 @@ mod tests {
         assert_eq!(about_line(Look::Liquid, BlurState::On), format!("{version} · live blur on"));
         assert!(about_line(Look::Liquid, BlurState::FullScreen).ends_with("a full-screen program is in front"));
         assert!(about_line(Look::Liquid, BlurState::Unavailable).ends_with("live blur unavailable on this PC"));
+    }
+
+    #[test]
+    fn the_clock_wakes_the_pill_only_while_it_can_be_seen() {
+        // The resting sliver has no clock.
+        assert!(!clock_showing(0.0, 0.0));
+        assert!(!clock_showing(0.4, 0.0));
+        // Grown under the pointer, or the panel open: the clock shows.
+        assert!(clock_showing(1.0, 0.0));
+        assert!(clock_showing(0.0, 1.0));
+        assert!(clock_showing(0.0, 0.6));
     }
 
     #[test]
