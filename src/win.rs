@@ -141,11 +141,29 @@ impl Win {
     /// rectangle is there so that clicks beside the pill reach whatever is
     /// underneath.
     pub fn set_shape(&self, shape: (i32, i32, i32, i32)) {
+        self.set_shape_with_hole(shape, None);
+    }
+
+    /// Like `set_shape`, with `hole` cut out of the shape: there the window
+    /// is neither drawn nor hit, so the window below it shows and takes the
+    /// pointer. All rectangles are in pixels within the window.
+    pub fn set_shape_with_hole(
+        &self,
+        shape: (i32, i32, i32, i32),
+        hole: Option<(i32, i32, i32, i32)>,
+    ) {
+        use windows::Win32::Graphics::Gdi::{CombineRgn, DeleteObject, RGN_DIFF};
         let (left, top, right, bottom) = shape;
-        // SAFETY: the region is created here and handed to the window, which
-        // owns it from then on.
+        // SAFETY: the regions are created here; the hole's region is freed
+        // after it is combined, and the shape's region is handed to the
+        // window, which owns it from then on.
         unsafe {
             let region = CreateRectRgn(left, top, right, bottom);
+            if let Some((hole_left, hole_top, hole_right, hole_bottom)) = hole {
+                let cut = CreateRectRgn(hole_left, hole_top, hole_right, hole_bottom);
+                CombineRgn(Some(region), Some(region), Some(cut), RGN_DIFF);
+                let _ = DeleteObject(cut.into());
+            }
             SetWindowRgn(self.handle(), Some(region), true);
         }
     }

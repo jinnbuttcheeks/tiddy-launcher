@@ -141,6 +141,8 @@ enum DesktopAction {
     Peek,
     /// Settings: one of Peek's shortcuts.
     PeekKey(crate::peek::keys::Action),
+    /// Settings: how large the panel is on the Peek tab.
+    PeekSize,
     /// Settings: one of the readings, shown or not.
     ShowGpuTemp,
     ShowCpuTemp,
@@ -279,7 +281,9 @@ pub struct PillApp {
     images: Images,
     /// What the window was last placed for: open or closed, on which
     /// display, and for which look's form.
-    placed: Option<(bool, Option<Monitor>, crate::ui::theme::Form)>,
+    placed: Option<(bool, Option<Monitor>, crate::ui::theme::Form, [i32; 2])>,
+    /// The size in points the window was last asked to have.
+    window_points: Vec2,
     /// The live blur behind a glass capsule, made the first time a glass
     /// look is drawn.
     backdrop: Option<backdrop::Backdrop>,
@@ -381,6 +385,9 @@ pub struct PillApp {
     toast: Option<(String, f64)>,
     /// The rectangle the window was last cut to.
     shape: (i32, i32, i32, i32),
+    /// The hole last cut in that rectangle for Peek's page, in pixels
+    /// within the window.
+    hole: Option<(i32, i32, i32, i32)>,
     /// The colour the panel is washed with, taken from the focused game's
     /// cover. It is kept when the focus moves to something with no cover.
     tint: [u8; 3],
@@ -470,6 +477,7 @@ impl PillApp {
             springs: Springs::default(),
             images: Images::default(),
             placed: None,
+            window_points: Vec2::ZERO,
             backdrop: None,
             backdrop_tried: false,
             blur_key: None,
@@ -516,6 +524,7 @@ impl PillApp {
             wheel_until: 0.0,
             toast: None,
             shape: (0, 0, 0, 0),
+            hole: None,
             tint: [70, 70, 70],
             desktop_focus: DesktopAction::Tidy,
             reload: false,
@@ -734,9 +743,22 @@ impl PillApp {
     fn place_window(&mut self, ctx: &egui::Context) {
         let open = self.shell.window_open();
         let form = self.settings.look.theme().form;
-        let size = geometry::window_size(open, form);
+        let panel = self.panel_size(form);
+        let size = if open {
+            geometry::open_window_size(panel, form)
+        } else {
+            geometry::window_size(false, form)
+        };
         let wanted = self.monitor.map(|monitor| monitor.top_centre((size.x, size.y)));
-        if self.placed == Some((open, self.monitor, form)) {
+        let key = [panel.x.round() as i32, panel.y.round() as i32];
+        self.window_points = match self.monitor {
+            Some(monitor) => size.min(Vec2::new(
+                monitor.width() as f32 / monitor.scale,
+                monitor.height() as f32 / monitor.scale,
+            )),
+            None => geometry::sized_window_rect(display_rect(self.launch.display), size).size(),
+        };
+        if self.placed == Some((open, self.monitor, form, key)) {
             // Moving to a display with another scale makes Windows resize
             // the window on its own; put it right for a few frames after.
             if self.settle > 0 {
@@ -750,7 +772,7 @@ impl PillApp {
             }
             return;
         }
-        self.placed = Some((open, self.monitor, form));
+        self.placed = Some((open, self.monitor, form, key));
         match (&self.win, wanted) {
             // On a display the pointer chose, the window is placed in that
             // display's own pixels.
@@ -760,11 +782,27 @@ impl PillApp {
                 ctx.request_repaint();
             }
             _ => {
-                let rect = geometry::window_rect(display_rect(self.launch.display), open, form);
+                let rect = geometry::sized_window_rect(display_rect(self.launch.display), size);
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(rect.size()));
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(rect.min));
             }
         }
+    }
+
+    /// The open panel's size in points: larger on the Peek tab, as the owner
+    /// chose and as the display allows, and the ordinary size elsewhere.
+    fn panel_size(&self, form: crate::ui::theme::Form) -> Vec2 {
+        if self.browse.screen != Screen::Peek || !self.peek.running() {
+            return geometry::PANEL;
+        }
+        let display = match self.monitor {
+            Some(monitor) => Vec2::new(
+                monitor.width() as f32 / monitor.scale,
+                monitor.height() as f32 / monitor.scale,
+            ),
+            None => Vec2::new(self.launch.display[0], self.launch.display[1]),
+        };
+        geometry::peek_panel(self.settings.peek_size.index(), display, form)
     }
 
     /// Puts the live blur behind the `capsule`, drawn in `window` with
@@ -850,8 +888,10 @@ impl PillApp {
         }
         self.shell.open();
         self.had_focus = false;
-        // Always start on Home with an empty search, and with fresh contents.
-        self.browse.go(Screen::Home);
+        // Start on Home with an empty search, and with fresh contents; or
+        // on the Peek tab again, if that was where the panel was left.
+        let back_to_peek = self.browse.screen == Screen::Peek && self.peek.running();
+        self.browse.go(if back_to_peek { Screen::Peek } else { Screen::Home });
         self.query.clear();
         self.update_results();
         self.start_loading(ctx);
@@ -868,6 +908,67 @@ impl PillApp {
                 win.note_foreground();
             }
         }
+        if back_to_peek {
+            let front = self.win.as_ref().map_or(0, Win::previous_foreground);
+            self.peek.refresh(front, &self.content.all_games);
+        }
+    }
+
+    /// Where `page` (in points within `window`) is on the desktop, in
+    /// pixels; `None` until the window has the size it was asked to have,
+    /// so the page is never placed for a panel that is about to change.
+    fn page_on_desktop(&self, window: Rect, page: Rect, scale: f32) -> Option<crate::peek::window::Rect> {
+        if (window.size() - self.window_points).abs().max_elem() > 1.0 {
+            return None;
+        }
+        let (x, y, width, height) = self.win.as_ref()?.screen_rect()?;
+        let near = |px: i32, points: f32| (px - (points * scale).round() as i32).abs() <= 2;
+        if !near(width, window.width()) || !near(height, window.height()) {
+            return None;
+        }
+        let (left, top, right, bottom) = geometry::to_pixels(page, window, scale);
+        Some(crate::peek::window::Rect::new(x + left, y + top, x + right, y + bottom))
+    }
+
+    /// Puts Peek's page away, if it is shown, before the panel closes or
+    /// leaves the Peek tab: the hole in the window is closed first, so the
+    /// page is never seen through the panel, and the keyboard goes back to
+    /// the window that had it if the page had taken it.
+    fn put_page_away(&mut self) {
+        if self.hole.take().is_some()
+            && let Some(win) = &self.win
+        {
+            win.set_shape(self.shape);
+        }
+        let return_to = self.win.as_ref().map_or(0, Win::previous_foreground);
+        self.peek.park(return_to);
+    }
+
+    /// Opens the panel on the Peek tab with the keyboard, as the Peek
+    /// shortcut asks; pressed again while the tab shows, it closes.
+    fn open_on_peek(&mut self, ctx: &egui::Context) {
+        if !self.peek.running() {
+            return;
+        }
+        if self.shell.wants_open() && self.browse.screen == Screen::Peek {
+            self.close(true);
+            return;
+        }
+        if let Some(win) = &self.win
+            && win.is_hidden()
+        {
+            win.show_quietly();
+        }
+        if self.shell.wants_open() {
+            if let Some(win) = &self.win {
+                win.take_focus();
+            }
+        } else {
+            self.browse.screen = Screen::Peek;
+            self.open(ctx);
+        }
+        self.go(Screen::Peek, ctx);
+        self.opened_by_hover = false;
     }
 
     /// Closes the panel. `hand_back` returns the keyboard to the window that
@@ -878,7 +979,7 @@ impl PillApp {
             return;
         }
         self.shell.close();
-        self.peek.release_preview();
+        self.put_page_away();
         self.moving_pin = false;
         self.pin_drag = None;
         self.opened_by_hover = false;
@@ -1514,6 +1615,14 @@ impl PillApp {
                     },
                 ));
             }
+            rows.push((
+                DesktopAction::PeekSize,
+                DesktopRow {
+                    title: "   Peek panel size",
+                    on: None,
+                    value: Some(self.settings.peek_size.title().into()),
+                },
+            ));
         }
         rows
     }
@@ -1752,6 +1861,12 @@ impl PillApp {
                 *chord = crate::peek::keys::next_choice(action, chord);
                 self.save_settings();
                 self.peek.keys_changed(&self.settings);
+            }
+            DesktopAction::PeekSize => {
+                let all = crate::settings::PeekSize::ALL;
+                let next = (self.settings.peek_size.index() + 1) % all.len();
+                self.settings.peek_size = all[next];
+                self.save_settings();
             }
             DesktopAction::HideTaskbar => {
                 if self.settings.hide_taskbar {
@@ -2020,12 +2135,8 @@ impl PillApp {
                 }
             }
             Screen::Peek => {
-                let front = self.win.as_ref().map_or(0, Win::previous_foreground);
-                match self.peek.act(nav, &self.data_dir, front) {
-                    peek_screen::After::Nothing => {}
-                    peek_screen::After::Say(text) => self.say(text, now),
-                    peek_screen::After::Close => self.close(true),
-                }
+                let after = self.peek.act(nav, &self.data_dir);
+                self.peek_after(after, now);
             }
             Screen::Desktop | Screen::Settings => {
                 let rows = self.list_rows();
@@ -2074,6 +2185,14 @@ impl PillApp {
         }
     }
 
+    fn peek_after(&mut self, after: peek_screen::After, now: f64) {
+        match after {
+            peek_screen::After::Nothing => {}
+            peek_screen::After::Say(text) => self.say(text, now),
+            peek_screen::After::Close => self.close(true),
+        }
+    }
+
     /// Switches tab, closing the Power menu.
     fn go(&mut self, screen: Screen, ctx: &egui::Context) {
         // Both list screens show switches whose state is read from Windows.
@@ -2089,7 +2208,7 @@ impl PillApp {
             self.peek.refresh(front, &self.content.all_games);
         }
         if screen != Screen::Peek {
-            self.peek.release_preview();
+            self.put_page_away();
         }
         if screen != self.browse.screen {
             self.springs.reset(widgets::key("tab-fade", 0), 0.0);
@@ -2138,7 +2257,13 @@ impl PillApp {
             .map(|input| input.try_iter().collect())
             .unwrap_or_default();
 
-        let pointer_on = ctx.input(|i| i.pointer.hover_pos().is_some());
+        // Peek's page, shown through a hole in the panel, counts as the
+        // panel: the pointer on it is on the panel.
+        let pointer_on = peek_screen::pointer_on_panel(
+            ctx.input(|i| i.pointer.hover_pos().is_some()),
+            self.hole.is_some(),
+            self.peek.pointer_on_page(),
+        );
         if !self.shell.accepts_input() {
             // Closed: the pill grows under the pointer, and the panel opens
             // on a click, or once the pointer has rested there a moment.
@@ -2203,7 +2328,7 @@ impl PillApp {
         if self.shell.wants_open() {
             if ctx.input(|i| i.focused) {
                 self.had_focus = true;
-            } else if self.had_focus {
+            } else if self.had_focus && !self.peek.keeps_panel_open() {
                 self.close(false);
                 self.closed_by_focus_at = Some(now);
             }
@@ -2484,7 +2609,11 @@ impl PillApp {
             _ => {}
         }
         // A tab and the filter are their own actions, not the focused item's.
-        if target.is_some_and(|target| !matches!(target, Target::Tab(_) | Target::Filter)) {
+        if let (Some(Target::Item(index)), Screen::Peek, true) = (target, self.browse.screen, clicked)
+        {
+            let after = self.peek.click(index, &self.data_dir);
+            self.peek_after(after, now);
+        } else if target.is_some_and(|target| !matches!(target, Target::Tab(_) | Target::Filter)) {
             if clicked {
                 self.act(Nav::Accept, ctx, now);
             } else if menu_click {
@@ -2781,13 +2910,9 @@ impl PillApp {
         // and shrinks, so clicks beside it reach whatever is underneath, and
         // put the blur behind it.
         let scale = ui.ctx().pixels_per_point();
+        // The shape is cut once the Peek tab has said whether its page needs
+        // a hole, below.
         let shape = geometry::window_shape(panel_rect, window, form, shown, scale);
-        if shape != self.shape {
-            self.shape = shape;
-            if let Some(win) = &self.win {
-                win.set_shape(shape);
-            }
-        }
         self.place_blur(ui.ctx(), window, panel_rect, f32::from(radius), shown);
         let blurred = self.backdrop.as_ref().is_some_and(backdrop::Backdrop::is_showing);
         panel::backdrop(
@@ -2968,21 +3093,54 @@ impl PillApp {
                 &mut self.springs,
                 &mut self.hits,
             ),
-            Screen::Peek => {
-                // The live picture shows only once the panel and the screen
-                // have settled, and never under the Power menu.
-                let live = progress >= 0.999
-                    && tab_fade >= 0.99
-                    && self.shell.phase() == Phase::Open
-                    && !self.browse.power_open();
-                let own = self.win.as_ref().map_or(0, Win::raw);
-                self.peek.draw(&frame, own, scale, live, &mut self.springs, &mut self.hits);
-            }
-        }
-        if self.browse.screen != Screen::Peek {
-            self.peek.release_preview();
+            Screen::Peek => {}
         }
         let (note, is_message) = self.note(now);
+        // The Peek tab: its page shows only once the panel and the tab have
+        // settled, and never under the Power menu; it is put away the moment
+        // the panel starts to close.
+        let mut hole = None;
+        if self.browse.screen == Screen::Peek {
+            let page = geometry::peek_page(card, form.panel_radius);
+            let settled = progress >= 0.999
+                && tab_fade >= 0.99
+                && self.shell.phase() == Phase::Open
+                && !self.browse.power_open()
+                && !self.win.as_ref().is_some_and(Win::is_hidden);
+            let status = self.peek.status();
+            let view = crate::peek::dock::View {
+                settled,
+                reference: self.peek.current,
+                closed: self.peek.current.is_some() && status.closed == self.peek.current,
+                page: self.page_on_desktop(window, page, scale),
+            };
+            let return_to = self.win.as_ref().map_or(0, Win::previous_foreground);
+            self.peek.sync(view, return_to);
+            let own = self.win.as_ref().map_or(0, Win::raw);
+            let front = crate::peek::window::foreground();
+            self.peek.offer_typing = self.peek.hole().is_some()
+                && front != own
+                && front != status.window;
+            self.peek.draw(
+                &frame,
+                card,
+                page,
+                is_message.then_some(note.as_str()),
+                &mut self.springs,
+                &mut self.hits,
+            );
+            hole = self
+                .peek
+                .hole()
+                .map(|_| geometry::to_pixels(page, window, scale));
+        }
+        if (shape, hole) != (self.shape, self.hole) {
+            self.shape = shape;
+            self.hole = hole;
+            if let Some(win) = &self.win {
+                win.set_shape_with_hole(shape, hole);
+            }
+        }
         shell::rail(
             ui.painter(),
             card,
@@ -3014,15 +3172,19 @@ impl PillApp {
             }
             _ => None,
         };
-        panel::footer(
-            ui.painter(),
-            strip,
-            theme.line,
-            alpha,
-            title.as_deref(),
-            is_message.then_some(note.as_str()),
-            if is_message { "" } else { &note },
-        );
+        // On the Peek tab the page takes the footer's place, and messages
+        // show in its strip of references.
+        if self.browse.screen != Screen::Peek {
+            panel::footer(
+                ui.painter(),
+                strip,
+                theme.line,
+                alpha,
+                title.as_deref(),
+                is_message.then_some(note.as_str()),
+                if is_message { "" } else { &note },
+            );
+        }
         // The Power menu is drawn last, over the screen and the rail, so it
         // also takes the pointer first.
         if let Some(power) = &self.browse.power {
@@ -3257,10 +3419,12 @@ impl PillApp {
                     }
                     // Tiddy Peek: `reference on|off` (in memory only, like
                     // `look`), `reference add <address> [name]` (to every
-                    // game's list), `reference open <n>` (the nth row of
-                    // the Peek screen), `reference quick|pin|interact` (as
-                    // if the shortcut were pressed) and `reference corner|
-                    // size|opacity` (the focused reference's pin).
+                    // game's list), `reference select <n>` (a click on the
+                    // nth entry of the Peek tab), `reference key open|pin`
+                    // (as if the shortcut were pressed), `reference menu
+                    // <action>` (an action of the shown reference's menu)
+                    // and `reference size small|medium|large` (in memory
+                    // only).
                     "reference" => {
                         let (what, more) = rest.split_once(' ').unwrap_or((rest, ""));
                         match what {
@@ -3297,36 +3461,53 @@ impl PillApp {
                                     ));
                                 }
                             }
-                            "open" => {
+                            "select" => {
                                 let index: usize = more.trim().parse().unwrap_or(0);
-                                self.peek.focus_on(index);
-                                if let Some(peek_screen::Item::Reference(id)) = self.peek.focused() {
-                                    self.peek.send(crate::peek::service::Command::Open {
-                                        id,
-                                        return_to: crate::peek::window::foreground(),
-                                    });
-                                }
+                                let after = self.peek.click(index, &self.data_dir);
+                                self.peek_after(after, ctx.input(|i| i.time));
                             }
-                            "quick" | "pin" | "interact" => {
+                            "key" => {
                                 use crate::peek::keys::Action;
-                                let action = match what {
-                                    "quick" => Action::Quick,
+                                let action = match more.trim() {
                                     "pin" => Action::Pin,
-                                    _ => Action::Interact,
+                                    _ => Action::Open,
                                 };
                                 self.peek
                                     .send(crate::peek::service::Command::Shortcut(action));
                             }
-                            "corner" | "size" | "opacity" => {
-                                let row = match what {
-                                    "corner" => 0,
-                                    "size" => 1,
-                                    _ => 2,
+                            "menu" => {
+                                use peek_screen::{Entry, MenuAction};
+                                let action = match more.trim() {
+                                    "rename" => MenuAction::Rename,
+                                    "left" => MenuAction::Left,
+                                    "right" => MenuAction::Right,
+                                    "default" => MenuAction::Default,
+                                    "corner" => MenuAction::Corner,
+                                    "size" => MenuAction::Size,
+                                    "opacity" => MenuAction::Opacity,
+                                    "remove" => MenuAction::Remove,
+                                    _ => MenuAction::Done,
                                 };
-                                self.peek.focus_on(peek_screen::PANE_ITEM + row);
-                                let front = self.win.as_ref().map_or(0, Win::previous_foreground);
-                                let _ = self.peek.act(Nav::Accept, &self.data_dir, front);
-                                self.peek.pane = None;
+                                if let Some(id) = self.peek.current {
+                                    self.peek.menu = Some(id);
+                                    let at = self
+                                        .peek
+                                        .entries()
+                                        .iter()
+                                        .position(|entry| *entry == Entry::Menu(action));
+                                    if let Some(at) = at {
+                                        let after = self.peek.click(at, &self.data_dir);
+                                        self.peek_after(after, ctx.input(|i| i.time));
+                                    }
+                                }
+                            }
+                            "size" => {
+                                use crate::settings::PeekSize;
+                                self.settings.peek_size = match more.trim() {
+                                    "small" => PeekSize::Small,
+                                    "large" => PeekSize::Large,
+                                    _ => PeekSize::Medium,
+                                };
                             }
                             _ => {}
                         }
@@ -3495,6 +3676,9 @@ impl eframe::App for PillApp {
         self.take_optimize_news(now);
         if let Some(message) = self.peek.take_message() {
             self.say(message, now);
+        }
+        if self.peek.take_open_request() {
+            self.open_on_peek(&ctx);
         }
         self.follow_pointer();
         self.take_tray_commands(&ctx, now);

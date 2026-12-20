@@ -70,14 +70,50 @@ pub struct Settings {
     /// owner turns it on; while off, none of its shortcuts are registered
     /// and none of its windows or threads exist.
     pub peek: bool,
-    /// Shortcut that shows or hides Quick Peek. Empty is off.
+    /// Shortcut that opens Tiddy on the Peek tab, taking the keyboard, or
+    /// closes it there. Empty is off. It keeps the name it had when it
+    /// showed Quick Peek, so a file saved then keeps the owner's choice.
     pub peek_quick_hotkey: String,
     /// Shortcut that pins the reference over the game or takes the pin
     /// away. Empty is off.
     pub peek_pin_hotkey: String,
-    /// Shortcut that moves the reference in front to interact with it, and
-    /// back again. Empty is off.
-    pub peek_interact_hotkey: String,
+    /// How large the panel grows on the Peek tab.
+    #[serde(deserialize_with = "lenient_peek_size")]
+    pub peek_size: PeekSize,
+}
+
+/// How large the panel grows on the Peek tab, where it holds a web page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PeekSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl PeekSize {
+    pub const ALL: [PeekSize; 3] = [PeekSize::Small, PeekSize::Medium, PeekSize::Large];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            PeekSize::Small => "Small",
+            PeekSize::Medium => "Medium",
+            PeekSize::Large => "Large",
+        }
+    }
+
+    /// Its place among the three, smallest first.
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|size| *size == self).unwrap_or(1)
+    }
+}
+
+/// Reads the Peek size, taking anything it does not recognise as the
+/// default rather than refusing the whole settings file.
+fn lenient_peek_size<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<PeekSize, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 /// The number of background processes the Optimize tab compares the
@@ -197,7 +233,7 @@ impl Default for Settings {
             peek: false,
             peek_quick_hotkey: "Alt+Q".to_owned(),
             peek_pin_hotkey: "Alt+Shift+Q".to_owned(),
-            peek_interact_hotkey: "Alt+W".to_owned(),
+            peek_size: PeekSize::Medium,
         }
     }
 }
@@ -237,7 +273,7 @@ mod tests {
         assert!(!old.peek);
         assert_eq!(old.peek_quick_hotkey, "Alt+Q");
         assert_eq!(old.peek_pin_hotkey, "Alt+Shift+Q");
-        assert_eq!(old.peek_interact_hotkey, "Alt+W");
+        assert_eq!(old.peek_size, PeekSize::Medium);
         assert!(!old.tray_icon);
         let on = Settings {
             peek: true,
@@ -247,6 +283,37 @@ mod tests {
         let loaded: Settings = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
         assert!(loaded.peek);
         assert_eq!(loaded.peek_pin_hotkey, "");
+    }
+
+    #[test]
+    fn a_slice_one_peek_file_loads_and_keeps_its_choices() {
+        // Written by the first Peek build: the Interact shortcut is gone,
+        // the Quick Peek shortcut now opens the Peek tab.
+        let old: Settings = serde_json::from_str(
+            r#"{ "peek": true, "peek_quick_hotkey": "Ctrl+Shift+F1",
+                 "peek_pin_hotkey": "", "peek_interact_hotkey": "Alt+W" }"#,
+        )
+        .unwrap();
+        assert!(old.peek);
+        assert_eq!(old.peek_quick_hotkey, "Ctrl+Shift+F1");
+        assert_eq!(old.peek_pin_hotkey, "");
+        assert_eq!(old.peek_size, PeekSize::Medium);
+        assert!(!serde_json::to_string(&old).unwrap().contains("interact"));
+        // The size round-trips; a value from elsewhere falls back to the
+        // default without losing the rest of the file.
+        let large = Settings {
+            peek_size: PeekSize::Large,
+            ..Settings::default()
+        };
+        let loaded: Settings =
+            serde_json::from_str(&serde_json::to_string(&large).unwrap()).unwrap();
+        assert_eq!(loaded.peek_size, PeekSize::Large);
+        let odd: Settings =
+            serde_json::from_str(r#"{ "peek_size": "huge", "tray_icon": false }"#).unwrap();
+        assert_eq!(odd.peek_size, PeekSize::Medium);
+        assert!(!odd.tray_icon);
+        assert_eq!(PeekSize::Small.index(), 0);
+        assert_eq!(PeekSize::Large.index(), 2);
     }
 
     #[test]

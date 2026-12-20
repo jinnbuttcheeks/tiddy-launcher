@@ -317,6 +317,9 @@ pub fn apply(window: isize, state: &WindowState) -> bool {
         if ex_now != ex_wanted {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_wanted as isize);
         }
+        // Peek cuts the reference window down to its page while it shows in
+        // the panel; a Brave window has no shape of its own to keep.
+        windows::Win32::Graphics::Gdi::SetWindowRgn(hwnd, None, true);
         let after = if state.topmost {
             HWND_TOPMOST
         } else {

@@ -31,14 +31,6 @@ pub fn program() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// True while any Brave process runs.
-pub fn is_running() -> bool {
-    crate::trimmer::windows::process_list().is_some_and(|list| {
-        list.iter()
-            .any(|process| process.name.eq_ignore_ascii_case("brave.exe"))
-    })
-}
-
 /// The argument that opens `address` as an app window. The address must
 /// have passed [`super::store::validate_address`], which rules out spaces,
 /// quotes and a leading dash, so it stays one argument.
@@ -188,26 +180,31 @@ pub fn displays() -> Vec<Display> {
         .collect()
 }
 
+/// True when `window` belongs to Brave.
+pub fn is_brave_window(window: isize) -> bool {
+    window != 0
+        && window::file_name(&window::program_of(window::process_id(window))) == "brave.exe"
+}
+
 /// How much of a parked window stays on screen on a display shared with
 /// the game, in pixels: enough for Chromium to keep drawing it.
 pub const SLIVER: i32 = 16;
-/// The reference window's size, in points: at least as large as the
-/// largest pinned panel's page area, so the preview is never enlarged.
-pub const WINDOW_POINTS: (f32, f32) = (960.0, 720.0);
 
-/// Where the reference window is parked while it is not in front: on a
-/// display other than the primary one, where nothing covers it from a game
-/// in front, if there is one; otherwise past the primary display's outer
-/// edge with a [`SLIVER`] left on screen, so Chromium still draws it.
-pub fn park_rect(displays: &[Display]) -> Option<Rect> {
+/// Where the reference window waits while it is pinned and not in Tiddy's
+/// panel, at `size` pixels (cut down to fit): on a display other than the
+/// primary one, where nothing covers it from a game in front, if there is
+/// one; otherwise past the primary display's outer edge with a [`SLIVER`]
+/// left on screen, so Chromium still draws it for the pinned panel.
+pub fn park_rect(displays: &[Display], size: (i32, i32)) -> Option<Rect> {
     let primary = displays
         .iter()
         .find(|display| display.primary)
         .or_else(|| displays.first())?;
     let size = |display: &Display| {
-        let width = ((WINDOW_POINTS.0 * display.scale).round() as i32).min(display.rect.width());
-        let height = ((WINDOW_POINTS.1 * display.scale).round() as i32).min(display.rect.height());
-        (width, height)
+        (
+            size.0.min(display.rect.width()),
+            size.1.min(display.rect.height()),
+        )
     };
     let others: Vec<&Display> = displays.iter().filter(|display| !display.primary).collect();
     if let Some(other) = others.first() {
@@ -303,7 +300,7 @@ mod tests {
             display(0, 0, 1920, 1440, true),
             display(-1920, 0, 1920, 1080, false),
         ];
-        let parked = park_rect(&displays).unwrap();
+        let parked = park_rect(&displays, (960, 720)).unwrap();
         assert_eq!(parked, Rect::from_size(-1896, 24, 960, 720));
         assert!(parked.intersect(displays[1].rect) == parked);
         // A second display to the right: parked on its far side.
@@ -311,7 +308,7 @@ mod tests {
             display(0, 0, 1920, 1080, true),
             display(1920, 0, 2560, 1440, false),
         ];
-        let parked = park_rect(&displays).unwrap();
+        let parked = park_rect(&displays, (960, 720)).unwrap();
         assert_eq!(parked.right, 1920 + 2560 - 24);
         assert!(parked.intersect(displays[1].rect) == parked);
     }
@@ -319,18 +316,19 @@ mod tests {
     #[test]
     fn alone_it_leaves_a_sliver_at_the_outer_edge() {
         let displays = [display(0, 0, 1920, 1080, true)];
-        let parked = park_rect(&displays).unwrap();
+        let parked = park_rect(&displays, (1300, 800)).unwrap();
         let shown = parked.intersect(displays[0].rect);
         assert_eq!(shown.width(), SLIVER);
-        assert_eq!(shown.height(), 720);
-        assert_eq!(park_rect(&[]), None);
+        assert_eq!(shown.height(), 800);
+        assert_eq!(park_rect(&[], (1, 1)), None);
     }
 
     #[test]
-    fn a_small_or_scaled_display_gets_a_fitting_window() {
-        let mut small = display(0, 0, 800, 600, true);
-        small.scale = 1.5;
-        let parked = park_rect(&[small]).unwrap();
+    fn the_window_keeps_its_size_unless_the_display_is_smaller() {
+        let small = display(0, 0, 800, 600, true);
+        let parked = park_rect(&[small], (1300, 800)).unwrap();
         assert_eq!((parked.width(), parked.height()), (800, 600));
+        let parked = park_rect(&[display(0, 0, 1920, 1080, true)], (1300, 800)).unwrap();
+        assert_eq!((parked.width(), parked.height()), (1300, 800));
     }
 }

@@ -1,4 +1,4 @@
-//! Tiddy Peek's three shortcuts: which chords they may be set to, and what
+//! Tiddy Peek's two shortcuts: which chords they may be set to, and what
 //! stands in the way of registering one.
 
 use crate::hotkeys;
@@ -6,32 +6,28 @@ use crate::hotkeys;
 /// What a Peek shortcut does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
-    /// Shows or hides Quick Peek under the island.
-    Quick,
+    /// Opens Tiddy on the Peek tab, taking the keyboard, or closes it.
+    Open,
     /// Pins the reference over the game, or takes the pin away.
     Pin,
-    /// Moves the reference in front to interact with it, and back.
-    Interact,
 }
 
 impl Action {
-    pub const ALL: [Action; 3] = [Action::Quick, Action::Pin, Action::Interact];
+    pub const ALL: [Action; 2] = [Action::Open, Action::Pin];
 
     /// The name the Settings screen gives the shortcut.
     pub fn title(self) -> &'static str {
         match self {
-            Action::Quick => "   Quick Peek key",
+            Action::Open => "   Peek key",
             Action::Pin => "   Pin key",
-            Action::Interact => "   Interact key",
         }
     }
 
     /// The identifier each shortcut is registered with Windows under.
     pub fn id(self) -> i32 {
         match self {
-            Action::Quick => 0x5101,
+            Action::Open => 0x5101,
             Action::Pin => 0x5102,
-            Action::Interact => 0x5103,
         }
     }
 
@@ -46,9 +42,8 @@ impl Action {
     /// seldom use.
     pub fn choices(self) -> &'static [&'static str] {
         match self {
-            Action::Quick => &["Alt+Q", "Ctrl+Alt+Q", "Ctrl+Shift+F1", "Alt+F1"],
+            Action::Open => &["Alt+Q", "Ctrl+Alt+Q", "Ctrl+Shift+F1", "Alt+F1"],
             Action::Pin => &["Alt+Shift+Q", "Ctrl+Alt+Shift+Q", "Ctrl+Shift+F2", "Alt+F2"],
-            Action::Interact => &["Alt+W", "Ctrl+Alt+W", "Ctrl+Shift+F3", "Alt+F3"],
         }
     }
 }
@@ -146,9 +141,8 @@ mod tests {
     #[test]
     fn the_defaults_are_the_first_choices_and_every_choice_is_a_valid_chord() {
         let defaults = crate::settings::Settings::default();
-        assert_eq!(Action::Quick.choices()[0], defaults.peek_quick_hotkey);
+        assert_eq!(Action::Open.choices()[0], defaults.peek_quick_hotkey);
         assert_eq!(Action::Pin.choices()[0], defaults.peek_pin_hotkey);
-        assert_eq!(Action::Interact.choices()[0], defaults.peek_interact_hotkey);
         for action in Action::ALL {
             for choice in action.choices() {
                 assert_eq!(hotkeys::canonical(choice).as_deref(), Some(*choice));
@@ -172,7 +166,7 @@ mod tests {
         let mut at = "Alt+Q".to_owned();
         let mut seen = vec![at.clone()];
         for _ in 0..5 {
-            at = next_choice(Action::Quick, &at);
+            at = next_choice(Action::Open, &at);
             seen.push(at.clone());
         }
         assert_eq!(
@@ -187,7 +181,7 @@ mod tests {
             ]
         );
         // Written by hand in another spelling, it is still recognised.
-        assert_eq!(next_choice(Action::Quick, "alt + q"), "Ctrl+Alt+Q");
+        assert_eq!(next_choice(Action::Open, "alt + q"), "Ctrl+Alt+Q");
         // Something else entirely starts the list again.
         assert_eq!(next_choice(Action::Pin, "Ctrl+Alt+F9"), "Alt+Shift+Q");
     }
@@ -204,39 +198,14 @@ mod tests {
     #[test]
     fn clashes_with_each_other_and_with_tiddys_hotkeys_are_reported() {
         let tiddy = [("home", "Ctrl+Alt+Home"), ("exit", "Ctrl+Alt+Shift+End")];
-        let fine = conflicts(
-            &[
-                (Action::Quick, "Alt+Q"),
-                (Action::Pin, "Alt+Shift+Q"),
-                (Action::Interact, "Alt+W"),
-            ],
-            &tiddy,
-        );
+        let fine = conflicts(&[(Action::Open, "Alt+Q"), (Action::Pin, "Alt+Shift+Q")], &tiddy);
         assert!(fine.is_empty());
-        let found = conflicts(
-            &[
-                (Action::Quick, "Alt+Q"),
-                (Action::Pin, "alt+q"),
-                (Action::Interact, "ctrl+alt+home"),
-            ],
-            &tiddy,
-        );
-        assert_eq!(
-            found,
-            [
-                (Action::Pin, Problem::SameAs(Action::Quick)),
-                (Action::Interact, Problem::TiddyUses("home")),
-            ]
-        );
-        let odd = conflicts(
-            &[
-                (Action::Quick, "Q"),
-                (Action::Pin, ""),
-                (Action::Interact, " "),
-            ],
-            &tiddy,
-        );
-        assert_eq!(odd, [(Action::Quick, Problem::NotUnderstood)]);
+        let found = conflicts(&[(Action::Open, "Alt+Q"), (Action::Pin, "alt+q")], &tiddy);
+        assert_eq!(found, [(Action::Pin, Problem::SameAs(Action::Open))]);
+        let found = conflicts(&[(Action::Open, "ctrl+alt+home"), (Action::Pin, "")], &tiddy);
+        assert_eq!(found, [(Action::Open, Problem::TiddyUses("home"))]);
+        let odd = conflicts(&[(Action::Open, "Q"), (Action::Pin, " ")], &tiddy);
+        assert_eq!(odd, [(Action::Open, Problem::NotUnderstood)]);
     }
 
     #[test]
@@ -248,8 +217,8 @@ mod tests {
             "Alt+Q · used by another program"
         );
         assert_eq!(
-            describe("Alt+Q", Some(&Problem::SameAs(Action::Quick))),
-            "Alt+Q · same as quick peek key"
+            describe("Alt+Q", Some(&Problem::SameAs(Action::Open))),
+            "Alt+Q · same as peek key"
         );
         assert_eq!(
             describe("Ctrl+Alt+Home", Some(&Problem::TiddyUses("home"))),

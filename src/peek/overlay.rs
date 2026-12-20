@@ -1,5 +1,5 @@
-//! Peek's own windows over the game: the view-only panel, the gold frame
-//! round a reference being interacted with, and a short notice.
+//! Peek's own windows over the game: the pinned view-only panel and a
+//! short notice.
 //!
 //! None of them ever takes the keyboard or the pointer: they are topmost,
 //! never activated and click-through. They are made when needed and
@@ -22,10 +22,10 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CLEARTYPE_QUALITY, CombineRgn, CreateFontW, CreateRectRgn, CreateRoundRectRgn,
-    CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-    DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, FrameRgn, HGDIOBJ, PAINTSTRUCT, RGN_OR,
-    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint,
+    FW_SEMIBOLD, FillRect, FrameRgn, HGDIOBJ, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -53,9 +53,6 @@ mod colour {
     pub const INK: u32 = 0x00F4_F2F2;
     pub const MID: u32 = 0x00A6_A0A0;
     pub const CHIP_EDGE: u32 = 0x0048_4444;
-    /// The gold of the Interacting frame and chip.
-    pub const GOLD: u32 = 0x003C_C4E6;
-    pub const ON_GOLD: u32 = 0x000A_0808;
 }
 
 /// What a window draws when asked to paint.
@@ -65,12 +62,6 @@ enum Paint {
         title: Vec<u16>,
         chip: Vec<u16>,
         height: i32,
-        scale: f32,
-    },
-    /// The gold frame and its chip; the window's region is the frame.
-    Frame {
-        chip: Vec<u16>,
-        chip_rect: RECT,
         scale: f32,
     },
     /// A line of text on a dark pill.
@@ -242,26 +233,6 @@ unsafe fn paint(window: HWND) {
                 );
                 SelectObject(dc, old);
                 let _ = DeleteObject(title_font.into());
-            }
-            Some(Paint::Frame {
-                chip,
-                chip_rect,
-                scale,
-            }) => {
-                fill(&client, colour::GOLD);
-                let chip_font = font(10.5, *scale, true);
-                let old = SelectObject(dc, HGDIOBJ(chip_font.0));
-                let _ = SetTextColor(dc, COLORREF(colour::ON_GOLD));
-                let mut chip_box = *chip_rect;
-                let mut chip_text = chip.clone();
-                DrawTextW(
-                    dc,
-                    &mut chip_text,
-                    &mut chip_box,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-                SelectObject(dc, old);
-                let _ = DeleteObject(chip_font.into());
             }
             Some(Paint::Notice { text, scale }) => {
                 fill(&client, colour::STRIP);
@@ -474,151 +445,6 @@ impl Drop for ViewPanel {
         unsafe {
             let _ = DwmUnregisterThumbnail(self.thumbnail);
         }
-        destroy(self.window);
-    }
-}
-
-/// The live picture of the reference on Tiddy's own Peek screen: a
-/// thumbnail Windows composes into Tiddy's window, over what egui draws
-/// there. Let go as soon as the screen is left or the panel closes.
-pub struct Preview {
-    thumbnail: isize,
-    source: isize,
-    shown: Option<(Rect, Rect)>,
-}
-
-impl Preview {
-    /// Registers `source` to be shown in `own`. Nothing is shown until
-    /// `place`.
-    pub fn new(own: isize, source: isize) -> Option<Self> {
-        // SAFETY: both handles are checked by Windows; the thumbnail is
-        // unregistered in Drop.
-        let thumbnail =
-            unsafe { DwmRegisterThumbnail(window::handle(own), window::handle(source)) }.ok()?;
-        Some(Preview {
-            thumbnail,
-            source,
-            shown: None,
-        })
-    }
-
-    /// The window shown.
-    pub fn source(&self) -> isize {
-        self.source
-    }
-
-    /// Shows the page area `page` of the source in `destination`, in
-    /// pixels of Tiddy's window. Does nothing when both are unchanged.
-    pub fn place(&mut self, destination: Rect, page: Rect) {
-        if self.shown == Some((destination, page)) {
-            return;
-        }
-        self.shown = Some((destination, page));
-        let properties = DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: DWM_TNP_RECTDESTINATION
-                | DWM_TNP_RECTSOURCE
-                | DWM_TNP_OPACITY
-                | DWM_TNP_VISIBLE
-                | DWM_TNP_SOURCECLIENTAREAONLY,
-            rcDestination: destination.win32(),
-            rcSource: fit_source(page, destination.width(), destination.height()).win32(),
-            opacity: 255,
-            fVisible: true.into(),
-            fSourceClientAreaOnly: false.into(),
-        };
-        // SAFETY: a registered thumbnail with complete properties.
-        unsafe {
-            let _ = DwmUpdateThumbnailProperties(self.thumbnail, &properties);
-        }
-    }
-}
-
-impl Drop for Preview {
-    fn drop(&mut self) {
-        // SAFETY: registered in `new` and let go once.
-        unsafe {
-            let _ = DwmUnregisterThumbnail(self.thumbnail);
-        }
-    }
-}
-
-/// How thick the gold frame is, in points.
-pub const FRAME_POINTS: f32 = 3.0;
-
-/// The gold frame round a reference being interacted with, and its chip.
-pub struct Frame {
-    window: isize,
-}
-
-impl Frame {
-    /// Makes and shows the frame round `inner`, with `chip` on its top edge.
-    pub fn show(inner: Rect, chip: &str, scale: f32) -> Option<Self> {
-        let edge = (FRAME_POINTS * scale).round().max(2.0) as i32;
-        let chip_h = (22.0 * scale).round() as i32;
-        let chip_w = ((chip.chars().count() as f32 * 6.6 + 28.0) * scale).round() as i32;
-        let outer = Rect::new(
-            inner.left - edge,
-            inner.top - edge,
-            inner.right + edge,
-            inner.bottom + edge,
-        );
-        // The chip hangs from the top edge, in the middle, inside the frame.
-        let chip_left = (outer.width() - chip_w) / 2;
-        let chip_rect = RECT {
-            left: chip_left,
-            top: 0,
-            right: chip_left + chip_w,
-            bottom: chip_h,
-        };
-        let made = make(
-            outer,
-            255,
-            false,
-            Paint::Frame {
-                chip: wide(chip),
-                chip_rect,
-                scale,
-            },
-        )?;
-        // SAFETY: regions made here; the combined one is handed to the
-        // window, which owns it from then on.
-        unsafe {
-            let ring = CreateRectRgn(0, 0, outer.width(), outer.height());
-            let hole = CreateRectRgn(edge, edge, outer.width() - edge, outer.height() - edge);
-            let _ = CombineRgn(
-                Some(ring),
-                Some(ring),
-                Some(hole),
-                windows::Win32::Graphics::Gdi::RGN_DIFF,
-            );
-            let corner = (8.0 * scale) as i32;
-            let tab = CreateRoundRectRgn(
-                chip_rect.left,
-                -corner,
-                chip_rect.right,
-                chip_rect.bottom,
-                corner * 2,
-                corner * 2,
-            );
-            let _ = CombineRgn(Some(ring), Some(ring), Some(tab), RGN_OR);
-            let _ = DeleteObject(hole.into());
-            let _ = DeleteObject(tab.into());
-            SetWindowRgn(window::handle(made), Some(ring), false);
-        }
-        show_on_top(made, outer);
-        Some(Frame { window: made })
-    }
-
-    /// Puts the frame back above every other topmost window.
-    pub fn raise(&self) {
-        if let Some(rect) = window::rect(self.window) {
-            show_on_top(self.window, rect);
-        }
-    }
-}
-
-impl Drop for Frame {
-    fn drop(&mut self) {
         destroy(self.window);
     }
 }
