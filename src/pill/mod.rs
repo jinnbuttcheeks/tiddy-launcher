@@ -252,6 +252,7 @@ fn tray_tip(test_copy: bool) -> &'static str {
 /// taskbar back as the owner had it, then ends the program.
 fn quit() -> ! {
     crate::peek::on_exit();
+    fullscreen::on_exit();
     crate::tray::remove();
     taskbar::restore_on_exit();
     std::process::exit(0)
@@ -3740,6 +3741,7 @@ impl eframe::App for PillApp {
 
     fn on_exit(&mut self) {
         crate::peek::on_exit();
+        fullscreen::on_exit();
         crate::tray::remove();
         taskbar::restore_on_exit();
     }

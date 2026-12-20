@@ -48,8 +48,11 @@ pub fn should_hide(foreground: Foreground) -> bool {
 static HIDE_OVER_GAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Sets whether the pill hides over borderless full-screen programs too.
+/// The watching thread is woken, so the change shows at once.
 pub fn set_hide_over_games(hide: bool) {
-    HIDE_OVER_GAMES.store(hide, std::sync::atomic::Ordering::Relaxed);
+    if HIDE_OVER_GAMES.swap(hide, std::sync::atomic::Ordering::Relaxed) != hide {
+        crate::quiet::ring();
+    }
 }
 
 /// Whether the pill should be hidden for `foreground`, given the owner's
@@ -103,7 +106,11 @@ fn note(own: isize, foreground: Foreground) {
         return;
     }
     let full = is_full_screen(foreground);
-    FULL_SCREEN_IN_FRONT.store(full, std::sync::atomic::Ordering::Relaxed);
+    if FULL_SCREEN_IN_FRONT.swap(full, std::sync::atomic::Ordering::Relaxed) != full {
+        // Threads that rest while a full-screen program is in front, and
+        // wake again when it leaves, are told at once.
+        crate::quiet::ring();
+    }
     if full {
         // Off at once, from this thread: the pill may be idle and not
         // drawing, and a blur left over a game would cost it every frame.
@@ -202,18 +209,188 @@ pub fn read(own: isize) -> Foreground {
     }
 }
 
+/// When the window in front is looked at again after Windows said it
+/// changed, counted from that moment. A game often makes its window
+/// full screen a little while after it comes to the front.
+pub const LOOK_AGAIN: [std::time::Duration; 4] = [
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_millis(1500),
+    std::time::Duration::from_secs(4),
+    std::time::Duration::from_secs(10),
+];
+
+/// The longest the window in front goes without a look, in case Windows
+/// changed it without saying so.
+pub const LOOK_AT_LEAST_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long to wait before the next look at the window in front, given how
+/// long ago Windows last said something changed and how long ago the last
+/// look was.
+pub fn next_look(
+    since_change: std::time::Duration,
+    since_look: std::time::Duration,
+) -> std::time::Duration {
+    let again = LOOK_AGAIN
+        .iter()
+        .find(|at| **at > since_change)
+        .map(|at| *at - since_change);
+    let at_least = LOOK_AT_LEAST_EVERY.saturating_sub(since_look);
+    again.map_or(at_least, |again| again.min(at_least))
+}
+
+/// The message the shell sends the watching window when a full-screen
+/// program opens or closes.
+const APPBAR_MESSAGE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 7;
+
+/// The watching window, registered with the shell, so it can be taken off
+/// the shell's list when Tiddy closes.
+static APPBAR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+thread_local! {
+    /// Set when Windows has said the window in front may have changed.
+    static CHANGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+unsafe extern "system" fn on_event(
+    _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    _event: u32,
+    _window: windows::Win32::Foundation::HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    CHANGED.with(|changed| changed.set(true));
+}
+
+unsafe extern "system" fn watch_procedure(
+    window: windows::Win32::Foundation::HWND,
+    message: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    if message == APPBAR_MESSAGE && wparam.0 as u32 == windows::Win32::UI::Shell::ABN_FULLSCREENAPP
+    {
+        CHANGED.with(|changed| changed.set(true));
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    // SAFETY: the arguments are passed on exactly as Windows gave them.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// Makes the hidden window the shell tells about full-screen programs, and
+/// asks Windows to say whenever another window comes to the front or a
+/// window is minimized or restored. Windows queues those to this thread;
+/// nothing runs inside any other program.
+fn listen() {
+    use windows::Win32::UI::Accessibility::SetWinEventHook;
+    use windows::Win32::UI::Shell::{ABM_NEW, APPBARDATA, SHAppBarMessage};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+        EVENT_SYSTEM_MINIMIZESTART, RegisterClassW, WINEVENT_OUTOFCONTEXT, WNDCLASSW,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    use windows::core::w;
+    // SAFETY: the class and window are this thread's own, with static
+    // strings and a procedure that lives for the whole program. The hooks
+    // are out of context, so their procedure runs on this thread only.
+    unsafe {
+        let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+            .unwrap_or_default()
+            .into();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(watch_procedure),
+            hInstance: instance,
+            lpszClassName: w!("TiddyForegroundWatch"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        if let Ok(window) = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("TiddyForegroundWatch"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        ) {
+            // Registered without a place on the screen: it takes no room
+            // from other windows, and only hears about full-screen programs.
+            let mut data = APPBARDATA {
+                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                hWnd: window,
+                uCallbackMessage: APPBAR_MESSAGE,
+                ..Default::default()
+            };
+            if SHAppBarMessage(ABM_NEW, &mut data) != 0 {
+                APPBAR.store(window.0 as isize, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        for (first, last) in [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+        ] {
+            let _ = SetWinEventHook(first, last, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT);
+        }
+    }
+}
+
+/// Takes the watching window off the shell's list. Called as Tiddy closes.
+pub fn on_exit() {
+    use windows::Win32::UI::Shell::{ABM_REMOVE, APPBARDATA, SHAppBarMessage};
+    let window = APPBAR.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if window == 0 {
+        return;
+    }
+    let mut data = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: windows::Win32::Foundation::HWND(window as *mut _),
+        ..Default::default()
+    };
+    // SAFETY: the structure is fully set up for a window Tiddy registered.
+    unsafe {
+        SHAppBarMessage(ABM_REMOVE, &mut data);
+    }
+}
+
 /// Starts a thread that hides the pill while a full-screen program is in
 /// front and shows it again afterwards. It acts on the window directly,
 /// because a hidden window may not be given frames to draw. It also keeps
 /// track of the window in front, so the keyboard can be handed back to it.
+///
+/// It looks only when Windows says the window in front changed (another
+/// window came to the front, a window was minimized or restored, or the
+/// shell saw a full-screen program open or close), a few times shortly
+/// after that, when Tiddy's own state changed, and otherwise every
+/// [`LOOK_AT_LEAST_EVERY`].
 pub fn watch(win: crate::win::Win) {
     crate::quiet::spawn("tiddy-foreground", move || {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+            TranslateMessage,
+        };
+        use std::time::Instant;
+        crate::quiet::background_thread();
+        let doorbell = crate::quiet::Doorbell::new();
+        listen();
+        let mut changed_at = Instant::now();
         loop {
             crate::quiet::count(crate::quiet::Source::ForegroundCheck);
+            let looked_at = Instant::now();
             win.note_foreground();
             // An open panel is Tiddy in front, which never counts.
             let foreground = read(win.raw());
+            let was_full = full_screen_in_front();
             note(win.raw(), foreground);
+            if was_full && !full_screen_in_front() {
+                // The interface may have work put off until the game left.
+                win.request_repaint();
+            }
             // The taskbar's guard windows step aside for a full-screen
             // program, whether or not the panel happens to be open.
             crate::taskbar::set_full_screen_in_front(is_full_screen(foreground));
@@ -225,7 +402,36 @@ pub fn watch(win: crate::win::Win) {
                 win.show_quietly();
                 win.request_repaint();
             }
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            // Wait for Windows to say something changed, for the doorbell,
+            // or for the next look on the schedule.
+            loop {
+                let wait = next_look(changed_at.elapsed(), looked_at.elapsed());
+                // SAFETY: the doorbell's handle stays valid; the message is
+                // a local that Windows fills.
+                let woke = unsafe {
+                    MsgWaitForMultipleObjects(
+                        Some(&[doorbell.handle()]),
+                        false,
+                        u32::try_from(wait.as_millis()).unwrap_or(u32::MAX - 1),
+                        QS_ALLINPUT,
+                    )
+                };
+                unsafe {
+                    let mut message = MSG::default();
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+                if CHANGED.with(|changed| changed.replace(false)) {
+                    changed_at = Instant::now();
+                    break;
+                }
+                // The doorbell (index 0), or the time for the next look.
+                if woke.0 == 0 || woke == windows::Win32::Foundation::WAIT_TIMEOUT {
+                    break;
+                }
+            }
         }
     });
 }
@@ -331,6 +537,25 @@ mod tests {
             ..foreground(true, true, false)
         };
         assert!(is_full_screen(busy));
+    }
+
+    #[test]
+    fn the_window_in_front_is_looked_at_again_shortly_after_a_change_then_rarely() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        // Just after a change: the first look again is half a second later.
+        assert_eq!(next_look(ms(0), ms(0)), ms(500));
+        assert_eq!(next_look(ms(200), ms(200)), ms(300));
+        // Then at 1.5, 4 and 10 seconds after the change.
+        assert_eq!(next_look(ms(500), ms(0)), ms(1000));
+        assert_eq!(next_look(ms(1500), ms(0)), ms(2500));
+        assert_eq!(next_look(ms(4000), ms(0)), ms(6000));
+        // After that, only the rare look in case a change went unheard.
+        assert_eq!(next_look(ms(10_000), ms(0)), LOOK_AT_LEAST_EVERY);
+        assert_eq!(next_look(Duration::from_secs(600), ms(5000)), ms(10_000));
+        // The rare look is never put off by the schedule after a change.
+        assert_eq!(next_look(ms(4000), ms(14_000)), ms(1000));
+        assert_eq!(next_look(Duration::from_secs(600), Duration::from_secs(60)), Duration::ZERO);
     }
 
     #[test]
