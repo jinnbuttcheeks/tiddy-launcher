@@ -349,6 +349,9 @@ pub struct PillApp {
     content: Content,
     /// True once the library has been read from disk.
     loaded: bool,
+    /// The start-up read of the library is waiting for the full-screen
+    /// game in front to leave.
+    load_when_game_leaves: bool,
     loading: Option<Receiver<Content>>,
     /// A search for missing covers that is under way. It sends once when
     /// it has downloaded something, and the library is then read again.
@@ -529,6 +532,7 @@ impl PillApp {
             frames: 0,
             content: Content::default(),
             loaded: false,
+            load_when_game_leaves: false,
             loading: None,
             artwork: None,
             artwork_asked: Vec::new(),
@@ -656,6 +660,14 @@ impl PillApp {
     /// already running, another follows it, since it may have read the disk
     /// before the change that asked for this one.
     fn start_loading(&mut self, ctx: &egui::Context) {
+        self.load(ctx, false);
+    }
+
+    /// Starts reading the library, as [`Self::start_loading`] does. A read
+    /// nobody is waiting for (`unasked`), such as the one at start-up, runs
+    /// at background priority.
+    fn load(&mut self, ctx: &egui::Context, unasked: bool) {
+        self.load_when_game_leaves = false;
         if self.loading.is_some() {
             self.reload = true;
             return;
@@ -665,6 +677,9 @@ impl PillApp {
         let settings = self.settings.clone();
         let ctx = ctx.clone();
         crate::quiet::spawn("tiddy-library", move || {
+            if unasked {
+                crate::quiet::background_work();
+            }
             let _ = tx.send(content::load(&data_dir, &settings));
             ctx.request_repaint();
         });
@@ -756,6 +771,8 @@ impl PillApp {
         let data_dir = self.data_dir.clone();
         let ctx = ctx.clone();
         crate::quiet::spawn("tiddy-artwork", move || {
+            // Nobody waits for covers: they show when they arrive.
+            crate::quiet::background_work();
             if crate::artwork::fetch_missing(&data_dir, &games) {
                 let _ = tx.send(());
                 ctx.request_repaint();
@@ -3759,8 +3776,17 @@ impl eframe::App for PillApp {
 
         if self.frames == 2 {
             // The pill is on screen; read the library so the first opening
-            // has something to show.
-            self.start_loading(&ctx);
+            // has something to show. Under a full-screen game that waits
+            // until the game leaves the front or the panel opens, whichever
+            // comes first, so start-up does not compete with the game.
+            if fullscreen::full_screen_in_front() {
+                self.load_when_game_leaves = true;
+            } else {
+                self.load(&ctx, true);
+            }
+        }
+        if self.load_when_game_leaves && !fullscreen::full_screen_in_front() {
+            self.load(&ctx, true);
         }
         if self.frames == 4 && self.launch.welcome {
             // Just set up on this PC: show the panel once and say so.

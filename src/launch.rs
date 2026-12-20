@@ -537,6 +537,9 @@ pub fn keep_steam_admin() {
     };
     STEAM_AS_ADMIN.store(true, std::sync::atomic::Ordering::Relaxed);
     crate::quiet::spawn("tiddy-steam-admin", move || {
+        // The looks at Steam are not urgent and must not compete with a
+        // game that is already running.
+        crate::quiet::background_work();
         let start = |program: &Path| {
             let _ = std::process::Command::new(program).arg("-silent").spawn();
         };
