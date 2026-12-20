@@ -2,24 +2,32 @@
 //!
 //! The pill is one window and sits on one display at a time. Every other
 //! display gets a small bar of its own in the same spot, which does
-//! nothing by itself: a thread watches the pointer, and when it reaches
-//! the top-centre strip of another display the pill is asked to move
-//! there, where it then grows under the pointer as usual.
+//! nothing by itself, and an invisible strip along the top-centre edge
+//! where the pill's sliver would be. When the pointer reaches that strip,
+//! Windows tells the strip, and the pill is asked to move there, where it
+//! then grows under the pointer as usual.
+//!
+//! The thread that owns the bars sleeps until Windows has something for it:
+//! the pointer on a strip, a change of displays, or a change of Tiddy's own
+//! state (the panel opening or closing, the pill hidden for a full-screen
+//! program or shown again, or the pill moving to another display). It does
+//! not watch the pointer on a timer.
 
+use std::cell::Cell;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, CreateSolidBrush, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, LWA_ALPHA,
-    MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SetLayeredWindowAttributes, ShowWindow, TranslateMessage, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IDC_ARROW, LWA_ALPHA,
+    LoadCursorW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, ShowWindow,
+    TranslateMessage, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEMOVE, WM_SETTINGCHANGE, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use super::geometry::{PILL, SLIVER};
 use crate::monitors::{self, Monitor};
@@ -31,14 +39,17 @@ pub type Current = Arc<Mutex<Option<Monitor>>>;
 
 /// The bar's grey, as Windows writes colours (blue, green, red).
 const GREY: COLORREF = COLORREF(0x00BE_BEBE);
-/// How often the pointer is looked at while there is another display to
-/// move to.
-const TICK: Duration = Duration::from_millis(100);
-/// How often the thread wakes while there is nothing to watch: one
-/// display only, or a program that has the display to itself.
-const IDLE: Duration = Duration::from_secs(2);
-/// How long passes between looks at which displays exist.
-const DISPLAYS_EVERY: Duration = Duration::from_secs(5);
+/// The strip's height in pixels: the two rows along a display's top edge
+/// that count as the pill's spot, as [`Monitor::at_top_centre`] has them.
+const EDGE_HEIGHT: i32 = 2;
+
+thread_local! {
+    /// Where on the screen the pointer last touched a strip, since the
+    /// thread last looked.
+    static TOUCHED: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    /// Set when Windows says the displays changed.
+    static DISPLAYS_CHANGED: Cell<bool> = const { Cell::new(false) };
+}
 
 unsafe extern "system" fn procedure(
     window: HWND,
@@ -46,28 +57,65 @@ unsafe extern "system" fn procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE) {
+        DISPLAYS_CHANGED.with(|changed| changed.set(true));
+    }
     // SAFETY: the arguments are passed on exactly as Windows gave them.
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
-/// One bar and whether it is showing.
+unsafe extern "system" fn edge_procedure(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_MOUSEMOVE {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        // The pointer's place within the strip, turned into screen pixels.
+        let mut point = POINT {
+            x: i32::from(lparam.0 as u16 as i16),
+            y: i32::from((lparam.0 >> 16) as u16 as i16),
+        };
+        // SAFETY: the window is this thread's own strip; the point is a local.
+        if unsafe { ClientToScreen(window, &mut point) }.as_bool() {
+            TOUCHED.with(|touched| touched.set(Some((point.x, point.y))));
+        }
+        return LRESULT(0);
+    }
+    // SAFETY: as in `procedure`.
+    unsafe { procedure(window, message, wparam, lparam) }
+}
+
+/// One display's bar and strip, and whether each is showing.
 struct Bar {
     monitor: Monitor,
     window: HWND,
+    edge: Option<HWND>,
     showing: bool,
+    edge_showing: bool,
 }
 
-/// Makes the bar for one display: on top, never taking the keyboard, and
-/// letting clicks through.
-fn make_bar(monitor: Monitor) -> Option<Bar> {
-    let (x, y, width, height) = monitor.top_centre((SLIVER.x, SLIVER.y));
-    // SAFETY: the class is registered on this thread before the first bar
-    // is made; every string is static; the region is handed to the window,
-    // which owns it from then on.
+/// Makes a window of `class` at `(x, y, width, height)`: on top, never
+/// taking the keyboard, layered at `alpha`, and letting clicks through if
+/// `click_through`.
+fn make_window(
+    class: PCWSTR,
+    (x, y, width, height): (i32, i32, i32, i32),
+    alpha: u8,
+    click_through: bool,
+) -> Option<HWND> {
+    let mut style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+    if click_through {
+        style |= WS_EX_TRANSPARENT;
+    }
+    // SAFETY: the classes are registered on this thread before the first
+    // window is made; every string is static.
     unsafe {
         let window = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
-            w!("TiddySliver"),
+            style,
+            class,
             w!(""),
             WS_POPUP,
             x,
@@ -80,27 +128,53 @@ fn make_bar(monitor: Monitor) -> Option<Bar> {
             None,
         )
         .ok()?;
-        let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
+        let _ = SetLayeredWindowAttributes(window, COLORREF(0), alpha, LWA_ALPHA);
+        Some(window)
+    }
+}
+
+/// Makes the bar and the strip for one display. The bar is grey and lets
+/// clicks through; the strip is all but invisible and is there to hear
+/// the pointer arrive.
+fn make_bar(monitor: Monitor) -> Option<Bar> {
+    let (x, y, width, height) = monitor.top_centre((SLIVER.x, SLIVER.y));
+    let window = make_window(w!("TiddySliver"), (x, y, width, height), 255, true)?;
+    // SAFETY: the region is handed to the window, which owns it from then on.
+    unsafe {
         // Square above and rounded below, like the pill's own sliver.
         let radius = (height / 2).max(1);
         let region = CreateRoundRectRgn(0, -radius, width + 1, height + 1, radius * 2, radius * 2);
         SetWindowRgn(window, Some(region), true);
-        Some(Bar {
-            monitor,
-            window,
-            showing: false,
-        })
+    }
+    let (left, top, strip, _) = monitor.top_centre((PILL.x, 1.0));
+    let edge = make_window(w!("TiddySliverEdge"), (left, top, strip, EDGE_HEIGHT), 1, false);
+    Some(Bar {
+        monitor,
+        window,
+        edge,
+        showing: false,
+        edge_showing: false,
+    })
+}
+
+fn show_window(window: HWND, showing: &mut bool, show: bool) {
+    if *showing == show {
+        return;
+    }
+    *showing = show;
+    // SAFETY: the window is this thread's own.
+    unsafe {
+        let _ = ShowWindow(window, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
     }
 }
 
-fn show(bar: &mut Bar, showing: bool) {
-    if bar.showing == showing {
-        return;
-    }
-    bar.showing = showing;
-    // SAFETY: the window is this thread's own.
+fn destroy(bar: Bar) {
+    // SAFETY: the windows are this thread's own.
     unsafe {
-        let _ = ShowWindow(bar.window, if showing { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        let _ = DestroyWindow(bar.window);
+        if let Some(edge) = bar.edge {
+            let _ = DestroyWindow(edge);
+        }
     }
 }
 
@@ -113,46 +187,71 @@ pub fn wanted(monitors: &[Monitor], current: Monitor, pointer: (i32, i32)) -> Op
         .find(|monitor| *monitor != current && monitor.at_top_centre(pointer.0, pointer.1, PILL.x))
 }
 
-/// Starts the thread that shows the bars and watches the pointer. A
-/// display to move the pill to is sent on `moves`.
+/// What one display's bar and strip should do: the bar shows on every
+/// display but the pill's own while the pill is not hidden, and the strip
+/// listens only while the panel is closed as well, since an open panel
+/// does not move.
+pub fn showing(on_pill_display: bool, hidden: bool, panel_open: bool) -> (bool, bool) {
+    let bar = !hidden && !on_pill_display;
+    (bar, bar && !panel_open)
+}
+
+fn register(class: PCWSTR, procedure: windows::Win32::UI::WindowsAndMessaging::WNDPROC, grey: bool) -> bool {
+    // SAFETY: the class structure is fully set up, its strings are static,
+    // and the brush and cursor live as long as the process.
+    unsafe {
+        let class = WNDCLASSW {
+            lpfnWndProc: procedure,
+            hInstance: GetModuleHandleW(None).map(Into::into).unwrap_or_default(),
+            lpszClassName: class,
+            hbrBackground: if grey { CreateSolidBrush(GREY) } else { Default::default() },
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassW(&class) != 0
+    }
+}
+
+/// Starts the thread that shows the bars and hears the pointer reach their
+/// strips. A display to move the pill to is sent on `moves`.
 pub fn start(win: Win, current: Current, moves: Sender<Monitor>) {
     crate::quiet::spawn("tiddy-ghost", move || {
-        // SAFETY: the class structure is fully set up, its strings are
-        // static, and the brush lives as long as the process.
-        unsafe {
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(procedure),
-                hInstance: GetModuleHandleW(None).map(Into::into).unwrap_or_default(),
-                lpszClassName: w!("TiddySliver"),
-                hbrBackground: CreateSolidBrush(GREY),
-                ..Default::default()
-            };
-            if RegisterClassW(&class) == 0 {
-                return;
-            }
+        crate::quiet::background_thread();
+        if !register(w!("TiddySliver"), Some(procedure), true)
+            || !register(w!("TiddySliverEdge"), Some(edge_procedure), false)
+            || !register(w!("TiddySliverWatch"), Some(procedure), false)
+        {
+            return;
         }
+        // A window that is never shown, so the thread hears of a change of
+        // displays even while there is only one display and so no bar.
+        // SAFETY: the class is registered above; the string is static.
+        let _watch = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("TiddySliverWatch"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                GetModuleHandleW(None).ok().map(Into::into),
+                None,
+            )
+        };
+        let doorbell = crate::quiet::Doorbell::new();
         let mut bars: Vec<Bar> = Vec::new();
-        let mut displays_at: Option<std::time::Instant> = None;
+        let mut look_at_displays = true;
         loop {
             crate::quiet::count(crate::quiet::Source::GhostTick);
-            // The bars are this thread's windows, so it answers for them.
-            // SAFETY: the message structure is a local that Windows fills.
-            unsafe {
-                let mut message = MSG::default();
-                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                    let _ = TranslateMessage(&message);
-                    DispatchMessageW(&message);
-                }
-            }
-            if displays_at.is_none_or(|at| at.elapsed() >= DISPLAYS_EVERY) {
-                displays_at = Some(std::time::Instant::now());
+            if std::mem::take(&mut look_at_displays) {
                 let now = monitors::all();
                 if now.len() != bars.len() || now.iter().zip(&bars).any(|(a, b)| *a != b.monitor) {
                     for bar in bars.drain(..) {
-                        // SAFETY: the window is this thread's own.
-                        unsafe {
-                            let _ = DestroyWindow(bar.window);
-                        }
+                        destroy(bar);
                     }
                     bars = now.into_iter().filter_map(make_bar).collect();
                 }
@@ -166,23 +265,49 @@ pub fn start(win: Win, current: Current, moves: Sender<Monitor>) {
                 .or_else(|| monitors::primary(&all));
             // Nothing shows while a program has the display to itself.
             let hidden = win.is_hidden();
+            let panel_open = win.panel_open();
             for bar in &mut bars {
-                show(bar, !hidden && Some(bar.monitor) != on);
-            }
-            if let Some(on) = on
-                && !hidden
-                && !win.panel_open()
-            {
-                let mut point = POINT::default();
-                // SAFETY: the point is a local that Windows fills.
-                if unsafe { GetCursorPos(&mut point) }.is_ok()
-                    && let Some(to) = wanted(&all, on, (point.x, point.y))
-                {
-                    let _ = moves.send(to);
-                    win.request_repaint();
+                let (show_bar, listen) = showing(Some(bar.monitor) == on, hidden, panel_open);
+                show_window(bar.window, &mut bar.showing, show_bar);
+                if let Some(edge) = bar.edge {
+                    show_window(edge, &mut bar.edge_showing, listen);
                 }
             }
-            std::thread::sleep(if hidden || bars.len() < 2 { IDLE } else { TICK });
+            if let Some(pointer) = TOUCHED.with(Cell::take)
+                && let Some(on) = on
+                && !hidden
+                && !panel_open
+                && let Some(to) = wanted(&all, on, pointer)
+            {
+                let _ = moves.send(to);
+                win.request_repaint();
+            }
+
+            // Sleep until Windows has a message for these windows or the
+            // doorbell rings.
+            // SAFETY: the doorbell's handle stays valid; the message is a
+            // local that Windows fills.
+            let woke = unsafe {
+                MsgWaitForMultipleObjects(
+                    Some(&[doorbell.handle()]),
+                    false,
+                    windows::Win32::System::Threading::INFINITE,
+                    QS_ALLINPUT,
+                )
+            };
+            unsafe {
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            // Tiddy's own state changed, or Windows said the displays did:
+            // look at the displays again, which costs little and also puts
+            // right a change that went unheard.
+            if woke.0 == 0 || DISPLAYS_CHANGED.with(Cell::take) {
+                look_at_displays = true;
+            }
         }
     });
 }
@@ -215,5 +340,37 @@ mod tests {
         assert_eq!(wanted(&both, SIDE, (-960, 540)), None);
         assert_eq!(wanted(&both, MAIN, (-960, 900)), None);
         assert_eq!(wanted(&both, MAIN, (-1800, 540)), None);
+    }
+
+    #[test]
+    fn every_point_of_a_strip_counts_as_the_pills_spot() {
+        // The strip is made from the same rectangle the spot is checked
+        // against, so the pointer anywhere on it moves the pill.
+        for monitor in [MAIN, SIDE] {
+            let (left, top, width, _) = monitor.top_centre((PILL.x, 1.0));
+            for (x, y) in [
+                (left, top),
+                (left + width - 1, top),
+                (left, top + EDGE_HEIGHT - 1),
+                (left + width / 2, top + 1),
+            ] {
+                assert!(monitor.at_top_centre(x, y, PILL.x), "{monitor:?} ({x}, {y})");
+            }
+            assert!(!monitor.at_top_centre(left - 1, top, PILL.x));
+            assert!(!monitor.at_top_centre(left + width, top, PILL.x));
+            assert!(!monitor.at_top_centre(left, top + EDGE_HEIGHT, PILL.x));
+        }
+    }
+
+    #[test]
+    fn bars_show_away_from_the_pill_and_strips_listen_only_while_the_panel_is_closed() {
+        // Another display, nothing special: bar shown, strip listening.
+        assert_eq!(showing(false, false, false), (true, true));
+        // The pill's own display has neither.
+        assert_eq!(showing(true, false, false), (false, false));
+        // A full-screen program: nothing anywhere.
+        assert_eq!(showing(false, true, false), (false, false));
+        // The panel open: the bar stays, the strip stops listening.
+        assert_eq!(showing(false, false, true), (true, false));
     }
 }

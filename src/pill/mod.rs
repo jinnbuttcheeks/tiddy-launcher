@@ -902,6 +902,9 @@ impl PillApp {
         if let Ok(mut shared) = self.monitor_shared.lock() {
             *shared = Some(to);
         }
+        // The bars move round: the one on the new display goes, and the
+        // display the pill left gets one.
+        crate::quiet::ring();
     }
 
     fn open(&mut self, ctx: &egui::Context) {
