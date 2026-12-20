@@ -5,8 +5,12 @@
 //! Nothing of Peek exists while it is off in Settings: no shortcut is
 //! registered, no window or thread is made.
 
+pub mod brave;
+pub mod games;
 pub mod journal;
 pub mod keys;
+pub mod overlay;
+pub mod service;
 pub mod store;
 pub mod window;
 

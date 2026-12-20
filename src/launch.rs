@@ -141,6 +141,17 @@ fn start_as_user(program: &Path, arguments: &[String], folder: &Path) -> Result<
     .ok_or_else(|| format!("{} could not be started.", program.display()))
 }
 
+/// Starts `program` with `arguments` in `folder` through the desktop, with
+/// the owner's ordinary rights whatever rights Tiddy has, never directly.
+/// The caller must make sure no argument holds a space or a quote.
+pub fn start_program_as_user(
+    program: &Path,
+    arguments: &[String],
+    folder: &Path,
+) -> Result<(), String> {
+    start_as_user(program, arguments, folder)
+}
+
 /// Arguments as one command line, with quotes round those that hold spaces.
 pub fn command_line(arguments: &[String]) -> String {
     arguments
