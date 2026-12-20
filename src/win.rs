@@ -351,6 +351,7 @@ impl Win {
         unsafe {
             let _ = ShowWindow(self.handle(), SW_HIDE);
         }
+        crate::quiet::ring();
     }
 
     /// Shows the window without taking the keyboard from the window in use.
@@ -362,6 +363,7 @@ impl Win {
         unsafe {
             let _ = ShowWindow(self.handle(), SW_SHOWNOACTIVATE);
         }
+        crate::quiet::ring();
     }
 
     /// True while the window is hidden for a full-screen program.
@@ -371,7 +373,9 @@ impl Win {
 
     /// Tells the background threads whether the panel is open.
     pub fn set_panel_open(&self, open: bool) {
-        self.shared.panel_open.store(open, Ordering::Relaxed);
+        if self.shared.panel_open.swap(open, Ordering::Relaxed) != open {
+            crate::quiet::ring();
+        }
     }
 
     /// True while the pill's panel is open.
