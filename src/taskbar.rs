@@ -261,6 +261,21 @@ fn refresh_guards() {
 pub fn set_full_screen_in_front(in_front: bool) {
     if FULL_SCREEN.swap(in_front, Ordering::Relaxed) != in_front {
         refresh_guards();
+        crate::quiet::ring();
+    }
+}
+
+/// How often the taskbar Tiddy hides is checked for having come back:
+/// every two seconds while it is meant to be hidden, only every ten while
+/// a full-screen program is in front, which Windows normally keeps the
+/// taskbar behind, and not at all (`None`: until something changes) while
+/// it is not meant to be hidden. It is checked again as soon as a
+/// full-screen program leaves.
+pub fn watch_every(hidden_by_tiddy: bool, full_screen_in_front: bool) -> Option<std::time::Duration> {
+    match (hidden_by_tiddy, full_screen_in_front) {
+        (false, _) => None,
+        (true, false) => Some(std::time::Duration::from_secs(2)),
+        (true, true) => Some(std::time::Duration::from_secs(10)),
     }
 }
 
@@ -291,6 +306,8 @@ pub fn is_hidden_by_tiddy() -> bool {
 pub fn hide(auto_hide_before: bool) {
     AUTO_HIDE_BEFORE.store(auto_hide_before, Ordering::Relaxed);
     HIDDEN.store(true, Ordering::Relaxed);
+    // A watching thread already running starts looking again.
+    crate::quiet::ring();
     set_auto_hide(true);
     set_bars_visible(false);
     start_guards();
@@ -310,8 +327,13 @@ pub fn hide(auto_hide_before: bool) {
     // checking for as long as it is meant to be hidden.
     if !WATCHING.swap(true, Ordering::Relaxed) {
         crate::quiet::spawn("tiddy-taskbar-watch", || {
+            crate::quiet::background_thread();
+            let doorbell = crate::quiet::Doorbell::new();
             loop {
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                doorbell.wait(watch_every(
+                    HIDDEN.load(Ordering::Relaxed),
+                    FULL_SCREEN.load(Ordering::Relaxed),
+                ));
                 crate::quiet::count(crate::quiet::Source::TaskbarCheck);
                 if HIDDEN.load(Ordering::Relaxed) && is_visible() {
                     set_bars_visible(false);
@@ -330,6 +352,8 @@ pub fn show() {
     refresh_guards();
     set_bars_visible(true);
     set_auto_hide(AUTO_HIDE_BEFORE.load(Ordering::Relaxed));
+    // The watching thread rests again.
+    crate::quiet::ring();
 }
 
 /// Call on every way out of Tiddy, so the taskbar is never left hidden by a
@@ -369,6 +393,17 @@ mod tests {
         // With the taskbar showing, the taskbar itself does the guard's job.
         assert!(!guards_wanted(false, false));
         assert!(!guards_wanted(false, true));
+    }
+
+    #[test]
+    fn the_hidden_taskbar_is_watched_only_while_it_could_show() {
+        use std::time::Duration;
+        assert_eq!(watch_every(true, false), Some(Duration::from_secs(2)));
+        // Over a full-screen program the taskbar normally stays behind.
+        assert_eq!(watch_every(true, true), Some(Duration::from_secs(10)));
+        // Not hidden by Tiddy: nothing to watch.
+        assert_eq!(watch_every(false, false), None);
+        assert_eq!(watch_every(false, true), None);
     }
 
     #[test]

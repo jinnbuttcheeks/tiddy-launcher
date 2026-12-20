@@ -248,18 +248,71 @@ static KEEP_TIDY_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// Turns "Keep tidy" on or off. While on, a background thread re-tidies the
 /// desktop when an icon is added to or removed from either desktop folder.
 /// It does not react to the owner dragging icons around.
+///
+/// The thread sleeps until Windows says a name in one of the folders
+/// changed; it does not look at the folders on a timer.
 pub fn set_keep_tidy(on: bool, data_dir: std::path::PathBuf, settings: crate::settings::Settings) {
     use std::sync::atomic::Ordering;
-    KEEP_TIDY.store(on, Ordering::Relaxed);
+    if KEEP_TIDY.swap(on, Ordering::Relaxed) != on {
+        crate::quiet::ring();
+    }
     if !on || KEEP_TIDY_STARTED.swap(true, Ordering::Relaxed) {
         return;
     }
     crate::quiet::spawn("tiddy-keep-tidy", move || {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FindFirstChangeNotificationW,
+            FindNextChangeNotification,
+        };
+        use windows::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+        crate::quiet::background_thread();
+        let doorbell = crate::quiet::Doorbell::new();
         let folders = desktop_folders();
+        let watches: Vec<HANDLE> = folders
+            .iter()
+            .filter_map(|folder| {
+                let wide: Vec<u16> = folder
+                    .as_os_str()
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                // SAFETY: the path is null-terminated and outlives the call.
+                unsafe {
+                    FindFirstChangeNotificationW(
+                        windows::core::PCWSTR(wide.as_ptr()),
+                        false,
+                        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
+                    )
+                }
+                .ok()
+            })
+            .collect();
         let mut known = folder_listing(&folders);
         let mut was_on = true;
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(3));
+            let mut handles = watches.clone();
+            handles.push(doorbell.handle());
+            // Without any folder to watch, fall back to looking every three
+            // seconds, as before.
+            let limit = if watches.is_empty() { 3000 } else { INFINITE };
+            // SAFETY: every handle is a change notification or the
+            // doorbell's event, all kept open for the life of the thread.
+            let woke = unsafe { WaitForMultipleObjects(&handles, false, limit) }.0 as usize;
+            let folder_changed = woke < watches.len() || watches.is_empty();
+            if folder_changed {
+                // Changes come in bursts, such as a download being renamed
+                // into place: let them settle first, as the old three-second
+                // look did, then ask to hear of the next one.
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                for watch in &watches {
+                    // SAFETY: the handle came from FindFirstChangeNotificationW.
+                    unsafe {
+                        let _ = FindNextChangeNotification(*watch);
+                    }
+                }
+            }
             crate::quiet::count(crate::quiet::Source::TidyCheck);
             if !KEEP_TIDY.load(Ordering::Relaxed) {
                 // Switched off: nothing is read from disk.
@@ -271,6 +324,10 @@ pub fn set_keep_tidy(on: bool, data_dir: std::path::PathBuf, settings: crate::se
                 // does not react to changes made while it was off.
                 was_on = true;
                 known = folder_listing(&folders);
+                continue;
+            }
+            if !folder_changed {
+                // The doorbell rang for something else.
                 continue;
             }
             let now = folder_listing(&folders);
