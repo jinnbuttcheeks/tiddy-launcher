@@ -3,7 +3,8 @@
 use crate::model::Game;
 use crate::power::PowerAction;
 
-/// A top-level screen. The bumpers (or Tab) move between them in this order.
+/// A top-level screen. The bumpers (or Tab) move between them in this order,
+/// with a stop at the Power menu between the last and the first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Home,
@@ -15,18 +16,16 @@ pub enum Screen {
     Optimize,
     /// How Tiddy looks, moves, opens and starts.
     Settings,
-    Power,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 7] = [
+    pub const ALL: [Screen; 6] = [
         Screen::Home,
         Screen::Library,
         Screen::Apps,
         Screen::Desktop,
         Screen::Optimize,
         Screen::Settings,
-        Screen::Power,
     ];
 
     /// The name shown on the screen's tab.
@@ -38,7 +37,6 @@ impl Screen {
             Screen::Desktop => "Desktop",
             Screen::Optimize => "Optimize",
             Screen::Settings => "Settings",
-            Screen::Power => "Power",
         }
     }
 
@@ -51,10 +49,29 @@ impl Screen {
         Self::ALL[(self.index() + 1) % Self::ALL.len()]
     }
 
-    /// The screen to the left, wrapping round to Power.
+    /// The screen to the left, wrapping round to the last.
     pub fn previous(self) -> Screen {
         Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
     }
+
+    /// The first screen.
+    pub fn first() -> Screen {
+        Self::ALL[0]
+    }
+
+    /// The last screen.
+    pub fn last() -> Screen {
+        Self::ALL[Self::ALL.len() - 1]
+    }
+}
+
+/// Where a bumper (or Tab) press leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bumper {
+    /// To this screen, closing the Power menu if it is open.
+    Go(Screen),
+    /// To the Power menu, over the screen that is showing.
+    OpenPower,
 }
 
 /// Focus and scroll position of one grid screen.
@@ -155,7 +172,7 @@ pub fn library_item<'a>(
     }
 }
 
-/// A row on the Power screen.
+/// A row in the Power menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerEntry {
     Pc(PowerAction),
@@ -201,7 +218,7 @@ impl PowerEntry {
     }
 }
 
-/// Focus and pending confirmation on the Power screen.
+/// Focus and pending confirmation in the Power menu.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PowerState {
     pub focus: usize,
@@ -250,7 +267,8 @@ pub struct Browse {
     pub screen: Screen,
     pub library: GridState,
     pub apps: GridState,
-    pub power: PowerState,
+    /// The Power menu over the screen, while it is open.
+    pub power: Option<PowerState>,
 }
 
 impl Default for Browse {
@@ -259,21 +277,53 @@ impl Default for Browse {
             screen: Screen::Home,
             library: GridState::default(),
             apps: GridState::default(),
-            power: PowerState::default(),
+            power: None,
         }
     }
 }
 
 impl Browse {
-    /// Switches screen. Leaving or entering the Power screen resets it.
+    /// Switches screen, closing the Power menu.
     pub fn go(&mut self, screen: Screen) {
-        if screen != self.screen {
-            // Arriving on Power always starts on Sleep with nothing pending,
-            // so a remembered focus on Restart or Shut down cannot be
-            // confirmed by two quick presses.
-            self.power = PowerState::default();
-        }
+        self.power = None;
         self.screen = screen;
+    }
+
+    /// True while the Power menu is open.
+    pub fn power_open(&self) -> bool {
+        self.power.is_some()
+    }
+
+    /// Opens the Power menu over the screen that is showing. It always
+    /// starts on Sleep with nothing pending, so a remembered focus on
+    /// Restart or Shut down cannot be confirmed by two quick presses.
+    pub fn open_power(&mut self) {
+        self.power = Some(PowerState::default());
+    }
+
+    /// Closes the Power menu, dropping any pending confirmation.
+    pub fn close_power(&mut self) {
+        self.power = None;
+    }
+
+    /// Where a bumper press leads: `forward` is the right bumper (or Tab).
+    /// The screens go round with the Power menu between the last and the
+    /// first, as the Power screen used to be; from the open menu the next
+    /// press goes on to the first screen or back to the last.
+    pub fn bumper(&self, forward: bool) -> Bumper {
+        if self.power_open() {
+            return Bumper::Go(if forward {
+                Screen::first()
+            } else {
+                Screen::last()
+            });
+        }
+        match (forward, self.screen) {
+            (true, screen) if screen == Screen::last() => Bumper::OpenPower,
+            (false, screen) if screen == Screen::first() => Bumper::OpenPower,
+            (true, screen) => Bumper::Go(screen.next()),
+            (false, screen) => Bumper::Go(screen.previous()),
+        }
     }
 }
 
@@ -305,10 +355,40 @@ mod tests {
         assert_eq!(Screen::Apps.next(), Screen::Desktop);
         assert_eq!(Screen::Desktop.next(), Screen::Optimize);
         assert_eq!(Screen::Optimize.next(), Screen::Settings);
-        assert_eq!(Screen::Settings.next(), Screen::Power);
-        assert_eq!(Screen::Power.next(), Screen::Home);
-        assert_eq!(Screen::Home.previous(), Screen::Power);
+        assert_eq!(Screen::Settings.next(), Screen::Home);
+        assert_eq!(Screen::Home.previous(), Screen::Settings);
         assert_eq!(Screen::Library.previous(), Screen::Home);
+    }
+
+    #[test]
+    fn the_bumpers_stop_at_the_power_menu_between_the_last_screen_and_the_first() {
+        let mut browse = Browse::default();
+        assert_eq!(browse.bumper(true), Bumper::Go(Screen::Library));
+        assert_eq!(browse.bumper(false), Bumper::OpenPower);
+        browse.go(Screen::Settings);
+        assert_eq!(browse.bumper(true), Bumper::OpenPower);
+        assert_eq!(browse.bumper(false), Bumper::Go(Screen::Optimize));
+        // From the open menu, on to the first screen or back to the last,
+        // whichever screen the menu was opened over.
+        browse.go(Screen::Apps);
+        browse.open_power();
+        assert_eq!(browse.bumper(true), Bumper::Go(Screen::Home));
+        assert_eq!(browse.bumper(false), Bumper::Go(Screen::Settings));
+    }
+
+    #[test]
+    fn the_power_menu_opens_over_the_screen_and_closes_when_the_screen_changes() {
+        let mut browse = Browse::default();
+        browse.go(Screen::Library);
+        browse.open_power();
+        assert!(browse.power_open());
+        assert_eq!(browse.screen, Screen::Library);
+        browse.go(Screen::Apps);
+        assert!(!browse.power_open());
+        browse.open_power();
+        browse.close_power();
+        assert_eq!(browse.power, None);
+        assert_eq!(browse.screen, Screen::Apps);
     }
 
     #[test]
@@ -404,26 +484,46 @@ mod tests {
     }
 
     #[test]
-    fn leaving_the_power_screen_cancels_a_confirmation() {
+    fn closing_the_power_menu_cancels_a_confirmation() {
         let mut browse = Browse::default();
-        browse.go(Screen::Power);
-        browse.power.focus_on(1);
-        browse.power.accept();
-        browse.go(Screen::Home);
-        browse.go(Screen::Power);
-        assert_eq!(browse.power.confirming, None);
+        browse.open_power();
+        let power = browse.power.as_mut().unwrap();
+        power.focus_on(1);
+        assert_eq!(power.accept(), None);
+        browse.close_power();
+        browse.open_power();
+        let power = browse.power.as_mut().unwrap();
+        assert_eq!(power.confirming, None);
         // It also comes back on Sleep, not on the row it was left on.
-        assert_eq!(browse.power.focus, 0);
+        assert_eq!(power.focus, 0);
+        // So one press there is Sleep, never the half-confirmed Restart.
+        assert_eq!(power.accept(), Some(PowerEntry::Pc(PowerAction::Sleep)));
     }
 
     #[test]
-    fn staying_on_the_power_screen_keeps_its_state() {
+    fn switching_screen_cancels_a_confirmation_in_the_power_menu() {
         let mut browse = Browse::default();
-        browse.go(Screen::Power);
-        browse.power.focus_on(2);
-        browse.power.accept();
-        browse.go(Screen::Power);
-        assert_eq!(browse.power.focus, 2);
-        assert_eq!(browse.power.confirming, Some(2));
+        browse.open_power();
+        let power = browse.power.as_mut().unwrap();
+        power.focus_on(2);
+        power.accept();
+        browse.go(Screen::Home);
+        browse.open_power();
+        assert_eq!(browse.power, Some(PowerState::default()));
+    }
+
+    #[test]
+    fn the_power_menu_lists_exactly_the_actions_the_power_screen_had() {
+        let titles: Vec<&str> = PowerEntry::ALL.iter().map(|entry| entry.title()).collect();
+        assert_eq!(
+            titles,
+            ["Sleep", "Restart", "Shut down", "Sign out", "Close Tiddy"]
+        );
+        let asking: Vec<&str> = PowerEntry::ALL
+            .iter()
+            .filter(|entry| entry.needs_confirmation())
+            .map(|entry| entry.title())
+            .collect();
+        assert_eq!(asking, ["Restart", "Shut down", "Sign out"]);
     }
 }

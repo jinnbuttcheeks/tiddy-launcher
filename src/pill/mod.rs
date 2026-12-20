@@ -1572,12 +1572,21 @@ impl PillApp {
         }
     }
 
-    /// Carries out a choice from the Power tab.
+    /// Carries out a choice from the Power menu, and closes the menu. A copy
+    /// run through the control test hook never sleeps, restarts, shuts down
+    /// or signs out: it only says what it would have done.
     fn run_power(&mut self, entry: PowerEntry, now: f64) {
+        self.browse.close_power();
         match entry {
             PowerEntry::CloseTiddy => {
                 taskbar::restore_on_exit();
                 std::process::exit(0)
+            }
+            PowerEntry::Pc(action) if self.launch.control.is_some() => {
+                self.say(
+                    format!("Test copy: would {}", PowerEntry::Pc(action).title()),
+                    now,
+                );
             }
             PowerEntry::Pc(action) => match crate::power::run(action) {
                 Ok(()) => self.close(true),
@@ -1586,16 +1595,41 @@ impl PillApp {
         }
     }
 
+    /// One step or action in the open Power menu.
+    fn act_in_power_menu(&mut self, nav: Nav, now: f64) {
+        let Some(power) = self.browse.power.as_mut() else {
+            return;
+        };
+        match nav {
+            Nav::Up => power.move_by(-1),
+            Nav::Down => power.move_by(1),
+            Nav::Accept => {
+                if let Some(entry) = power.accept() {
+                    self.run_power(entry, now);
+                }
+            }
+            // Back cancels a pending confirmation first, then closes the
+            // menu; the panel stays open.
+            Nav::Back => {
+                if !power.back() {
+                    self.browse.close_power();
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Carries out one step or action on whichever tab is showing. The
     /// keyboard, the controller and mouse clicks all end up here.
     fn act(&mut self, nav: Nav, ctx: &egui::Context, now: f64) {
         if matches!(nav, Nav::Next | Nav::Prev) {
-            let to = if nav == Nav::Next {
-                self.browse.screen.next()
-            } else {
-                self.browse.screen.previous()
+            return match self.browse.bumper(nav == Nav::Next) {
+                screens::Bumper::Go(to) => self.go(to, ctx),
+                screens::Bumper::OpenPower => self.browse.open_power(),
             };
-            return self.go(to, ctx);
+        }
+        if self.browse.power_open() {
+            return self.act_in_power_menu(nav, now);
         }
         let directional = matches!(nav, Nav::Up | Nav::Down | Nav::Left | Nav::Right);
         if directional {
@@ -1721,25 +1755,10 @@ impl PillApp {
                 }
                 _ => {}
             },
-            Screen::Power => match nav {
-                Nav::Up => self.browse.power.move_by(-1),
-                Nav::Down => self.browse.power.move_by(1),
-                Nav::Accept => {
-                    if let Some(entry) = self.browse.power.accept() {
-                        self.run_power(entry, now);
-                    }
-                }
-                Nav::Back => {
-                    if !self.browse.power.back() {
-                        self.close(true);
-                    }
-                }
-                _ => {}
-            },
         }
     }
 
-    /// Switches tab.
+    /// Switches tab, closing the Power menu.
     fn go(&mut self, screen: Screen, ctx: &egui::Context) {
         // Both list screens show switches whose state is read from Windows.
         if matches!(screen, Screen::Desktop | Screen::Settings) && self.browse.screen != screen {
@@ -1912,8 +1931,12 @@ impl PillApp {
             // The keyboard is in use: the panel no longer follows the pointer.
             self.opened_by_hover = false;
         }
-        // Typing on Home goes into the search field.
-        if self.browse.screen == Screen::Home && (!typed.is_empty() || erase) {
+        // Typing on Home goes into the search field, unless the Power menu
+        // is open over it.
+        if self.browse.screen == Screen::Home
+            && !self.browse.power_open()
+            && (!typed.is_empty() || erase)
+        {
             if erase {
                 self.query.pop();
             }
@@ -1972,6 +1995,35 @@ impl PillApp {
         }
         let pos = pos.filter(|pos| window.contains(*pos));
         let target = pos.and_then(|pos| hit::target_at(&self.hits, pos));
+        if clicked && target == Some(Target::Power) {
+            if self.browse.power_open() {
+                self.browse.close_power();
+            } else {
+                self.browse.open_power();
+            }
+            return;
+        }
+        if self.browse.power_open() {
+            // The menu has the pointer to itself: a row under the pointer
+            // takes the focus and a click chooses it; a click anywhere
+            // outside the menu closes it and does nothing else.
+            match target {
+                Some(Target::PowerItem(index)) => {
+                    if moved || clicked {
+                        if let Some(power) = self.browse.power.as_mut() {
+                            power.focus_on(index);
+                        }
+                    }
+                    if clicked {
+                        self.act_in_power_menu(Nav::Accept, now);
+                    }
+                }
+                Some(Target::PowerMenu) => {}
+                _ if clicked || menu_click || hide_click => self.browse.close_power(),
+                _ => {}
+            }
+            return;
+        }
         // The lists scroll under the wheel, so what is under a resting pointer
         // changes: it takes the focus. Elsewhere the wheel steps the focus,
         // and a pointer that trembles while the wheel turns must not pull it
@@ -2009,7 +2061,6 @@ impl PillApp {
                 Screen::Home => self.result_focus = index,
                 Screen::Library => self.browse.library.focus = index,
                 Screen::Apps => self.browse.apps.focus = index,
-                Screen::Power => self.browse.power.focus_on(index),
                 Screen::Optimize => self.optimize.focus_on(index),
                 Screen::Desktop | Screen::Settings => {
                     if let Some((action, _)) = self.list_rows().get(index) {
@@ -2091,6 +2142,14 @@ impl PillApp {
         let hide = key("X", "F2", "Hide");
         let close = key("B", "Esc", "Close");
         let confirm = vec![key("A", "Enter", "Confirm"), key("B", "Esc", "Cancel")];
+        if let Some(power) = &self.browse.power {
+            let parts = if power.confirming.is_some() {
+                confirm
+            } else {
+                vec![key("A", "Enter", "Choose"), key("B", "Esc", "Close menu")]
+            };
+            return (parts.join("   \u{b7}   "), false);
+        }
         let parts: Vec<String> = match self.browse.screen {
             Screen::Home if !self.query.is_empty() => {
                 vec!["Enter  Open".to_owned(), "Esc  Clear".to_owned()]
@@ -2124,10 +2183,9 @@ impl PillApp {
                 key("L3", "F3", "To Library"),
             ],
             Screen::Optimize if self.optimize.confirming.is_some() => confirm,
-            Screen::Power if self.browse.power.confirming.is_some() => confirm,
             Screen::Optimize => vec![key("A", "Enter", "Tick or choose"), close],
             Screen::Settings => vec![key("A", "Enter", "Change"), close],
-            Screen::Desktop | Screen::Power => vec![key("A", "Enter", "Choose"), close],
+            Screen::Desktop => vec![key("A", "Enter", "Choose"), close],
         };
         let hint = parts.join("   \u{b7}   ");
         (hint, false)
@@ -2418,15 +2476,17 @@ impl PillApp {
                 &mut self.springs,
                 &mut self.hits,
             ),
-            Screen::Power => panel::power(
-                &frame,
-                &self.browse.power,
-                &mut self.springs,
-                &mut self.hits,
-            ),
         }
         let (note, is_message) = self.note(now);
-        shell::rail(ui.painter(), card, &theme, alpha, self.browse.screen, &mut self.hits);
+        shell::rail(
+            ui.painter(),
+            card,
+            &theme,
+            alpha,
+            self.browse.screen,
+            self.browse.power_open(),
+            &mut self.hits,
+        );
         // The footer runs under the screen's own area: beside the rail, and
         // on Home (unless searching) beside the pane.
         let beside_pane = self.browse.screen == Screen::Home && self.query.is_empty();
@@ -2457,6 +2517,19 @@ impl PillApp {
             is_message.then_some(note.as_str()),
             if is_message { "" } else { &note },
         );
+        // The Power menu is drawn last, over the screen and the rail, so it
+        // also takes the pointer first.
+        if let Some(power) = &self.browse.power {
+            panel::power_menu(
+                ui.painter(),
+                shell::power_button_rect(card),
+                &theme,
+                tint,
+                alpha,
+                power,
+                &mut self.hits,
+            );
+        }
         if is_message {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
@@ -2467,6 +2540,17 @@ impl PillApp {
     /// The name of whatever has the focus, for the control hook's report.
     fn focused_name(&self) -> String {
         let c = &self.content;
+        if let Some(power) = &self.browse.power {
+            return PowerEntry::ALL
+                .get(power.focus)
+                .map_or_else(String::new, |entry| {
+                    if power.confirming.is_some() {
+                        format!("Power: {} (confirming)", entry.title())
+                    } else {
+                        format!("Power: {}", entry.title())
+                    }
+                });
+        }
         match self.browse.screen {
             Screen::Home if !self.query.is_empty() => match self.results.get(self.result_focus) {
                 Some(Found::Game(i)) => c.all_games.get(*i).map(|g| g.name.clone()),
@@ -2524,13 +2608,6 @@ impl PillApp {
                 Some(OptimizeEntry::Action(action)) => Some(self.optimize.action_text(action)),
                 None => None,
             },
-            Screen::Power => PowerEntry::ALL.get(self.browse.power.focus).map(|entry| {
-                if self.browse.power.confirming.is_some() {
-                    format!("{} (confirming)", entry.title())
-                } else {
-                    entry.title().to_owned()
-                }
-            }),
         }
         .unwrap_or_default()
     }
@@ -2540,9 +2617,11 @@ impl PillApp {
     /// `look dark|amoled|liquid` (the look, in memory only: the settings
     /// file is not written, so the owner's own choice is untouched),
     /// `glass clear|frosted|smoked` (the glass strength, in memory only in
-    /// the same way), and `peek on|off` (the pointer taken as on the closed pill or off it,
+    /// the same way), `peek on|off` (the pointer taken as on the closed pill or off it,
     /// whatever the real pointer does, so the pill can be seen grown
-    /// without a mouse; it never opens the panel).
+    /// without a mouse; it never opens the panel), and `power open|close`
+    /// (the Power menu over the screen that is showing). A copy run through
+    /// this hook never carries out Sleep, Restart, Shut down or Sign out.
     fn run_control(&mut self, ctx: &egui::Context, progress: f32) {
         let Some(dir) = self.launch.control.clone() else {
             return;
@@ -2606,6 +2685,11 @@ impl PillApp {
                             self.settings.glass = strength;
                         }
                     }
+                    "power" => match rest {
+                        "open" => self.browse.open_power(),
+                        "close" => self.browse.close_power(),
+                        _ => {}
+                    },
                     "peek" => {
                         self.peek_forced = match rest {
                             "on" => Some(true),
@@ -2660,7 +2744,7 @@ impl PillApp {
         }
         let c = &self.content;
         let state = format!(
-            "look={:?}\nglass={:?}\nblur={}\ntaskbar_visible={}\nguards_showing={}\ndesktop={}\nframe={}\nphase={:?}\nprogress={progress:.2}\nfocused_window={}\nin_front={}\nhidden={}\nloaded={}\nsettled={}\nscreen={:?}\nfocused={}\nquery={}\nresults={}\ntoast={}\ncounts={} home games, {} home apps, {} games, {} hidden, {} apps\n",
+            "look={:?}\nglass={:?}\nblur={}\ntaskbar_visible={}\nguards_showing={}\ndesktop={}\nframe={}\nphase={:?}\nprogress={progress:.2}\nfocused_window={}\nin_front={}\nhidden={}\nloaded={}\nsettled={}\nscreen={:?}\npower_menu={}\nfocused={}\nquery={}\nresults={}\ntoast={}\ncounts={} home games, {} home apps, {} games, {} hidden, {} apps\n",
             self.settings.look,
             self.settings.glass,
             self.backdrop.as_ref().is_some_and(backdrop::Backdrop::is_showing),
@@ -2675,6 +2759,7 @@ impl PillApp {
             self.loaded,
             !self.springs.moving() && self.images.idle() && self.loading.is_none(),
             self.browse.screen,
+            self.browse.power_open(),
             self.focused_name(),
             self.query,
             self.results.len(),

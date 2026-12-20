@@ -276,6 +276,12 @@ pub struct Theme {
     pub low: Color32,
     /// The accent used until a game lends its own.
     pub accent: Color32,
+    /// A small menu that opens over a screen, such as the Power menu. In a
+    /// glass look it is a denser pane of the same glass, so the screen
+    /// behind still shows faintly through it.
+    pub popup: Color32,
+    /// The shadow round a popup, where it meets the popup's edge.
+    pub popup_shadow: Color32,
 }
 
 impl Theme {
@@ -290,6 +296,9 @@ impl Theme {
         mid: Color32::from_rgb(160, 160, 166),
         low: Color32::from_rgb(98, 98, 104),
         accent: Color32::from_rgb(232, 232, 236),
+        popup: Color32::from_rgb(23, 23, 27),
+        // Black at 55 %.
+        popup_shadow: Color32::from_black_alpha(140),
     };
 
     pub const AMOLED: Self = Self {
@@ -303,6 +312,9 @@ impl Theme {
         mid: Color32::from_rgb(154, 154, 154),
         low: Color32::from_rgb(92, 92, 92),
         accent: Color32::from_rgb(242, 242, 242),
+        // True black like the rest; its hairline edge sets it apart.
+        popup: Color32::BLACK,
+        popup_shadow: Color32::from_black_alpha(140),
     };
 
     /// Glass. The areas inside it are veils of white rather than solid
@@ -323,6 +335,11 @@ impl Theme {
         mid: Color32::from_rgba_premultiplied(209, 209, 209, 209),
         low: Color32::from_rgba_premultiplied(LOW_ON_GLASS, LOW_ON_GLASS, LOW_ON_GLASS, LOW_ON_GLASS),
         accent: Self::DARK.accent,
+        // The glass body's colour at 85 %, with the alpha multiplied in:
+        // dense enough to read the menu over bright icons and covers, thin
+        // enough that the screen still shows faintly through it.
+        popup: Color32::from_rgba_premultiplied(22, 24, 29, 217),
+        popup_shadow: Glass::DARK.shadow,
     };
 }
 
@@ -348,6 +365,14 @@ pub mod size {
     pub const APP_ICON: f32 = 30.0;
     /// Space between the edge of an area and what is in it.
     pub const PAD: f32 = 20.0;
+    /// A popup menu's width.
+    pub const MENU_WIDTH: f32 = 268.0;
+    /// A row in a popup menu.
+    pub const MENU_ROW: f32 = 40.0;
+    /// Space between a popup menu's edge and its rows.
+    pub const MENU_PAD: f32 = 6.0;
+    /// Space between a popup menu and what it opened from.
+    pub const MENU_GAP: f32 = 8.0;
 }
 
 /// Corner radii, in points. Each is about half the one above it, so nested
@@ -359,6 +384,9 @@ pub mod radius {
     pub const CAPSULE: f32 = 30.0;
     /// Rows, buttons, the rail's icons.
     pub const ROW: f32 = 9.0;
+    /// A popup menu: a row's radius plus the menu's padding, so the rows
+    /// inside it sit concentric with its corners.
+    pub const MENU: f32 = ROW + super::size::MENU_PAD;
     /// Covers and small pictures.
     pub const COVER: f32 = 4.0;
 }

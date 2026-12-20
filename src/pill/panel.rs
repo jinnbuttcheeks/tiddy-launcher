@@ -787,49 +787,112 @@ pub fn apps(
     }
 }
 
-/// The Power tab: a short list, with a second press asked for anything that
-/// ends the session.
-pub fn power(frame: &Frame<'_>, state: &PowerState, springs: &mut Springs, hits: &mut Vec<Hit>) {
-    let painter = frame.ui.painter();
-    let size = Vec2::new(420.0, 52.0);
+/// Where the Power menu opens: beside `button`, the Power button at the
+/// foot of the rail, with its foot level with the button's.
+pub fn power_menu_rect(button: Rect) -> Rect {
+    use crate::ui::theme::size;
+    let height = size::MENU_PAD * 2.0 + size::MENU_ROW * PowerEntry::ALL.len() as f32;
+    Rect::from_min_size(
+        Pos2::new(button.right() + size::MENU_GAP, button.bottom() - height),
+        Vec2::new(size::MENU_WIDTH, height),
+    )
+}
+
+/// Row `index` of the Power menu in `menu`.
+pub fn power_menu_row(menu: Rect, index: usize) -> Rect {
+    use crate::ui::theme::size;
+    Rect::from_min_size(
+        Pos2::new(
+            menu.left() + size::MENU_PAD,
+            menu.top() + size::MENU_PAD + index as f32 * size::MENU_ROW,
+        ),
+        Vec2::new(menu.width() - size::MENU_PAD * 2.0, size::MENU_ROW),
+    )
+}
+
+/// The Power menu, open beside the rail's Power button over whatever screen
+/// is showing: Sleep, Restart, Shut down, Sign out and Close Tiddy, with a
+/// second press asked for anything that ends the session. It is a popup of
+/// the look's own material: a solid pane with a hairline edge in a solid
+/// look, a denser pane of the same glass in a glass look.
+#[allow(clippy::too_many_arguments)]
+pub fn power_menu(
+    painter: &Painter,
+    button: Rect,
+    theme: &crate::ui::theme::Theme,
+    accent: Color32,
+    alpha: f32,
+    state: &PowerState,
+    hits: &mut Vec<Hit>,
+) {
+    use crate::ui::theme::{Glass, radius, type_size};
+    let c = |colour: Color32| colour.gamma_multiply(alpha);
+    let menu = power_menu_rect(button);
+    let corners = eframe::egui::CornerRadius::same(radius::MENU as u8);
+    // The shadow lies only outside the menu, so a glass menu stays clear.
+    let shadow = Glass {
+        shadow: theme.popup_shadow,
+        ..theme.glass.unwrap_or(Glass::DARK)
+    };
+    painter.add(eframe::egui::Shape::mesh(super::glass::shadow(
+        menu, corners, &shadow, alpha,
+    )));
+    painter.rect_filled(menu, corners, c(theme.popup));
+    match theme.glass {
+        Some(glass) => {
+            painter.add(eframe::egui::Shape::mesh(super::glass::sheen(
+                menu,
+                corners,
+                c(glass.sheen_top),
+                c(glass.sheen_bottom),
+            )));
+            painter.rect_stroke(
+                menu,
+                corners,
+                Stroke::new(glass.hairline, c(glass.rim)),
+                StrokeKind::Inside,
+            );
+        }
+        None => {
+            painter.rect_stroke(
+                menu,
+                corners,
+                Stroke::new(1.0, c(theme.line)),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    hits.push(Hit {
+        rect: menu,
+        target: Target::PowerMenu,
+    });
     for (index, entry) in PowerEntry::ALL.iter().enumerate() {
+        let row = power_menu_row(menu, index);
         let focused = index == state.focus;
-        let f = springs.value(
-            w::key("power", index),
-            if focused { 1.0 } else { 0.0 },
-            frame.dt,
-        );
-        let rect = Rect::from_min_size(
-            Pos2::new(
-                frame.area.left(),
-                frame.area.top() + 8.0 + index as f32 * (size.y + 8.0),
-            ),
-            size,
-        );
-        // The focused row is filled with ink and its text takes the ground
-        // colour, so the choice reads at a glance.
-        painter.rect_filled(
-            rect,
-            ROW_RADIUS,
-            frame.c(lerp_color(frame.theme.raised, frame.theme.selected, f)),
-        );
-        row_edge(painter, frame, rect, f);
-        let text = if state.confirming == Some(index) {
-            entry.confirm_text()
-        } else {
-            entry.title()
-        };
-        w::text(
+        if focused {
+            painter.rect_filled(row, radius::ROW, c(theme.selected));
+            painter.rect_stroke(
+                row,
+                radius::ROW,
+                Stroke::new(1.0, c(accent).gamma_multiply(0.42)),
+                StrokeKind::Inside,
+            );
+        }
+        let confirming = state.confirming == Some(index);
+        w::text_elided(
             painter,
-            Pos2::new(rect.left() + 20.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            text,
-            w::font(16.0, Weight::Semibold),
-            frame.c(lerp_color(frame.theme.mid, frame.theme.ink, f)),
+            Pos2::new(row.left() + 14.0, row.center().y),
+            row.width() - 28.0,
+            if confirming { entry.confirm_text() } else { entry.title() },
+            w::font(
+                type_size::BODY,
+                if focused || confirming { Weight::Semibold } else { Weight::Regular },
+            ),
+            c(if focused || confirming { theme.ink } else { theme.mid }),
         );
         hits.push(Hit {
-            rect,
-            target: Target::Item(index),
+            rect: row,
+            target: Target::PowerItem(index),
         });
     }
 }
@@ -1150,6 +1213,25 @@ mod tests {
         assert_eq!(half.a(), 138);
         assert_eq!(lerp_color(TILE, INK, 0.0), TILE);
         assert_eq!(lerp_color(TILE, INK, 1.0), INK);
+    }
+
+    #[test]
+    fn the_power_menu_opens_beside_the_power_button_and_inside_the_panel() {
+        use crate::ui::theme::size;
+        let panel = Rect::from_min_size(Pos2::ZERO, Vec2::new(size::PANEL[0], size::PANEL[1]));
+        let button = super::super::shell::power_button_rect(panel);
+        let menu = power_menu_rect(button);
+        assert!(menu.left() > button.right());
+        assert_eq!(menu.bottom(), button.bottom());
+        assert!(panel.contains_rect(menu));
+        // Every row is inside the menu, one under the other.
+        for index in 0..PowerEntry::ALL.len() {
+            let row = power_menu_row(menu, index);
+            assert!(menu.contains_rect(row));
+            if index > 0 {
+                assert_eq!(row.top(), power_menu_row(menu, index - 1).bottom());
+            }
+        }
     }
 
     #[test]

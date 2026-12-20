@@ -16,8 +16,9 @@ use crate::ui::widgets::{self as w, Springs, Weight};
 
 /// The screens the rail shows at its top: the ones used every day.
 const PRIMARY: [Screen; 3] = [Screen::Home, Screen::Library, Screen::Apps];
-/// The ones at its foot: set up once, then seldom opened.
-const UTILITY: [Screen; 4] = [Screen::Desktop, Screen::Optimize, Screen::Settings, Screen::Power];
+/// The ones at its foot: set up once, then seldom opened. The Power button
+/// sits below them, at the very foot.
+const UTILITY: [Screen; 3] = [Screen::Desktop, Screen::Optimize, Screen::Settings];
 
 fn icon_of(screen: Screen) -> Icon {
     match screen {
@@ -27,8 +28,22 @@ fn icon_of(screen: Screen) -> Icon {
         Screen::Desktop => Icon::Desktop,
         Screen::Optimize => Icon::Optimize,
         Screen::Settings => Icon::Settings,
-        Screen::Power => Icon::Power,
     }
+}
+
+/// Distance between the centres of neighbouring rail buttons.
+const RAIL_STEP: f32 = size::RAIL_ICON + 4.0;
+
+/// The Power button at the foot of the rail, which the Power menu opens
+/// beside.
+pub fn power_button_rect(panel: Rect) -> Rect {
+    Rect::from_center_size(
+        Pos2::new(
+            panel.left() + size::RAIL / 2.0,
+            panel.bottom() - 12.0 - size::RAIL_ICON / 2.0,
+        ),
+        Vec2::splat(size::RAIL_ICON),
+    )
 }
 
 /// A hairline, one physical pixel thick whatever the display's scaling.
@@ -131,13 +146,16 @@ pub fn header(
 }
 
 /// The icon rail: the everyday screens at the top, the seldom-used ones at
-/// the foot. The current screen's icon sits on a lifted square.
+/// the foot, and the Power button below them. The current screen's icon
+/// sits on a lifted square, and so does the Power button while its menu is
+/// open over that screen.
 pub fn rail(
     painter: &Painter,
     panel: Rect,
     theme: &Theme,
     alpha: f32,
     current: Screen,
+    power_open: bool,
     hits: &mut Vec<Hit>,
 ) {
     let c = |colour: Color32| colour.gamma_multiply(alpha);
@@ -149,33 +167,31 @@ pub fn rail(
         Pos2::new(panel.left() + size::RAIL, panel.bottom()),
         c(theme.line),
     );
-    let step = size::RAIL_ICON + 4.0;
-    let mut button = |screen: Screen, y: f32| {
-        let rect = Rect::from_center_size(Pos2::new(x, y), Vec2::splat(size::RAIL_ICON));
-        let on = screen == current;
+    let mut button = |icon: Icon, rect: Rect, on: bool, target: Target| {
         if on {
             painter.rect_filled(rect, radius::ROW, c(theme.selected));
         }
         icons::draw(
             painter,
-            icon_of(screen),
+            icon,
             rect.center(),
             18.0,
             c(if on { theme.ink } else { theme.low }),
         );
-        if let Some(index) = Screen::ALL.iter().position(|s| *s == screen) {
-            hits.push(Hit {
-                rect,
-                target: Target::Tab(index),
-            });
-        }
+        hits.push(Hit { rect, target });
     };
+    let at = |y: f32| Rect::from_center_size(Pos2::new(x, y), Vec2::splat(size::RAIL_ICON));
+    let tab =
+        |screen: Screen| Target::Tab(Screen::ALL.iter().position(|s| *s == screen).unwrap_or(0));
     for (index, screen) in PRIMARY.into_iter().enumerate() {
-        button(screen, top + 12.0 + size::RAIL_ICON / 2.0 + index as f32 * step);
+        let rect = at(top + 12.0 + size::RAIL_ICON / 2.0 + index as f32 * RAIL_STEP);
+        button(icon_of(screen), rect, screen == current, tab(screen));
     }
-    let foot = panel.bottom() - 12.0 - size::RAIL_ICON / 2.0;
+    let power = power_button_rect(panel);
+    button(Icon::Power, power, power_open, Target::Power);
     for (index, screen) in UTILITY.into_iter().rev().enumerate() {
-        button(screen, foot - index as f32 * step);
+        let rect = at(power.center().y - (index + 1) as f32 * RAIL_STEP);
+        button(icon_of(screen), rect, screen == current, tab(screen));
     }
 }
 
@@ -660,5 +676,13 @@ mod tests {
         for screen in Screen::ALL {
             assert!(on_rail.contains(&screen));
         }
+    }
+
+    #[test]
+    fn the_power_button_sits_at_the_foot_of_the_rail() {
+        let panel = Rect::from_min_size(Pos2::ZERO, Vec2::new(size::PANEL[0], size::PANEL[1]));
+        let button = power_button_rect(panel);
+        assert!(button.right() <= panel.left() + size::RAIL);
+        assert_eq!(button.bottom(), panel.bottom() - 12.0);
     }
 }

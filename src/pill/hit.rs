@@ -15,6 +15,14 @@ pub enum Target {
     Item(usize),
     /// The Library's filter, which a click moves on to the next.
     Filter,
+    /// The Power button at the foot of the rail, which opens or closes the
+    /// Power menu.
+    Power,
+    /// A row of the open Power menu, by position.
+    PowerItem(usize),
+    /// The open Power menu's own ground, between and round its rows. It
+    /// keeps a click there from counting as a click outside the menu.
+    PowerMenu,
 }
 
 /// A clickable area, in window points.
