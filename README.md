@@ -123,6 +123,8 @@ Tiddy uses these when they are there and works the same without them.
 | Open or close | Rest on the pill, click it, click the tray icon, or `Ctrl+Alt+Home` | Hold View + Menu |
 | Move | Arrow keys, mouse | D-pad, left stick |
 | Open the focused item | `Enter`, click | A |
+| Run it as administrator, once | `Ctrl+Enter`, twice | Right trigger, twice |
+| Always run it as administrator, or stop | `Ctrl+Del` (twice to turn on) | Left trigger (twice to turn on) |
 | Back, close | `Esc`, move the pointer away | B |
 | Switch tab | `Tab`, `Shift+Tab`, click a tab | Bumpers |
 | Power menu | Click the Power button, or `Tab` one stop past Settings | Bumpers, one stop past Settings |
@@ -156,6 +158,40 @@ and `Alt+Down`. With the mouse, drag a pin and drop it where a bar marks
 the gap it will land in. On a controller, click the left stick to pick the
 pin up, move it with the D-pad and press A to put it down. The order is
 kept for next time. The Files tile always stays last.
+
+## Running something as administrator
+
+Focus a game or an app on **Home**, in the **Library** or on **Apps** and
+press `Ctrl+Enter` (the right trigger on a controller). The footer asks
+you to press again, naming the program that will start and its
+arguments; press again within five seconds, on the same item, and it
+starts with administrator rights. Moving the focus or waiting cancels it,
+and nothing is remembered.
+
+To have an item start that way every time, press `Ctrl+Del` (the left
+trigger) twice. From then on plain `Enter` starts it as administrator, and
+an **Admin** tag marks it everywhere it shows. Press `Ctrl+Del` once more
+to go back to ordinary rights. The choice is kept in the list of approved
+programs under Program Files, so only Tiddy running as administrator can
+change it; otherwise it says so.
+
+How the program gets the rights depends on Tiddy's own:
+
+- **Tiddy running as administrator** starts the program itself, with no
+  prompt from Windows. A shortcut is followed to its program first. When
+  an always-elevated item starts this way, a shortcut's arguments and
+  working folder are left out, since any program can rewrite a shortcut.
+- **Tiddy with ordinary rights** asks Windows, and Windows shows its own
+  prompt every time. If you decline, Tiddy says so and starts nothing.
+
+Some items cannot be started this way, and Tiddy says why when you ask:
+
+- **Steam games and non-Steam games added to Steam** start through Steam
+  with Steam's rights. Turn on **Steam as administrator** in Settings for
+  them.
+- **Store apps** are started by Windows in its own way, which has no
+  administrator option.
+- **Files**, links, documents and scripts are not programs.
 
 ## Make it yours
 
@@ -237,7 +273,13 @@ idle as a running program gets.
 - **Running as administrator is off by default.** It is for games that
   will not start without those rights. With it on, Tiddy runs from Program
   Files, starts everything else with ordinary rights, and passes its own
-  rights only to games that ask for them and that you approved once.
+  rights only to games that ask for them and that you approved once, and
+  to items you chose to run as administrator.
+- **Administrator launches take two presses of a real key or button.**
+  The second press must come within five seconds and on the same item.
+  A copy of Tiddy running as administrator ignores such presses from its
+  test hook. The program is always started by its full path with its
+  arguments as a list, never through a search or a command prompt.
 
 How this is built, and what stays your call, is in [SECURITY.md](SECURITY.md).
 
