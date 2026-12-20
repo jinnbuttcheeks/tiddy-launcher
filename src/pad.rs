@@ -269,30 +269,152 @@ pub fn read(index: u32) -> Reading {
 
 /// How often controllers are read while the launcher is in front.
 const POLL_FRONT: Duration = Duration::from_millis(16);
-/// How often they are read otherwise, when only the Home chord matters.
-const POLL_BACK: Duration = Duration::from_millis(100);
-/// How often an empty controller slot is checked again. Asking Windows about
-/// a slot with nothing in it is slow, so it is not done on every poll.
-const RECHECK_EMPTY_MS: u64 = 3000;
-/// How long the thread sleeps while no controller is connected: a quarter
-/// of the recheck period, since the four slots are checked in turn.
-const POLL_NONE: Duration = Duration::from_millis(RECHECK_EMPTY_MS / 4);
+/// How often they are read while a button of the Home chord is held and
+/// the launcher is not in front, so the hold is timed closely.
+const POLL_CHORD: Duration = Duration::from_millis(33);
+/// How often they are read otherwise, when only the start of the Home
+/// chord matters.
+const POLL_BACK: Duration = Duration::from_millis(250);
+/// How often an empty controller slot is checked again in case Windows'
+/// word that a device arrived was missed. Asking about an empty slot is
+/// slow, and a controller that is plugged in or switched on is normally
+/// looked for as soon as Windows says a device arrived.
+const RECHECK_EMPTY_MS: u64 = 30_000;
+/// After Windows says a device arrived or left, the empty slots are checked
+/// at once and again this long after, since a controller can take a moment
+/// to show up in XInput.
+const ARRIVAL_LOOKS_MS: [u64; 2] = [1000, 3000];
+
+/// How long the controller thread waits before its next reading: often
+/// while the launcher is in front, closely while a button of the Home chord
+/// is held, and otherwise only as often as the chord needs. With no
+/// controller connected it waits for Windows to say a device arrived
+/// (`None`), apart from the rare check of the empty slots.
+pub fn next_poll(any_connected: bool, in_front: bool, chord_button_held: bool) -> Option<Duration> {
+    if !any_connected {
+        None
+    } else if in_front {
+        Some(POLL_FRONT)
+    } else if chord_button_held {
+        Some(POLL_CHORD)
+    } else {
+        Some(POLL_BACK)
+    }
+}
+
+thread_local! {
+    /// Set when Windows says a device arrived or left.
+    static DEVICES_CHANGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+unsafe extern "system" fn device_procedure(
+    window: windows::Win32::Foundation::HWND,
+    message: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DefWindowProcW, WM_DEVICECHANGE,
+    };
+    if message == WM_DEVICECHANGE
+        && matches!(wparam.0 as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE)
+    {
+        DEVICES_CHANGED.with(|changed| changed.set(true));
+    }
+    // SAFETY: the arguments are passed on exactly as Windows gave them.
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// Asks Windows to tell this thread whenever a device arrives or leaves,
+/// through a message-only window of its own.
+fn listen_for_devices() {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DBT_DEVTYP_DEVICEINTERFACE, DEV_BROADCAST_DEVICEINTERFACE_W,
+        DEVICE_NOTIFY_ALL_INTERFACE_CLASSES, DEVICE_NOTIFY_WINDOW_HANDLE, HWND_MESSAGE,
+        RegisterClassW, RegisterDeviceNotificationW, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+    };
+    use windows::core::w;
+    // SAFETY: the class and window are this thread's own, with static
+    // strings and a procedure that lives for the whole program; the filter
+    // is passed with its exact size.
+    unsafe {
+        let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+            .unwrap_or_default()
+            .into();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(device_procedure),
+            hInstance: instance,
+            lpszClassName: w!("TiddyPadDevices"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let Ok(window) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("TiddyPadDevices"),
+            w!(""),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(instance),
+            None,
+        ) else {
+            return;
+        };
+        let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+            dbcc_size: std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+            dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
+            ..Default::default()
+        };
+        let _ = RegisterDeviceNotificationW(
+            HANDLE(window.0),
+            (&raw const filter).cast(),
+            DEVICE_NOTIFY_WINDOW_HANDLE | DEVICE_NOTIFY_ALL_INTERFACE_CLASSES,
+        );
+    }
+}
 
 /// Starts the polling thread. Navigation goes to `navigation` while the
 /// launcher is in front; the Home chord brings it to the front from anywhere.
 pub fn spawn(win: Win, navigation: Sender<Nav>, hold_ms: u64) {
     crate::quiet::spawn("tiddy-pad", move || {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+            QS_ALLINPUT, TranslateMessage,
+        };
         let started = Instant::now();
+        let doorbell = crate::quiet::Doorbell::new();
+        listen_for_devices();
         let mut pads: Vec<PadState> = (0..4).map(|_| PadState::new(hold_ms)).collect();
         let mut connected = [false; 4];
-        // The slots are checked one after another, not all at once, so the
-        // slow checks of empty slots never land together.
-        let mut check_empty_at = [0, 1, 2, 3].map(|slot| slot * RECHECK_EMPTY_MS / 4);
+        // Every slot is checked at the start.
+        let mut check_empty_at = [0_u64; 4];
+        let mut arrival_looks: Vec<u64> = Vec::new();
+        let mut background: Option<bool> = None;
         loop {
             crate::quiet::count(crate::quiet::Source::PadPoll);
             let now_ms = started.elapsed().as_millis() as u64;
             let in_front = win.is_in_front();
+            // Only navigation in front of the owner is urgent; the chord can
+            // wait for a free processor.
+            if background != Some(!in_front) {
+                background = Some(!in_front);
+                if in_front {
+                    crate::quiet::foreground_thread();
+                } else {
+                    crate::quiet::background_thread();
+                }
+            }
+            if arrival_looks.first().is_some_and(|at| *at <= now_ms) {
+                arrival_looks.remove(0);
+                check_empty_at = [now_ms; 4];
+            }
             let mut woke = false;
+            let mut chord_button_held = false;
             for (index, pad) in pads.iter_mut().enumerate() {
                 if !connected[index] && now_ms < check_empty_at[index] {
                     continue;
@@ -302,6 +424,7 @@ pub fn spawn(win: Win, navigation: Sender<Nav>, hold_ms: u64) {
                 if !reading.connected {
                     check_empty_at[index] = now_ms + RECHECK_EMPTY_MS;
                 }
+                chord_button_held |= reading.connected && reading.buttons & CHORD != 0;
                 let outcome = pad.update(reading, in_front, now_ms);
                 for nav in outcome.navigation {
                     if navigation.send(nav).is_err() {
@@ -317,13 +440,36 @@ pub fn spawn(win: Win, navigation: Sender<Nav>, hold_ms: u64) {
             if woke {
                 win.request_repaint();
             }
-            std::thread::sleep(if !connected.contains(&true) {
-                POLL_NONE
-            } else if in_front {
-                POLL_FRONT
-            } else {
-                POLL_BACK
+
+            // Never sleep past the next check of an empty slot.
+            let next_empty = (0..4)
+                .filter(|slot| !connected[*slot])
+                .map(|slot| check_empty_at[slot])
+                .chain(arrival_looks.first().copied())
+                .min()
+                .map(|at| Duration::from_millis(at.saturating_sub(now_ms)));
+            let wait = match (next_poll(connected.contains(&true), in_front, chord_button_held), next_empty) {
+                (Some(poll), Some(empty)) => Some(poll.min(empty)),
+                (poll, empty) => poll.or(empty),
+            };
+            let millis = wait.map_or(windows::Win32::System::Threading::INFINITE, |wait| {
+                u32::try_from(wait.as_millis()).unwrap_or(u32::MAX - 1)
             });
+            // SAFETY: the doorbell's handle stays valid; the message is a
+            // local that Windows fills.
+            unsafe {
+                MsgWaitForMultipleObjects(Some(&[doorbell.handle()]), false, millis, QS_ALLINPUT);
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            if DEVICES_CHANGED.with(|changed| changed.replace(false)) {
+                let now_ms = started.elapsed().as_millis() as u64;
+                check_empty_at = [now_ms; 4];
+                arrival_looks = ARRIVAL_LOOKS_MS.iter().map(|after| now_ms + after).collect();
+            }
         }
     });
 }
@@ -339,6 +485,19 @@ mod tests {
             stick_x: 0,
             stick_y: 0,
         }
+    }
+
+    #[test]
+    fn controllers_are_read_only_as_often_as_what_they_can_do_needs() {
+        // In front: every frame or so, for navigation.
+        assert_eq!(next_poll(true, true, false), Some(POLL_FRONT));
+        // Behind a game: a quarter second until a chord button goes down,
+        // then closely, so the hold is timed well.
+        assert_eq!(next_poll(true, false, false), Some(Duration::from_millis(250)));
+        assert_eq!(next_poll(true, false, true), Some(POLL_CHORD));
+        // Nothing connected: wait for a device to arrive.
+        assert_eq!(next_poll(false, false, false), None);
+        assert_eq!(next_poll(false, true, false), None);
     }
 
     #[test]
