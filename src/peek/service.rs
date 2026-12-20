@@ -22,9 +22,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, HWND_TOP, HWND_TOPMOST, MSG, PM_NOREMOVE, PeekMessageW,
-    PostMessageW, PostThreadMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetWindowPos, TranslateMessage, WM_APP, WM_CLOSE, WM_HOTKEY,
+    DispatchMessageW, GetMessageW, HWND_NOTOPMOST, HWND_TOPMOST, MSG, PM_NOREMOVE, PeekMessageW,
+    PostMessageW, PostThreadMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetWindowPos, TranslateMessage, WM_APP, WM_CLOSE, WM_HOTKEY,
 };
 
 use super::brave::{self, Display, Found};
@@ -129,6 +129,10 @@ pub enum Command {
     /// As if one of Peek's shortcuts had been pressed, for the control test
     /// hook.
     Shortcut(Action),
+    /// Raises the parked reference window above the owner's other windows
+    /// on its display, without taking the keyboard, so it keeps drawing
+    /// for a live picture.
+    Raise,
     /// A reference's panel placement changed; a pinned panel showing it
     /// moves.
     Placement { id: u64, placement: Placement },
@@ -375,6 +379,7 @@ impl State {
                 self.interact(return_to);
             }
             Command::Shortcut(action) => self.shortcut(action),
+            Command::Raise => self.raise_parked(),
             Command::Placement { id, placement } => {
                 self.references.set_placement(id, placement);
                 if self.mode == Mode::Pinned && self.shown == Some(id) {
@@ -702,11 +707,33 @@ impl State {
             ));
             return false;
         }
-        place_window(target, place, false);
+        place_window(target, place, true);
         if let Some(opened) = &mut self.opened {
             opened.parked = Some(place);
         }
         true
+    }
+
+    /// Chromium stops drawing a window it finds covered, and the owner's
+    /// other windows can cover the parked one, so it is raised again
+    /// whenever a live picture of it is about to be shown.
+    fn raise_parked(&mut self) {
+        self.check_opened();
+        if self.interaction.is_some() {
+            return;
+        }
+        match self
+            .opened
+            .as_ref()
+            .map(|opened| (opened.window, opened.parked))
+        {
+            Some((window, Some(parked))) => place_window(window, parked, true),
+            // A window taken over from an earlier run is parked first.
+            Some((_, None)) => {
+                self.park();
+            }
+            None => {}
+        }
     }
 
     // ----- the panel -----------------------------------------------------------
@@ -760,6 +787,7 @@ impl State {
             Mode::Pinned => pinned_rect(display, placement),
             _ => quick_rect(display),
         };
+        self.raise_parked();
         let Some(page) = brave::page_area(opened.window) else {
             self.tell("The reference window has nothing to show yet");
             return;
@@ -880,7 +908,7 @@ impl State {
             unsafe {
                 let _ = SetWindowPos(
                     window::handle(opened.window),
-                    Some(windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST),
+                    Some(HWND_NOTOPMOST),
                     0,
                     0,
                     0,
@@ -934,20 +962,23 @@ fn place_window(target: isize, place: Rect, raise: bool) {
     let hwnd = window::handle(target);
     // SAFETY: the reference window Tiddy opened, checked by the caller.
     unsafe {
-        let order = if raise { Some(HWND_TOP) } else { None };
-        let flags = if raise {
-            SWP_NOACTIVATE
-        } else {
-            SWP_NOACTIVATE | SWP_NOZORDER
-        };
+        if raise {
+            // Windows does not let a program in the background raise another
+            // program's window with HWND_TOP. Making it topmost and then not
+            // topmost again leaves it at the top of the ordinary windows,
+            // without taking the keyboard.
+            let still = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, still);
+            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, still);
+        }
         let _ = SetWindowPos(
             hwnd,
-            order,
+            None,
             place.left,
             place.top,
             place.width(),
             place.height(),
-            flags,
+            SWP_NOACTIVATE | SWP_NOZORDER,
         );
         let nudge = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE;
         let _ = SetWindowPos(hwnd, None, place.left + 1, place.top, 0, 0, nudge);

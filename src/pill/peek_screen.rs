@@ -742,6 +742,7 @@ impl PeekUi {
                 .is_none_or(|preview| preview.source() != status.window)
             {
                 self.preview = Preview::new(own, status.window);
+                self.send(Command::Raise);
             }
             if let (Some(preview), Some(page)) =
                 (&mut self.preview, brave::page_area(status.window))
@@ -1015,10 +1016,10 @@ impl PeekUi {
             frame.c(theme.ink),
         );
         y += 22.0;
-        let state = if open_here {
-            status.mode.title()
-        } else {
-            "Not open"
+        let state = match (open_here, status.mode) {
+            (false, _) => "Not open",
+            (true, Mode::Hidden) => "Open, out of sight",
+            (true, mode) => mode.title(),
         };
         let whose = match scope {
             Scope::Global => "Every game",

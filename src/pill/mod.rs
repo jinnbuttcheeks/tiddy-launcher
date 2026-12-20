@@ -3091,6 +3091,16 @@ impl PillApp {
             for line in text.lines() {
                 let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
                 match command {
+                    // `toggle quiet` opens the panel without taking the
+                    // keyboard, as resting the pointer does, so a test can
+                    // look at it while another program keeps the keyboard.
+                    "toggle" if rest == "quiet" => {
+                        if self.shell.wants_open() {
+                            self.close(false);
+                        } else {
+                            self.open_with(ctx, false);
+                        }
+                    }
                     "toggle" => self.toggle(ctx),
                     "key" => {
                         // `key Alt+Left` holds Alt down for the key.
