@@ -159,6 +159,23 @@ fn main() -> eframe::Result {
             content.all_games.iter().chain(&content.hidden_games),
             &folders,
         );
+        let backend = tiddy::desktop::backend();
+        println!("backend={backend:?}");
+        if backend == tiddy::desktop::Backend::RustyFiles {
+            match tiddy::desktop::rustyfiles::plan(&games) {
+                Ok(planned) => {
+                    println!("display={:?}", planned.display);
+                    println!("{}", planned.summary());
+                    let cells = planned.layout.cells(&planned.display.key, &planned.display.mode);
+                    for icon in &planned.icons {
+                        let to = cells.iter().find(|(key, _)| *key == icon.key).map(|(_, cell)| cell);
+                        println!("{:?}\t{}\tat {:?}\tto {:?}\t{}", icon.group, icon.name, icon.cell, to, icon.key);
+                    }
+                }
+                Err(error) => println!("{error}"),
+            }
+            return Ok(());
+        }
         let Some(desktop) = tiddy::desktop::view::Desktop::open() else {
             println!("The desktop could not be reached.");
             return Ok(());

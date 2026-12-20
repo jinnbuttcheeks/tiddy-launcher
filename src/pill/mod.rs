@@ -118,6 +118,10 @@ fn display_rect(display: [f32; 2]) -> Rect {
     Rect::from_min_size(Pos2::ZERO, Vec2::new(display[0], display[1]))
 }
 
+/// How long a first press of Tidy or Put back on RustyFiles' desktop waits
+/// for the second, in seconds.
+const DESKTOP_CONFIRM_SECONDS: f64 = 5.0;
+
 /// What a row of the Desktop tab does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DesktopAction {
@@ -456,6 +460,13 @@ pub struct PillApp {
     settings_focus: DesktopAction,
     /// What the Desktop tab says about the icons, or why it cannot tidy.
     desktop_summary: String,
+    /// Which desktop the Desktop tab works on, as last looked at.
+    desktop_backend: desktop::Backend,
+    /// A Tidy or Put back waiting for its second press, and when it was
+    /// first pressed.
+    desktop_confirm: Option<(DesktopAction, f64)>,
+    /// A tidy-up of RustyFiles' desktop under way on another thread.
+    desktop_job: Option<Receiver<Result<String, String>>>,
     /// Whether Tiddy is registered to start at sign-in, as last checked.
     starts_at_sign_in: bool,
     /// A check of that registration in progress.
@@ -604,6 +615,9 @@ impl PillApp {
             shown_hidden: Vec::new(),
             settings_focus: DesktopAction::Look,
             desktop_summary: String::new(),
+            desktop_backend: desktop::Backend::Explorer,
+            desktop_confirm: None,
+            desktop_job: None,
             starts_at_sign_in: false,
             autostart_check: None,
             optimize: OptimizeState::default(),
@@ -1873,11 +1887,13 @@ impl PillApp {
             title,
             on: None,
             value: Some(value.into()),
+            disabled: false,
         };
         let switch = |title: &'static str, on: bool| DesktopRow {
             title,
             on: Some(on),
             value: None,
+            disabled: false,
         };
         let hover = HOVER_CHOICES
             .iter()
@@ -1964,6 +1980,7 @@ impl PillApp {
                         title: action.title(),
                         on: None,
                         value: Some(crate::peek::keys::describe(&chord, problem).into()),
+                        disabled: false,
                     },
                 ));
             }
@@ -1973,6 +1990,7 @@ impl PillApp {
                     title: "   Peek panel size",
                     on: None,
                     value: Some(self.settings.peek_size.title().into()),
+                    disabled: false,
                 },
             ));
         }
@@ -1981,21 +1999,25 @@ impl PillApp {
 
     /// The rows of the Desktop tab, in order.
     fn desktop_rows(&self) -> Vec<(DesktopAction, DesktopRow)> {
+        let backend = &self.desktop_backend;
+        let unsupported = matches!(backend, desktop::Backend::Unsupported(_));
         let mut rows = vec![(
             DesktopAction::Tidy,
             DesktopRow {
                 title: "Tidy desktop now",
                 on: None,
                 value: None,
+                disabled: unsupported,
             },
         )];
-        if desktop::has_record(&self.data_dir) {
+        if desktop::can_put_back(backend, &self.data_dir) {
             rows.push((
                 DesktopAction::PutBack,
                 DesktopRow {
                     title: "Put icons back",
                     on: None,
                     value: None,
+                    disabled: false,
                 },
             ));
         }
@@ -2005,6 +2027,10 @@ impl PillApp {
                 title: "Keep tidy",
                 on: Some(self.settings.keep_tidy),
                 value: None,
+                // Keeping tidy reacts to new icons by itself; anywhere but
+                // on Explorer's desktop that would mean restarting a shell
+                // nobody asked to restart.
+                disabled: *backend != desktop::Backend::Explorer,
             },
         ));
         rows.push((
@@ -2013,6 +2039,7 @@ impl PillApp {
                 title: "Hide taskbar",
                 on: Some(self.settings.hide_taskbar),
                 value: None,
+                disabled: false,
             },
         ));
         rows
@@ -2040,13 +2067,48 @@ impl PillApp {
             let _ = tx.send(autostart::method().is_some());
         });
         self.autostart_check = Some(rx);
-        self.desktop_summary = match desktop::view::Desktop::open() {
-            Some(view) => match desktop::plan(&view, &self.game_index()) {
-                Ok(planned) => planned.summary(),
-                Err(error) => error,
-            },
-            None => "The desktop could not be reached.".to_owned(),
-        };
+        self.desktop_backend = desktop::backend();
+        self.desktop_confirm = None;
+        self.desktop_summary = desktop::summary(&self.desktop_backend, &self.game_index());
+    }
+
+    /// Tidy and Put back on RustyFiles' desktop restart it, so each asks
+    /// for a second press within a few seconds. True when this press is
+    /// the second.
+    fn desktop_confirmed(&mut self, action: DesktopAction, now: f64) -> bool {
+        if let Some((asked, at)) = self.desktop_confirm.take()
+            && asked == action
+            && now - at < DESKTOP_CONFIRM_SECONDS
+        {
+            return true;
+        }
+        self.desktop_confirm = Some((action, now));
+        self.say(
+            "Press again: RustyFiles' desktop restarts for a moment.",
+            now,
+        );
+        false
+    }
+
+    /// Tidies or puts back RustyFiles' desktop on another thread, since it
+    /// waits for the desktop to restart.
+    fn start_desktop_job(&mut self, action: DesktopAction, now: f64) {
+        if self.desktop_job.is_some() {
+            return self.say("Tidy is still working on the desktop.", now);
+        }
+        let (tx, rx) = channel();
+        let data_dir = self.data_dir.clone();
+        let games = self.game_index();
+        std::thread::spawn(move || {
+            let result = if action == DesktopAction::PutBack {
+                desktop::put_back_rustyfiles(&data_dir)
+            } else {
+                desktop::tidy_rustyfiles(&data_dir, &games)
+            };
+            let _ = tx.send(result);
+        });
+        self.desktop_job = Some(rx);
+        self.say("Tidying the desktop", now);
     }
 
     fn save_settings(&self) {
@@ -2055,6 +2117,28 @@ impl PillApp {
 
     /// Carries out a row of the Desktop tab.
     fn run_desktop(&mut self, action: DesktopAction, now: f64) {
+        let tidying = matches!(
+            action,
+            DesktopAction::Tidy | DesktopAction::PutBack | DesktopAction::KeepTidy
+        );
+        if tidying && action != DesktopAction::KeepTidy {
+            match self.desktop_backend.clone() {
+                desktop::Backend::Explorer => {}
+                desktop::Backend::RustyFiles => {
+                    if self.desktop_confirmed(action, now) {
+                        self.start_desktop_job(action, now);
+                    }
+                    return;
+                }
+                desktop::Backend::Unsupported(reason) => return self.say(reason, now),
+            }
+        }
+        if action == DesktopAction::KeepTidy && self.desktop_backend != desktop::Backend::Explorer {
+            return self.say(
+                "Keep tidy works only on Explorer's desktop: elsewhere it would restart the desktop by itself.",
+                now,
+            );
+        }
         match action {
             DesktopAction::Tidy => match desktop::tidy(&self.data_dir, &self.game_index()) {
                 Ok(summary) => {
@@ -4154,6 +4238,20 @@ impl eframe::App for PillApp {
         {
             self.starts_at_sign_in = answer;
             self.autostart_check = None;
+        }
+        if let Some(result) = self
+            .desktop_job
+            .as_ref()
+            .and_then(|job| job.try_recv().ok())
+        {
+            self.desktop_job = None;
+            match result {
+                Ok(text) => {
+                    self.say(text, now);
+                    self.refresh_desktop_summary();
+                }
+                Err(error) => self.complain(error, now),
+            }
         }
         self.take_optimize_news(now);
         if let Some(message) = self.peek.take_message() {

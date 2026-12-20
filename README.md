@@ -233,6 +233,22 @@ is wrong, focus the game in **Library** and press `F4` (right stick click
 on a controller) to step through the other covers found for it, or
 `Shift+F4` to choose a picture file of your own.
 
+## Tidying the desktop
+
+**Desktop** arranges the icons into groups: games and apps from the left,
+links, folders and the rest from the right, with the middle kept clear.
+**Put icons back** returns them to where they were.
+
+When RustyFiles is the Windows shell instead of Explorer, Tidy arranges the
+desktop RustyFiles draws. RustyFiles reads its icon layout only when its
+desktop starts, so Tidy writes the new layout and restarts RustyFiles'
+desktop for a moment; the taskbar and the desktop disappear briefly and come
+back arranged. Tidy and Put back each ask for a second press, the previous
+layout is backed up in Tiddy's own folder first (the newest ten are kept),
+and nothing happens while a full-screen game is in front. Keep tidy stays
+off with RustyFiles, since it would restart the desktop by itself. Other
+shells' desktops are not supported yet.
+
 ## Power
 
 The Power button sits at the foot of the rail on the left. It opens a

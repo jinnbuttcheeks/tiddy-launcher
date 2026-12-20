@@ -5,6 +5,7 @@
 
 pub mod group;
 pub mod layout;
+pub mod rustyfiles;
 pub mod view;
 
 use std::path::Path;
@@ -241,6 +242,164 @@ pub fn desktop_folders() -> Vec<std::path::PathBuf> {
     folders
 }
 
+// ----- which desktop ----------------------------------------------------------
+
+/// The desktop Tidy works on. Each shell draws its own desktop and keeps
+/// its icon positions its own way, so each needs its own way in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Backend {
+    /// Explorer's desktop, through its folder view.
+    Explorer,
+    /// RustyFiles' desktop, through its layout file and a restart of its
+    /// desktop (see [`rustyfiles`]).
+    RustyFiles,
+    /// A desktop Tidy cannot arrange yet, with the line that says so.
+    Unsupported(String),
+}
+
+/// Chooses the backend. `layout_version` is `None` when RustyFiles' layout
+/// file is missing, and `Some(None)` when it has no readable version.
+/// `shell` names the program that draws the desktop, when it is known.
+pub fn choose(
+    explorer_view: bool,
+    rustyfiles_host: bool,
+    layout_version: Option<Option<u64>>,
+    shell: Option<&str>,
+) -> Backend {
+    if explorer_view {
+        return Backend::Explorer;
+    }
+    if rustyfiles_host {
+        return match layout_version {
+            None => Backend::Unsupported(
+                "RustyFiles' desktop layout was not found, so Tidy cannot arrange it yet.".into(),
+            ),
+            Some(version) => match rustyfiles::version_refusal(version) {
+                None => Backend::RustyFiles,
+                Some(refusal) => Backend::Unsupported(refusal),
+            },
+        };
+    }
+    Backend::Unsupported(match shell {
+        Some(name) => format!("Tidy does not support the desktop {name} draws yet."),
+        None => "The desktop could not be reached.".into(),
+    })
+}
+
+/// The programs behind the shell window and the taskbar.
+fn shell_programs() -> Vec<std::path::PathBuf> {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    crate::as_user::shell_processes()
+        .into_iter()
+        .filter_map(|id| {
+            // SAFETY: the handle is owned by `Owned` and closed.
+            let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) }.ok()?;
+            let process = crate::as_user::Owned(process);
+            rustyfiles::program_of(process.0)
+        })
+        .collect()
+}
+
+/// The name to give the shell drawing the desktop: the first of its
+/// programs that is not part of Windows, by file name without extension.
+pub fn shell_name(programs: &[std::path::PathBuf], windows_folder: &str) -> Option<String> {
+    let windows_folder = windows_folder.to_lowercase();
+    programs
+        .iter()
+        .filter(|program| {
+            !program
+                .to_string_lossy()
+                .to_lowercase()
+                .starts_with(&windows_folder)
+        })
+        .find_map(|program| program.file_stem())
+        .map(|stem| stem.to_string_lossy().into_owned())
+}
+
+/// Whether Explorer runs the shell: owns the shell window or the taskbar.
+pub fn shell_is_explorer() -> bool {
+    shell_programs().iter().any(|program| {
+        program
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+    })
+}
+
+/// Looks at the PC and chooses the backend. Reads, changes nothing.
+pub fn backend() -> Backend {
+    if view::Desktop::open().is_some() {
+        return Backend::Explorer;
+    }
+    let host = rustyfiles::host_running();
+    let version = if host {
+        rustyfiles::layout_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| {
+                serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|value| value.get("version").and_then(serde_json::Value::as_u64))
+            })
+    } else {
+        None
+    };
+    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let name = shell_name(&shell_programs(), &windows);
+    choose(false, host, version, name.as_deref())
+}
+
+/// The line the Desktop tab shows under its rows for `backend`.
+pub fn summary(backend: &Backend, games: &group::GameIndex) -> String {
+    match backend {
+        Backend::Explorer => match view::Desktop::open() {
+            Some(view) => match plan(&view, games) {
+                Ok(planned) => planned.summary(),
+                Err(error) => error,
+            },
+            None => "The desktop could not be reached.".to_owned(),
+        },
+        Backend::RustyFiles => match rustyfiles::plan(games) {
+            Ok(planned) => format!(
+                "{}. Tidy restarts RustyFiles' desktop for a moment.",
+                planned.summary()
+            ),
+            Err(error) => error,
+        },
+        Backend::Unsupported(reason) => reason.clone(),
+    }
+}
+
+/// Whether there is a layout to put back on this backend.
+pub fn can_put_back(backend: &Backend, data_dir: &Path) -> bool {
+    match backend {
+        Backend::Explorer => has_record(data_dir),
+        Backend::RustyFiles => rustyfiles::newest_backup_in(data_dir).is_some(),
+        Backend::Unsupported(_) => false,
+    }
+}
+
+/// The line said after RustyFiles' desktop was changed.
+fn applied_line(applied: rustyfiles::Applied, done: &str) -> String {
+    match applied {
+        rustyfiles::Applied::Done => done.to_owned(),
+        rustyfiles::Applied::DoneAfterStartingGuard => {
+            format!("{done}. RustyFiles' desktop did not come back by itself, so Tidy started it.")
+        }
+    }
+}
+
+/// Tidies RustyFiles' desktop. Takes several seconds; call it off the
+/// interface's thread.
+pub fn tidy_rustyfiles(data_dir: &Path, games: &group::GameIndex) -> Result<String, String> {
+    let planned = rustyfiles::plan(games)?;
+    rustyfiles::apply_planned(&planned, data_dir)
+        .map(|applied| applied_line(applied, "Desktop tidied"))
+}
+
+/// Puts RustyFiles' desktop back as it was before the last tidy-up.
+pub fn put_back_rustyfiles(data_dir: &Path) -> Result<String, String> {
+    rustyfiles::put_back(data_dir).map(|applied| applied_line(applied, "Icons put back"))
+}
+
 /// True while "Keep tidy" is on.
 static KEEP_TIDY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static KEEP_TIDY_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -328,6 +487,11 @@ pub fn set_keep_tidy(on: bool, data_dir: std::path::PathBuf, settings: crate::se
             }
             if !folder_changed {
                 // The doorbell rang for something else.
+                continue;
+            }
+            if !shell_is_explorer() {
+                // Only Explorer's desktop is kept tidy: another shell's
+                // would have to be restarted for it. Nothing is read.
                 continue;
             }
             let now = folder_listing(&folders);
@@ -503,5 +667,37 @@ mod tests {
         assert_eq!(grid.pixel((1, 1)), (2035, 110));
         let none = GridPixels::fit((1920, 0, 5760, 2160), (100, 100), None);
         assert_eq!(none.origin, (1920, 0));
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn explorer_comes_first_then_rustyfiles_then_a_plain_line() {
+        assert_eq!(choose(true, true, Some(Some(1)), None), Backend::Explorer);
+        assert_eq!(choose(false, true, Some(Some(1)), None), Backend::RustyFiles);
+        let unsupported = |backend: Backend| match backend {
+            Backend::Unsupported(line) => line,
+            other => panic!("{other:?}"),
+        };
+        assert!(unsupported(choose(false, true, Some(Some(2)), None)).contains("version 2"));
+        assert!(unsupported(choose(false, true, Some(None), None)).contains("no version"));
+        assert!(unsupported(choose(false, true, None, None)).contains("not found"));
+        assert!(unsupported(choose(false, false, None, Some("othershell"))).contains("othershell"));
+        assert!(unsupported(choose(false, false, Some(Some(1)), None)).contains("could not be reached"));
+    }
+
+    #[test]
+    fn the_shell_is_named_after_its_own_program_not_windows() {
+        let programs = [
+            PathBuf::from(r"C:\Windows\SystemApps\ShellAppRuntime.exe"),
+            PathBuf::from(r"C:\Program Files\RustyFiles\rustyfiles.exe"),
+        ];
+        assert_eq!(shell_name(&programs, r"C:\WINDOWS").as_deref(), Some("rustyfiles"));
+        assert_eq!(shell_name(&programs[..1], r"C:\Windows"), None);
+        assert_eq!(shell_name(&[], r"C:\Windows"), None);
     }
 }

@@ -203,7 +203,7 @@ impl IconView for Desktop {
 }
 
 /// Works out what an icon is from its path.
-fn describe(key: &str, name: String) -> IconInfo {
+pub(crate) fn describe(key: &str, name: String) -> IconInfo {
     let path = Path::new(key);
     // Shell items such as the Recycle Bin have names starting "::" and are
     // not files.

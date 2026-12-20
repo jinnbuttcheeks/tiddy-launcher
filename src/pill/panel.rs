@@ -960,6 +960,9 @@ pub struct DesktopRow {
     /// For a choice among several, the one chosen. Shown in place of On
     /// and Off.
     pub value: Option<std::borrow::Cow<'static, str>>,
+    /// The row cannot be used here; it is drawn quieter, and the line under
+    /// the rows says why.
+    pub disabled: bool,
 }
 
 /// The Desktop tab: tidy-up and the taskbar switch.
@@ -1006,7 +1009,11 @@ pub fn desktop(
             frame.c(lerp_color(frame.theme.raised, frame.theme.selected, f)),
         );
         row_edge(painter, frame, rect, f);
-        let ink = frame.c(lerp_color(frame.theme.mid, frame.theme.ink, f));
+        let ink = if row.disabled {
+            frame.c(frame.theme.low)
+        } else {
+            frame.c(lerp_color(frame.theme.mid, frame.theme.ink, f))
+        };
         w::text(
             painter,
             Pos2::new(rect.left() + 20.0, rect.center().y),
@@ -1021,7 +1028,7 @@ pub fn desktop(
             .or(row.on.map(|on| if on { "On" } else { "Off" }));
         if let Some(value) = value {
             // A switch that is off is quieter than one that is on.
-            let lit = row.on != Some(false);
+            let lit = row.on != Some(false) && !row.disabled;
             w::text(
                 painter,
                 Pos2::new(rect.right() - 20.0, rect.center().y),
