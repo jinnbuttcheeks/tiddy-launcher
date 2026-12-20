@@ -8,6 +8,7 @@ pub mod glass;
 pub mod ghost;
 pub mod hit;
 pub mod panel;
+pub mod peek_screen;
 pub mod shell;
 pub mod state;
 
@@ -112,6 +113,10 @@ enum DesktopAction {
     HideOverGames,
     /// Settings: Tiddy's icon in the notification area.
     TrayIcon,
+    /// Settings: Tiddy Peek on or off.
+    Peek,
+    /// Settings: one of Peek's shortcuts.
+    PeekKey(crate::peek::keys::Action),
     /// Settings: one of the readings, shown or not.
     ShowGpuTemp,
     ShowCpuTemp,
@@ -376,6 +381,8 @@ pub struct PillApp {
     optimize: OptimizeState,
     /// Results arriving from a scan or a change running on another thread.
     optimize_news: Option<Receiver<OptimizeNews>>,
+    /// Tiddy Peek's screen, and its thread while Peek is on.
+    peek: peek_screen::PeekUi,
 
     /// Input queued by the control test hook.
     control_events: Vec<egui::Event>,
@@ -497,12 +504,40 @@ impl PillApp {
             autostart_check: None,
             optimize: OptimizeState::default(),
             optimize_news: None,
+            peek: peek_screen::PeekUi::default(),
             control_events: Vec::new(),
             control_modifiers: false,
             snapshots: channel(),
         };
         app.place_tray_icon();
+        let mut app = app;
+        if app.settings.peek {
+            app.start_peek(&cc.egui_ctx);
+        }
         app
+    }
+
+    /// Starts Tiddy Peek's thread and puts its screen on the rail. Nothing
+    /// of Peek runs until this is called.
+    fn start_peek(&mut self, ctx: &egui::Context) -> bool {
+        let Some(own) = self.win.as_ref().map(Win::raw) else {
+            return false;
+        };
+        let started =
+            self.peek
+                .start(ctx, own, &self.data_dir, &self.settings, &self.content.all_games);
+        self.browse.peek = started;
+        started
+    }
+
+    /// Stops Tiddy Peek: every window it moved is put back, its shortcuts
+    /// are let go and its thread ends.
+    fn stop_peek(&mut self, ctx: &egui::Context) {
+        self.peek.stop();
+        self.browse.peek = false;
+        if self.browse.screen == Screen::Peek {
+            self.go(Screen::Settings, ctx);
+        }
     }
 
     /// Adds the icon to the notification area or takes it away, as the
@@ -615,6 +650,7 @@ impl PillApp {
             self.home.zone = Zone::Apps;
         }
         self.update_results();
+        self.peek.games_changed(&self.content.all_games);
     }
 
     /// Looks for covers for the games that have none, on a background
@@ -818,6 +854,7 @@ impl PillApp {
             return;
         }
         self.shell.close();
+        self.peek.release_preview();
         self.moving_pin = false;
         self.pin_drag = None;
         self.opened_by_hover = false;
@@ -1358,7 +1395,7 @@ impl PillApp {
         let choice = |title: &'static str, value: &'static str| DesktopRow {
             title,
             on: None,
-            value: Some(value),
+            value: Some(value.into()),
         };
         let switch = |title: &'static str, on: bool| DesktopRow {
             title,
@@ -1434,6 +1471,25 @@ impl PillApp {
                 DesktopAction::SteamAdmin,
                 switch("Steam as administrator", self.settings.steam_as_admin),
             ));
+        }
+        rows.push((DesktopAction::Peek, switch("Tiddy Peek", self.settings.peek)));
+        if self.settings.peek {
+            let status = self.peek.status();
+            for (action, chord) in peek_screen::chords(&self.settings) {
+                let problem = status
+                    .keys
+                    .iter()
+                    .find(|(other, shown, _)| *other == action && *shown == chord)
+                    .and_then(|(_, _, problem)| problem.as_ref());
+                rows.push((
+                    DesktopAction::PeekKey(action),
+                    DesktopRow {
+                        title: action.title(),
+                        on: None,
+                        value: Some(crate::peek::keys::describe(&chord, problem).into()),
+                    },
+                ));
+            }
         }
         rows
     }
@@ -1649,6 +1705,29 @@ impl PillApp {
                         self.complain(error, now);
                     }
                 }
+            }
+            DesktopAction::Peek => {
+                let on = !self.settings.peek;
+                self.settings.peek = on;
+                self.save_settings();
+                let ctx = self.win.as_ref().map(|win| win.context().clone());
+                match ctx {
+                    Some(ctx) if on => {
+                        if self.start_peek(&ctx) {
+                            self.say("Tiddy Peek is on: it has its own screen on the rail", now);
+                        } else {
+                            self.complain("Tiddy Peek could not start".to_owned(), now);
+                        }
+                    }
+                    Some(ctx) => self.stop_peek(&ctx),
+                    None => {}
+                }
+            }
+            DesktopAction::PeekKey(action) => {
+                let chord = peek_screen::chord_mut(&mut self.settings, action);
+                *chord = crate::peek::keys::next_choice(action, chord);
+                self.save_settings();
+                self.peek.keys_changed(&self.settings);
             }
             DesktopAction::HideTaskbar => {
                 if self.settings.hide_taskbar {
@@ -1916,6 +1995,14 @@ impl PillApp {
                     _ => {}
                 }
             }
+            Screen::Peek => {
+                let front = self.win.as_ref().map_or(0, Win::previous_foreground);
+                match self.peek.act(nav, &self.data_dir, front) {
+                    peek_screen::After::Nothing => {}
+                    peek_screen::After::Say(text) => self.say(text, now),
+                    peek_screen::After::Close => self.close(true),
+                }
+            }
             Screen::Desktop | Screen::Settings => {
                 let rows = self.list_rows();
                 let at = self.desktop_focus_index();
@@ -1972,6 +2059,13 @@ impl PillApp {
         if screen == Screen::Optimize && self.browse.screen != Screen::Optimize {
             self.optimize.confirming = None;
             self.refresh_optimize(ctx);
+        }
+        if screen == Screen::Peek && self.browse.screen != Screen::Peek {
+            let front = self.win.as_ref().map_or(0, Win::previous_foreground);
+            self.peek.refresh(front, &self.content.all_games);
+        }
+        if screen != Screen::Peek {
+            self.peek.release_preview();
         }
         if screen != self.browse.screen {
             self.springs.reset(widgets::key("tab-fade", 0), 0.0);
@@ -2149,8 +2243,13 @@ impl PillApp {
             }
             erase = i.key_pressed(Key::Backspace);
             for event in &i.events {
-                if let egui::Event::Text(text) = event {
-                    typed.push_str(text);
+                match event {
+                    egui::Event::Text(text) => typed.push_str(text),
+                    // A pasted address goes into Peek's field.
+                    egui::Event::Paste(text) if self.browse.screen == Screen::Peek => {
+                        typed.push_str(text);
+                    }
+                    _ => {}
                 }
             }
         });
@@ -2186,6 +2285,15 @@ impl PillApp {
             }
             self.result_focus = 0;
             self.update_results();
+        }
+        // While Peek's field is open, typing goes into it and only Enter
+        // and Esc act.
+        if self.browse.screen == Screen::Peek
+            && !self.browse.power_open()
+            && self.peek.editing.is_some()
+        {
+            self.peek.type_text(&typed, erase);
+            actions.retain(|nav| matches!(nav, Nav::Accept | Nav::Back | Nav::Next | Nav::Prev));
         }
         for action in actions {
             self.pad_last = false;
@@ -2309,6 +2417,7 @@ impl PillApp {
                 Screen::Library => self.browse.library.focus = index,
                 Screen::Apps => self.browse.apps.focus = index,
                 Screen::Optimize => self.optimize.focus_on(index),
+                Screen::Peek => self.peek.focus_on(index),
                 Screen::Desktop | Screen::Settings => {
                     if let Some((action, _)) = self.list_rows().get(index) {
                         self.set_list_focus(*action);
@@ -2502,6 +2611,13 @@ impl PillApp {
             Screen::Optimize if self.optimize.confirming.is_some() => confirm,
             Screen::Optimize => vec![key("A", "Enter", "Tick or choose"), close],
             Screen::Settings => vec![key("A", "Enter", "Change"), close],
+            Screen::Peek => self
+                .peek
+                .hints()
+                .into_iter()
+                .filter(|(on_pad, _, _)| !(pad && on_pad.is_empty()))
+                .map(|(on_pad, on_keys, does)| key(on_pad, on_keys, does))
+                .collect(),
             Screen::Desktop => vec![key("A", "Enter", "Choose"), close],
         };
         let hint = parts.join("   \u{b7}   ");
@@ -2795,6 +2911,19 @@ impl PillApp {
                 &mut self.springs,
                 &mut self.hits,
             ),
+            Screen::Peek => {
+                // The live picture shows only once the panel and the screen
+                // have settled, and never under the Power menu.
+                let live = progress >= 0.999
+                    && tab_fade >= 0.99
+                    && self.shell.phase() == Phase::Open
+                    && !self.browse.power_open();
+                let own = self.win.as_ref().map_or(0, Win::raw);
+                self.peek.draw(&frame, own, scale, live, &mut self.springs, &mut self.hits);
+            }
+        }
+        if self.browse.screen != Screen::Peek {
+            self.peek.release_preview();
         }
         let (note, is_message) = self.note(now);
         shell::rail(
@@ -2804,6 +2933,7 @@ impl PillApp {
             alpha,
             self.browse.screen,
             self.browse.power_open(),
+            self.browse.peek,
             &mut self.hits,
         );
         // The footer runs under the screen's own area: beside the rail, and
@@ -2904,10 +3034,11 @@ impl PillApp {
                     "Add an app".to_owned()
                 })
             }
+            Screen::Peek => Some(format!("{:?}", self.peek.focused())),
             Screen::Desktop | Screen::Settings => {
                 self.list_rows()
                     .get(self.desktop_focus_index())
-                    .map(|(_, row)| match (row.value, row.on) {
+                    .map(|(_, row)| match (row.value.as_deref(), row.on) {
                         (Some(value), _) => format!("{} ({value})", row.title),
                         (None, Some(on)) => {
                             format!("{} ({})", row.title, if on { "on" } else { "off" })
@@ -3042,6 +3173,82 @@ impl PillApp {
                             _ => None,
                         };
                     }
+                    // Tiddy Peek: `reference on|off` (in memory only, like
+                    // `look`), `reference add <address> [name]` (to every
+                    // game's list), `reference open <n>` (the nth row of
+                    // the Peek screen), `reference quick|pin|interact` (as
+                    // if the shortcut were pressed) and `reference corner|
+                    // size|opacity` (the focused reference's pin).
+                    "reference" => {
+                        let (what, more) = rest.split_once(' ').unwrap_or((rest, ""));
+                        match what {
+                            "on" => {
+                                self.settings.peek = true;
+                                if !self.start_peek(ctx) {
+                                    self.say("Tiddy Peek could not start", ctx.input(|i| i.time));
+                                }
+                            }
+                            "off" => {
+                                self.settings.peek = false;
+                                self.stop_peek(ctx);
+                            }
+                            "add" => {
+                                let (address, name) =
+                                    more.split_once(' ').unwrap_or((more, ""));
+                                let added = crate::peek::store::validate_address(address)
+                                    .and_then(|address| {
+                                        let name =
+                                            crate::peek::store::tidy_name(name, &address);
+                                        self.peek.references.add(
+                                            &crate::peek::store::Scope::Global,
+                                            &name,
+                                            &address,
+                                        )
+                                    });
+                                if added.is_ok() {
+                                    let _ = crate::peek::store::save(
+                                        &self.data_dir,
+                                        &self.peek.references,
+                                    );
+                                    self.peek.send(crate::peek::service::Command::References(
+                                        self.peek.references.clone(),
+                                    ));
+                                }
+                            }
+                            "open" => {
+                                let index: usize = more.trim().parse().unwrap_or(0);
+                                self.peek.focus_on(index);
+                                if let Some(peek_screen::Item::Reference(id)) = self.peek.focused() {
+                                    self.peek.send(crate::peek::service::Command::Open {
+                                        id,
+                                        return_to: crate::peek::window::foreground(),
+                                    });
+                                }
+                            }
+                            "quick" | "pin" | "interact" => {
+                                use crate::peek::keys::Action;
+                                let action = match what {
+                                    "quick" => Action::Quick,
+                                    "pin" => Action::Pin,
+                                    _ => Action::Interact,
+                                };
+                                self.peek
+                                    .send(crate::peek::service::Command::Shortcut(action));
+                            }
+                            "corner" | "size" | "opacity" => {
+                                let row = match what {
+                                    "corner" => 0,
+                                    "size" => 1,
+                                    _ => 2,
+                                };
+                                self.peek.focus_on(peek_screen::PANE_ITEM + row);
+                                let front = self.win.as_ref().map_or(0, Win::previous_foreground);
+                                let _ = self.peek.act(Nav::Accept, &self.data_dir, front);
+                                self.peek.pane = None;
+                            }
+                            _ => {}
+                        }
+                    }
                     "pad" => {
                         let nav = match rest {
                             "Left" => Some(Nav::Left),
@@ -3132,6 +3339,7 @@ impl PillApp {
             self.pin_drag.is_some(),
             pinned.join(", "),
         );
+        let state = format!("{state}{}", self.peek.report());
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("state.txt"), state);
         ctx.request_repaint_after(Duration::from_millis(100));
@@ -3203,6 +3411,9 @@ impl eframe::App for PillApp {
             self.autostart_check = None;
         }
         self.take_optimize_news(now);
+        if let Some(message) = self.peek.take_message() {
+            self.say(message, now);
+        }
         self.follow_pointer();
         self.take_tray_commands(&ctx, now);
         self.handle_input(&ctx, window, now);

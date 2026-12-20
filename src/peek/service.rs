@@ -123,8 +123,12 @@ pub enum Command {
         game: Option<String>,
         return_to: isize,
     },
-    /// Brings the reference in front to interact with it, or puts it back.
-    Interact { return_to: isize },
+    /// Brings reference `id` (or the open one, or the default for the game
+    /// in front) in front to interact with it, or puts it back.
+    Interact { id: Option<u64>, return_to: isize },
+    /// As if one of Peek's shortcuts had been pressed, for the control test
+    /// hook.
+    Shortcut(Action),
     /// A reference's panel placement changed; a pinned panel showing it
     /// moves.
     Placement { id: u64, placement: Placement },
@@ -361,7 +365,16 @@ impl State {
                 game,
                 return_to,
             } => self.toggle(mode, id, game.as_deref(), return_to),
-            Command::Interact { return_to } => self.interact(return_to),
+            Command::Interact { id, return_to } => {
+                if self.interaction.is_none()
+                    && let Some(id) = id
+                    && !self.ensure_open(id, return_to)
+                {
+                    return self.publish();
+                }
+                self.interact(return_to);
+            }
+            Command::Shortcut(action) => self.shortcut(action),
             Command::Placement { id, placement } => {
                 self.references.set_placement(id, placement);
                 if self.mode == Mode::Pinned && self.shown == Some(id) {

@@ -478,6 +478,70 @@ impl Drop for ViewPanel {
     }
 }
 
+/// The live picture of the reference on Tiddy's own Peek screen: a
+/// thumbnail Windows composes into Tiddy's window, over what egui draws
+/// there. Let go as soon as the screen is left or the panel closes.
+pub struct Preview {
+    thumbnail: isize,
+    source: isize,
+    shown: Option<(Rect, Rect)>,
+}
+
+impl Preview {
+    /// Registers `source` to be shown in `own`. Nothing is shown until
+    /// `place`.
+    pub fn new(own: isize, source: isize) -> Option<Self> {
+        // SAFETY: both handles are checked by Windows; the thumbnail is
+        // unregistered in Drop.
+        let thumbnail =
+            unsafe { DwmRegisterThumbnail(window::handle(own), window::handle(source)) }.ok()?;
+        Some(Preview {
+            thumbnail,
+            source,
+            shown: None,
+        })
+    }
+
+    /// The window shown.
+    pub fn source(&self) -> isize {
+        self.source
+    }
+
+    /// Shows the page area `page` of the source in `destination`, in
+    /// pixels of Tiddy's window. Does nothing when both are unchanged.
+    pub fn place(&mut self, destination: Rect, page: Rect) {
+        if self.shown == Some((destination, page)) {
+            return;
+        }
+        self.shown = Some((destination, page));
+        let properties = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION
+                | DWM_TNP_RECTSOURCE
+                | DWM_TNP_OPACITY
+                | DWM_TNP_VISIBLE
+                | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: destination.win32(),
+            rcSource: fit_source(page, destination.width(), destination.height()).win32(),
+            opacity: 255,
+            fVisible: true.into(),
+            fSourceClientAreaOnly: false.into(),
+        };
+        // SAFETY: a registered thumbnail with complete properties.
+        unsafe {
+            let _ = DwmUpdateThumbnailProperties(self.thumbnail, &properties);
+        }
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        // SAFETY: registered in `new` and let go once.
+        unsafe {
+            let _ = DwmUnregisterThumbnail(self.thumbnail);
+        }
+    }
+}
+
 /// How thick the gold frame is, in points.
 pub const FRAME_POINTS: f32 = 3.0;
 

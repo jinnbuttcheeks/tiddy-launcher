@@ -14,8 +14,9 @@ use crate::ui::screens::Screen;
 use crate::ui::theme::{Theme, radius, size, type_size};
 use crate::ui::widgets::{self as w, Springs, Weight};
 
-/// The screens the rail shows at its top: the ones used every day.
-const PRIMARY: [Screen; 3] = [Screen::Home, Screen::Library, Screen::Apps];
+/// The screens the rail shows at its top: the ones used every day. Peek is
+/// shown only while it is on.
+const PRIMARY: [Screen; 4] = [Screen::Home, Screen::Library, Screen::Apps, Screen::Peek];
 /// The ones at its foot: set up once, then seldom opened. The Power button
 /// sits below them, at the very foot.
 const UTILITY: [Screen; 3] = [Screen::Desktop, Screen::Optimize, Screen::Settings];
@@ -25,6 +26,7 @@ fn icon_of(screen: Screen) -> Icon {
         Screen::Home => Icon::Home,
         Screen::Library => Icon::Library,
         Screen::Apps => Icon::Apps,
+        Screen::Peek => Icon::Peek,
         Screen::Desktop => Icon::Desktop,
         Screen::Optimize => Icon::Optimize,
         Screen::Settings => Icon::Settings,
@@ -156,6 +158,7 @@ pub fn rail(
     alpha: f32,
     current: Screen,
     power_open: bool,
+    peek: bool,
     hits: &mut Vec<Hit>,
 ) {
     let c = |colour: Color32| colour.gamma_multiply(alpha);
@@ -183,7 +186,8 @@ pub fn rail(
     let at = |y: f32| Rect::from_center_size(Pos2::new(x, y), Vec2::splat(size::RAIL_ICON));
     let tab =
         |screen: Screen| Target::Tab(Screen::ALL.iter().position(|s| *s == screen).unwrap_or(0));
-    for (index, screen) in PRIMARY.into_iter().enumerate() {
+    let primary = PRIMARY.into_iter().filter(|screen| peek || *screen != Screen::Peek);
+    for (index, screen) in primary.enumerate() {
         let rect = at(top + 12.0 + size::RAIL_ICON / 2.0 + index as f32 * RAIL_STEP);
         button(icon_of(screen), rect, screen == current, tab(screen));
     }

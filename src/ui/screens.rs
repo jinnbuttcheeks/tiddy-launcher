@@ -10,6 +10,8 @@ pub enum Screen {
     Home,
     Library,
     Apps,
+    /// Tiddy Peek's web references. On the rail only while Peek is on.
+    Peek,
     /// Desktop tidy-up and the taskbar switch.
     Desktop,
     /// The boot-time trimmer: what starts with Windows, and what is off.
@@ -19,10 +21,11 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub const ALL: [Screen; 6] = [
+    pub const ALL: [Screen; 7] = [
         Screen::Home,
         Screen::Library,
         Screen::Apps,
+        Screen::Peek,
         Screen::Desktop,
         Screen::Optimize,
         Screen::Settings,
@@ -34,6 +37,7 @@ impl Screen {
             Screen::Home => "Home",
             Screen::Library => "Library",
             Screen::Apps => "Apps",
+            Screen::Peek => "Peek",
             Screen::Desktop => "Desktop",
             Screen::Optimize => "Optimize",
             Screen::Settings => "Settings",
@@ -44,14 +48,27 @@ impl Screen {
         Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
     }
 
-    /// The screen to the right, wrapping round to Home.
+    /// The screen to the right, wrapping round to Home. Peek is passed
+    /// over: whether it is shown depends on its setting, which `Browse`
+    /// knows.
     pub fn next(self) -> Screen {
-        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+        let next = Self::ALL[(self.index() + 1) % Self::ALL.len()];
+        if next == Screen::Peek {
+            next.next()
+        } else {
+            next
+        }
     }
 
-    /// The screen to the left, wrapping round to the last.
+    /// The screen to the left, wrapping round to the last. Peek is passed
+    /// over, as by `next`.
     pub fn previous(self) -> Screen {
-        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+        let previous = Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()];
+        if previous == Screen::Peek {
+            previous.previous()
+        } else {
+            previous
+        }
     }
 
     /// The first screen.
@@ -269,6 +286,9 @@ pub struct Browse {
     pub apps: GridState,
     /// The Power menu over the screen, while it is open.
     pub power: Option<PowerState>,
+    /// True while Tiddy Peek is on, which puts its screen on the rail and
+    /// among the screens the bumpers go through.
+    pub peek: bool,
 }
 
 impl Default for Browse {
@@ -278,6 +298,7 @@ impl Default for Browse {
             library: GridState::default(),
             apps: GridState::default(),
             power: None,
+            peek: false,
         }
     }
 }
@@ -319,6 +340,11 @@ impl Browse {
             });
         }
         match (forward, self.screen) {
+            // Peek sits between Apps and Desktop while it is on.
+            (true, Screen::Apps) if self.peek => Bumper::Go(Screen::Peek),
+            (false, Screen::Desktop) if self.peek => Bumper::Go(Screen::Peek),
+            (true, Screen::Peek) => Bumper::Go(Screen::Desktop),
+            (false, Screen::Peek) => Bumper::Go(Screen::Apps),
             (true, screen) if screen == Screen::last() => Bumper::OpenPower,
             (false, screen) if screen == Screen::first() => Bumper::OpenPower,
             (true, screen) => Bumper::Go(screen.next()),
@@ -374,6 +400,20 @@ mod tests {
         browse.open_power();
         assert_eq!(browse.bumper(true), Bumper::Go(Screen::Home));
         assert_eq!(browse.bumper(false), Bumper::Go(Screen::Settings));
+    }
+
+    #[test]
+    fn the_bumpers_stop_at_peek_only_while_it_is_on() {
+        let mut browse = Browse::default();
+        browse.go(Screen::Apps);
+        assert_eq!(browse.bumper(true), Bumper::Go(Screen::Desktop));
+        browse.peek = true;
+        assert_eq!(browse.bumper(true), Bumper::Go(Screen::Peek));
+        browse.go(Screen::Peek);
+        assert_eq!(browse.bumper(true), Bumper::Go(Screen::Desktop));
+        assert_eq!(browse.bumper(false), Bumper::Go(Screen::Apps));
+        browse.go(Screen::Desktop);
+        assert_eq!(browse.bumper(false), Bumper::Go(Screen::Peek));
     }
 
     #[test]

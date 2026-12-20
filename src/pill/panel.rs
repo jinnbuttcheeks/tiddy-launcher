@@ -117,7 +117,7 @@ pub fn content_area(panel: Rect) -> Rect {
     )
 }
 
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+pub(super) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     // Colours are stored with alpha already multiplied in, so mixing the
@@ -282,11 +282,11 @@ fn focus_frame(painter: &Painter, frame: &Frame<'_>, rect: Rect, strength: f32) 
 }
 
 /// Corner radius of a row in a list.
-const ROW_RADIUS: f32 = crate::ui::theme::radius::ROW;
+pub(super) const ROW_RADIUS: f32 = crate::ui::theme::radius::ROW;
 
 /// The thin outline, in the accent, of the row in focus. `strength` is how
 /// far the focus has arrived, 0 to 1.
-fn row_edge(painter: &Painter, frame: &Frame<'_>, rect: Rect, strength: f32) {
+pub(super) fn row_edge(painter: &Painter, frame: &Frame<'_>, rect: Rect, strength: f32) {
     if strength > 0.01 {
         painter.rect_stroke(
             rect,
@@ -924,7 +924,7 @@ pub struct DesktopRow {
     pub on: Option<bool>,
     /// For a choice among several, the one chosen. Shown in place of On
     /// and Off.
-    pub value: Option<&'static str>,
+    pub value: Option<std::borrow::Cow<'static, str>>,
 }
 
 /// The Desktop tab: tidy-up and the taskbar switch.
@@ -937,9 +937,15 @@ pub fn desktop(
     hits: &mut Vec<Hit>,
 ) {
     let painter = frame.ui.painter();
-    // One column while the rows fit down the screen; two when they do not.
-    let step = 54.0;
-    let fit = (((frame.area.height() - 34.0) / step).floor() as usize).max(1);
+    // One column while the rows fit down the screen; two when they do not,
+    // closer together when even two columns would run off the screen.
+    let room = frame.area.height() - 34.0;
+    let mut step = 54.0;
+    let mut fit = ((room / step).floor() as usize).max(1);
+    if rows.len() > fit * 2 {
+        fit = rows.len().div_ceil(2);
+        step = room / fit as f32;
+    }
     let two = rows.len() > fit;
     let size = Vec2::new(
         if two { (frame.area.width() - 12.0) / 2.0 } else { 480.0 },
@@ -974,7 +980,10 @@ pub fn desktop(
             w::font(16.0, Weight::Semibold),
             ink,
         );
-        let value = row.value.or(row.on.map(|on| if on { "On" } else { "Off" }));
+        let value = row
+            .value
+            .as_deref()
+            .or(row.on.map(|on| if on { "On" } else { "Off" }));
         if let Some(value) = value {
             // A switch that is off is quieter than one that is on.
             let lit = row.on != Some(false);

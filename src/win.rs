@@ -244,6 +244,12 @@ impl Win {
         }
     }
 
+    /// The window that was in front before the panel took the keyboard, or
+    /// 0 if none has been seen.
+    pub fn previous_foreground(&self) -> isize {
+        self.shared.previous.load(Ordering::Relaxed)
+    }
+
     /// Takes the keyboard for the panel. Returns false if Windows refused.
     pub fn take_focus(&self) -> bool {
         self.note_foreground();

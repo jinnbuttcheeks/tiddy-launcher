@@ -14,6 +14,8 @@ pub enum Icon {
     Power,
     Search,
     Play,
+    /// Tiddy Peek: a globe, for web references.
+    Peek,
 }
 
 /// Points along an arc of a circle, angles in degrees clockwise from the
@@ -107,6 +109,16 @@ pub fn draw(painter: &Painter, icon: Icon, centre: Pos2, size: f32, colour: Colo
                 colour,
                 Stroke::NONE,
             ));
+        }
+        Icon::Peek => {
+            // The outline, one meridian as an ellipse, and the equator.
+            circle(12.0, 12.0, 8.0);
+            let meridian: Vec<(f32, f32)> = arc((0.0, 0.0), 1.0, 0.0, 360.0)
+                .into_iter()
+                .map(|(x, y)| (12.0 + x * 3.6, 12.0 + y * 8.0))
+                .collect();
+            closed(&meridian);
+            line(&[(4.0, 12.0), (20.0, 12.0)]);
         }
     }
 }
