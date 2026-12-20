@@ -162,7 +162,28 @@ impl Program {
             |name| name.to_string_lossy().into_owned(),
         )
     }
+
+    /// The program's file name followed by its arguments, cut short past
+    /// [`SHOWN_LIMIT`] characters, for the line that asks the owner to
+    /// confirm. The arguments are shown because they may come from a
+    /// shortcut, which any program can rewrite.
+    pub fn shown(&self) -> String {
+        let mut shown = self.name();
+        for argument in &self.args {
+            shown.push(' ');
+            shown.push_str(&crate::as_user::quote(argument));
+        }
+        if shown.chars().count() > SHOWN_LIMIT {
+            shown = shown.chars().take(SHOWN_LIMIT - 1).collect();
+            shown.push('\u{2026}');
+        }
+        shown
+    }
 }
+
+/// The most characters of a program and its arguments shown when the
+/// owner is asked to confirm.
+pub const SHOWN_LIMIT: usize = 60;
 
 /// Why an item cannot be started as administrator.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -841,6 +862,23 @@ mod tests {
             ..program
         };
         assert_eq!(runas_request(&none).parameters, "");
+    }
+
+    #[test]
+    fn the_owner_is_shown_the_program_and_its_arguments() {
+        let program = Program {
+            exe: PathBuf::from(GAME),
+            args: vec!["-w".into(), "My Save".into()],
+            folder: PathBuf::from(r"C:\Games\Foo"),
+        };
+        assert_eq!(program.shown(), "foo.exe -w \"My Save\"");
+        let long = Program {
+            args: vec!["x".repeat(100)],
+            ..program
+        };
+        let shown = long.shown();
+        assert_eq!(shown.chars().count(), SHOWN_LIMIT);
+        assert!(shown.starts_with("foo.exe x") && shown.ends_with('\u{2026}'));
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub mod peek_screen;
 pub mod shell;
 pub mod state;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
@@ -34,7 +35,7 @@ use crate::ui::search;
 use crate::ui::widgets::{self, Springs, Weight};
 use crate::ui::{fonts, grid};
 use crate::win::Win;
-use crate::{autostart, desktop, hotkeys, launch, library, store, taskbar, trimmer, usage};
+use crate::{admin, autostart, desktop, hotkeys, launch, library, store, taskbar, trimmer, usage};
 use hit::{Hit, Target};
 use panel::{DesktopRow, Found, Frame, HomeFocus, INK, MUTED, Zone};
 use state::{Phase, Shell};
@@ -287,6 +288,24 @@ fn tray_click(open: bool, since_focus_close: Option<f64>) -> Option<bool> {
     }
 }
 
+/// A game or an app in the lists.
+#[derive(Debug, Clone, Copy)]
+enum ItemRef<'a> {
+    Game(&'a Game),
+    App(&'a App),
+}
+
+/// The focused item and the program behind it, for starting it with
+/// administrator rights.
+struct FocusedProgram {
+    /// Names the item and the place it is shown in.
+    key: String,
+    id: String,
+    name: String,
+    game: bool,
+    plan: Result<admin::Program, admin::Unavailable>,
+}
+
 /// Application state for the pill and its panel.
 pub struct PillApp {
     launch: PillLaunch,
@@ -342,8 +361,21 @@ pub struct PillApp {
     /// A pin on Home the pointer is dragging.
     pin_drag: Option<shell::PinDrag>,
     pad_input: Option<Receiver<Nav>>,
-    /// Sends into `pad_input`, for the control test hook.
-    pad_test: Option<Sender<Nav>>,
+    /// Controller steps from the control test hook, kept apart from the
+    /// controller's own so they are known to come from the hook.
+    control_navs: Vec<Nav>,
+    /// True for a frame whose keys include some from the control test hook.
+    hook_frame: bool,
+    /// Where the press being carried out came from.
+    input_source: admin::InputSource,
+    /// The first of the two presses that start something as administrator.
+    admin_confirm: admin::Confirm,
+    /// The line asking for the second press, while it shows.
+    admin_prompt: Option<String>,
+    /// The games and apps that start with administrator rights, by id.
+    admin_marks: HashSet<String>,
+    /// A new set of those, being worked out on another thread.
+    admin_marks_news: Option<Receiver<HashSet<String>>>,
     frames: u64,
 
     content: Content,
@@ -463,15 +495,14 @@ impl PillApp {
             win.remove_system_frame();
             win.keep_surface_black();
         }
-        let (mut pad_input, mut pad_test) = (None, None);
+        let mut pad_input = None;
         if let Some(win) = &win {
             // The exit hotkey closes Tiddy; the home hotkey and the
             // controller chord ask the pill to open or close.
             let _ = hotkeys::spawn(win.clone(), &settings.home_hotkey, &settings.exit_hotkey);
             let (tx, rx) = channel();
-            pad::spawn(win.clone(), tx.clone(), settings.chord_hold_ms);
+            pad::spawn(win.clone(), tx, settings.chord_hold_ms);
             pad_input = Some(rx);
-            pad_test = launch.control.is_some().then_some(tx);
             fullscreen::set_hide_over_games(settings.hide_over_games);
             fullscreen::watch(win.clone());
         }
@@ -528,7 +559,13 @@ impl PillApp {
             moving_pin: false,
             pin_drag: None,
             pad_input,
-            pad_test,
+            control_navs: Vec::new(),
+            hook_frame: false,
+            input_source: admin::InputSource::Hook,
+            admin_confirm: admin::Confirm::default(),
+            admin_prompt: None,
+            admin_marks: HashSet::new(),
+            admin_marks_news: None,
             frames: 0,
             content: Content::default(),
             loaded: false,
@@ -729,6 +766,7 @@ impl PillApp {
         }
         self.update_results();
         self.peek.games_changed(&self.content.all_games);
+        self.refresh_admin_marks();
     }
 
     /// Looks for covers for the games that have none, on a background
@@ -1044,6 +1082,8 @@ impl PillApp {
         }
         self.shell.close();
         self.put_page_away();
+        self.admin_confirm.cancel();
+        self.drop_admin_prompt();
         self.moving_pin = false;
         self.pin_drag = None;
         self.opened_by_hover = false;
@@ -1098,6 +1138,7 @@ impl PillApp {
             if let Err(error) = launch::allow(&exe) {
                 return self.complain(error, now);
             }
+            self.refresh_admin_marks();
         }
         match launch::game(game, &self.data_dir) {
             Ok(_) => self.close(false),
@@ -1117,6 +1158,253 @@ impl PillApp {
             Ok(()) => self.close(false),
             Err(error) => self.complain(error, now),
         }
+    }
+
+    // ----- administrator rights -------------------------------------------
+
+    /// The focused game or app on Home, the Library or Apps, with a key
+    /// naming it and the place it is shown in.
+    fn focused_item(&self) -> Option<(String, ItemRef<'_>)> {
+        let c = &self.content;
+        let searching = self.browse.screen == Screen::Home && !self.query.is_empty();
+        let item = match self.browse.screen {
+            Screen::Home if searching => match *self.results.get(self.result_focus)? {
+                Found::Game(i) => ItemRef::Game(c.all_games.get(i)?),
+                Found::App(i) => ItemRef::App(c.all_apps.get(i)?),
+            },
+            Screen::Home => match self.home.zone {
+                Zone::Games => ItemRef::Game(c.games.get(self.home.game)?),
+                Zone::Apps => ItemRef::App(c.apps.get(self.home.app)?),
+            },
+            Screen::Library => match screens::library_item(
+                &self.shown_games,
+                &self.shown_hidden,
+                self.browse.library.focus,
+            )? {
+                LibraryItem::Game(game) => ItemRef::Game(game),
+                _ => return None,
+            },
+            Screen::Apps => ItemRef::App(c.all_apps.get(self.browse.apps.focus)?),
+            _ => return None,
+        };
+        let id = match item {
+            ItemRef::Game(game) => &game.id,
+            ItemRef::App(app) => &app.id,
+        };
+        Some((format!("{:?}:{searching}:{id}", self.browse.screen), item))
+    }
+
+    /// The focused item and the program behind it.
+    fn focused_program(&self) -> Option<FocusedProgram> {
+        let (key, item) = self.focused_item()?;
+        Some(match item {
+            ItemRef::Game(game) => FocusedProgram {
+                key,
+                id: game.id.clone(),
+                name: game.name.clone(),
+                game: true,
+                plan: admin::plan_game(game),
+            },
+            ItemRef::App(app) => FocusedProgram {
+                key,
+                id: app.id.clone(),
+                name: app.name.clone(),
+                game: false,
+                plan: admin::plan_app(app),
+            },
+        })
+    }
+
+    /// Run as administrator, once: the first press asks, and a second on
+    /// the same item within a few seconds starts it with administrator
+    /// rights. Nothing is remembered.
+    fn admin_once(&mut self, now: f64) {
+        let Some(focused) = self.focused_program() else {
+            return;
+        };
+        let program = match focused.plan {
+            Ok(program) => program,
+            Err(why) => {
+                self.admin_confirm.cancel();
+                return self.say(why.reason(&focused.name), now);
+            }
+        };
+        let press = self.admin_confirm.press(
+            &focused.key,
+            admin::Intent::RunOnce,
+            &program.exe,
+            now,
+            self.input_source,
+            trimmer::windows::is_elevated(),
+        );
+        match press {
+            admin::Press::Armed => self.ask_again(
+                format!("Press again to run {} as administrator", program.shown()),
+                now,
+            ),
+            admin::Press::Refused => self.refuse_admin(now),
+            admin::Press::Confirmed => {
+                self.drop_admin_prompt();
+                match admin::start(&program) {
+                    Ok(_) => {
+                        if focused.game {
+                            let unix = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |since| since.as_secs());
+                            usage::record_game(&self.data_dir, &focused.id, unix);
+                        } else {
+                            usage::record_app(&self.data_dir, &focused.id);
+                        }
+                        self.close(false);
+                    }
+                    Err(error) => self.complain(error, now),
+                }
+            }
+        }
+    }
+
+    /// Always run as administrator: puts the focused item's program on the
+    /// list of programs that start with administrator rights, after two
+    /// presses, or takes it off at once. The list is under Program Files,
+    /// so only Tiddy running as administrator can change it.
+    fn admin_always(&mut self, now: f64) {
+        let Some(focused) = self.focused_program() else {
+            return;
+        };
+        let program = match focused.plan {
+            Ok(program) => program,
+            Err(why) => {
+                self.admin_confirm.cancel();
+                return self.say(why.reason(&focused.name), now);
+            }
+        };
+        let elevated = trimmer::windows::is_elevated();
+        if !elevated {
+            self.admin_confirm.cancel();
+            return self.complain(
+                "Only Tiddy running as administrator can change this: turn on Run as administrator in Settings."
+                    .to_owned(),
+                now,
+            );
+        }
+        if launch::is_always_admin(&program.exe) {
+            self.admin_confirm.cancel();
+            match launch::disallow(&program.exe) {
+                Ok(()) => self.say(
+                    format!("{} will start with your ordinary rights again", focused.name),
+                    now,
+                ),
+                Err(error) => self.complain(format!("The list could not be changed: {error}"), now),
+            }
+            return self.refresh_admin_marks();
+        }
+        let press = self.admin_confirm.press(
+            &focused.key,
+            admin::Intent::Always,
+            &program.exe,
+            now,
+            self.input_source,
+            elevated,
+        );
+        match press {
+            admin::Press::Armed => self.ask_again(
+                format!("Press again to always run {} as administrator", program.name()),
+                now,
+            ),
+            admin::Press::Refused => self.refuse_admin(now),
+            admin::Press::Confirmed => {
+                self.drop_admin_prompt();
+                match launch::allow(&program.exe) {
+                    Ok(()) => self.say(
+                        format!("{} will always start as administrator", focused.name),
+                        now,
+                    ),
+                    Err(error) => {
+                        self.complain(format!("The list could not be changed: {error}"), now);
+                    }
+                }
+                self.refresh_admin_marks();
+            }
+        }
+    }
+
+    /// Shows the line asking for the second press, for as long as the
+    /// first one waits.
+    fn ask_again(&mut self, text: String, now: f64) {
+        self.toast = Some((text.clone(), now + admin::CONFIRM_SECONDS));
+        self.admin_prompt = Some(text);
+    }
+
+    /// Takes away the line asking for the second press, if it shows.
+    fn drop_admin_prompt(&mut self) {
+        if let Some(prompt) = self.admin_prompt.take()
+            && self.toast.as_ref().is_some_and(|(text, _)| *text == prompt)
+        {
+            self.toast = None;
+        }
+    }
+
+    fn refuse_admin(&mut self, now: f64) {
+        self.drop_admin_prompt();
+        self.complain(
+            "Starting something as administrator takes a press of a real key or button.".to_owned(),
+            now,
+        );
+    }
+
+    /// Once a frame: lets a waiting first press go when the focus moves or
+    /// its time is up, shows what Windows said about a request that
+    /// finished, and takes in a new set of items marked as starting with
+    /// administrator rights.
+    fn follow_admin(&mut self, now: f64) {
+        if self.admin_confirm.is_armed() {
+            let focused = self.focused_item().map(|(key, _)| key);
+            if self.admin_confirm.follow(focused.as_deref(), now) {
+                self.drop_admin_prompt();
+            }
+        }
+        for notice in admin::take_notices() {
+            self.complain(notice, now);
+        }
+        if let Some(marks) = self.admin_marks_news.as_ref().and_then(|news| news.try_recv().ok()) {
+            self.admin_marks = marks;
+            self.admin_marks_news = None;
+        }
+    }
+
+    /// Works out, on another thread, which games and apps start with
+    /// administrator rights, for the marks on them. Nothing is followed
+    /// while the list is empty.
+    fn refresh_admin_marks(&mut self) {
+        let list = launch::allowed_list();
+        if list.is_empty() {
+            self.admin_marks.clear();
+            self.admin_marks_news = None;
+            return;
+        }
+        let c = &self.content;
+        let games: Vec<Game> = c.all_games.iter().chain(&c.hidden_games).cloned().collect();
+        let apps: Vec<App> = c.all_apps.iter().chain(&c.hidden_apps).cloned().collect();
+        let (tx, rx) = channel();
+        crate::quiet::spawn("tiddy-admin-marks", move || {
+            crate::quiet::background_work();
+            let listed = |plan: Result<admin::Program, admin::Unavailable>| {
+                plan.is_ok_and(|program| launch::is_listed(&list, &program.exe))
+            };
+            let mut marks = HashSet::new();
+            for game in &games {
+                if listed(admin::plan_game(game)) {
+                    marks.insert(game.id.clone());
+                }
+            }
+            for app in &apps {
+                if listed(admin::plan_app(app)) {
+                    marks.insert(app.id.clone());
+                }
+            }
+            let _ = tx.send(marks);
+        });
+        self.admin_marks_news = Some(rx);
     }
 
     /// Recomputes the search results for the current query.
@@ -2109,6 +2397,16 @@ impl PillApp {
         if self.browse.power_open() {
             return self.act_in_power_menu(nav, now);
         }
+        if matches!(nav, Nav::Admin | Nav::AlwaysAdmin)
+            && matches!(self.browse.screen, Screen::Home | Screen::Library | Screen::Apps)
+        {
+            self.moving_pin = false;
+            return if nav == Nav::Admin {
+                self.admin_once(now)
+            } else {
+                self.admin_always(now)
+            };
+        }
         let directional = matches!(nav, Nav::Up | Nav::Down | Nav::Left | Nav::Right);
         if directional {
             // The keyboard or a controller is moving the focus: the lists
@@ -2316,11 +2614,18 @@ impl PillApp {
         if self.toggles.try_iter().count() % 2 == 1 {
             self.toggle(ctx);
         }
-        let pad: Vec<Nav> = self
+        // Each step carries where it came from: the controller, or the
+        // control test hook.
+        let mut pad: Vec<(Nav, admin::InputSource)> = self
             .pad_input
             .as_ref()
-            .map(|input| input.try_iter().collect())
+            .map(|input| input.try_iter().map(|nav| (nav, admin::InputSource::Pad)).collect())
             .unwrap_or_default();
+        pad.extend(
+            self.control_navs
+                .drain(..)
+                .map(|nav| (nav, admin::InputSource::Hook)),
+        );
 
         // Peek's page, shown through a hole in the panel, counts as the
         // panel: the pointer on it is on the panel.
@@ -2381,12 +2686,22 @@ impl PillApp {
             }
         }
 
-        for nav in pad {
+        for (nav, source) in pad {
             self.pad_last = true;
+            self.input_source = source;
             self.act(nav, ctx, now);
         }
+        self.input_source = if self.hook_frame {
+            admin::InputSource::Hook
+        } else {
+            admin::InputSource::Keyboard
+        };
         self.handle_keys(ctx, now);
+        self.input_source = admin::InputSource::Pointer;
         self.handle_pointer(ctx, window, now);
+        // Anything acted on outside this function is not known to come
+        // from the owner, so it is taken as the hook's.
+        self.input_source = admin::InputSource::Hook;
 
         // Clicking any other window takes the keyboard away, and that closes
         // the panel. It only counts once the panel has actually had it.
@@ -2431,14 +2746,22 @@ impl PillApp {
                     }
                 }
             }
+            // Ctrl+Enter runs the focused item as administrator once, and
+            // Ctrl+Delete has it always do so, or stop.
+            let ctrl = i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
+            let (enter, delete) = if ctrl {
+                (Nav::Admin, Nav::AlwaysAdmin)
+            } else {
+                (Nav::Accept, Nav::Menu)
+            };
             for (key, nav) in [
                 (Key::ArrowLeft, Nav::Left),
                 (Key::ArrowRight, Nav::Right),
                 (Key::ArrowUp, Nav::Up),
                 (Key::ArrowDown, Nav::Down),
-                (Key::Enter, Nav::Accept),
+                (Key::Enter, enter),
                 (Key::Escape, Nav::Back),
-                (Key::Delete, Nav::Menu),
+                (Key::Delete, delete),
                 (Key::F2, Nav::Hide),
                 (Key::F3, Nav::Move),
                 (Key::F4, Nav::Cover),
@@ -2805,6 +3128,7 @@ impl PillApp {
         let on_home = key("\u{2261}", "Del", "On Home");
         let hide = key("X", "F2", "Hide");
         let close = key("B", "Esc", "Close");
+        let as_admin = key("RT", "Ctrl+Enter", "As admin");
         let confirm = vec![key("A", "Enter", "Confirm"), key("B", "Esc", "Cancel")];
         if let Some(power) = &self.browse.power {
             let parts = if power.confirming.is_some() {
@@ -2815,9 +3139,11 @@ impl PillApp {
             return (parts.join("   \u{b7}   "), false);
         }
         let parts: Vec<String> = match self.browse.screen {
-            Screen::Home if !self.query.is_empty() => {
-                vec!["Enter  Open".to_owned(), "Esc  Clear".to_owned()]
-            }
+            Screen::Home if !self.query.is_empty() => vec![
+                "Enter  Open".to_owned(),
+                "Ctrl+Enter  As admin".to_owned(),
+                "Esc  Clear".to_owned(),
+            ],
             Screen::Home if self.pin_drag.is_some() => vec!["Drop to place the pin".to_owned()],
             Screen::Home if self.moving_pin => {
                 vec![key("D-pad", "Arrows", "Move"), key("A", "Enter", "Done")]
@@ -2825,13 +3151,14 @@ impl PillApp {
             Screen::Home if self.home.zone == Zone::Apps && self.home.app < self.movable_pins() => {
                 vec![
                     key("A", "Enter", "Open"),
+                    as_admin,
                     pin,
                     hide,
                     key("L3", "Alt+\u{2190}\u{2192}", "Move"),
                     close,
                 ]
             }
-            Screen::Home => vec![key("A", "Enter", "Open"), pin, hide, close],
+            Screen::Home => vec![key("A", "Enter", "Open"), as_admin, pin, hide, close],
             Screen::Library => {
                 let from_apps = matches!(
                     screens::library_item(
@@ -2848,13 +3175,20 @@ impl PillApp {
                     "F4  Cover   \u{b7}   Shift+F4  Own picture".to_owned()
                 };
                 if from_apps {
-                    vec![key("A", "Enter", "Play"), hide, key("L3", "F3", "To Apps"), cover]
+                    vec![
+                        key("A", "Enter", "Play"),
+                        as_admin,
+                        hide,
+                        key("L3", "F3", "To Apps"),
+                        cover,
+                    ]
                 } else {
-                    vec![key("A", "Enter", "Play"), pin, hide, cover]
+                    vec![key("A", "Enter", "Play"), as_admin, pin, hide, cover]
                 }
             }
             Screen::Apps => vec![
                 key("A", "Enter", "Open"),
+                as_admin,
                 on_home,
                 hide,
                 key("L3", "F3", "To Library"),
@@ -3107,6 +3441,7 @@ impl PillApp {
                     pad: self.pad_last,
                     moving: self.moving_pin,
                     drag: self.pin_drag,
+                    admin: &self.admin_marks,
                 },
                 &mut self.images,
                 &mut self.springs,
@@ -3117,6 +3452,7 @@ impl PillApp {
                 &self.shown_games,
                 &self.shown_hidden,
                 &self.content.game_pins,
+                &self.admin_marks,
                 self.settings.small_covers,
                 self.library_filter.title(),
                 &mut self.browse.library,
@@ -3128,6 +3464,7 @@ impl PillApp {
                 &frame,
                 &self.content.all_apps,
                 &self.content.hidden_apps,
+                &self.admin_marks,
                 &mut self.browse.apps,
                 &mut self.images,
                 &mut self.springs,
@@ -3601,11 +3938,14 @@ impl PillApp {
                             "Search" => Some(Nav::Search),
                             "Next" => Some(Nav::Next),
                             "Prev" => Some(Nav::Prev),
+                            "Admin" => Some(Nav::Admin),
+                            "AlwaysAdmin" => Some(Nav::AlwaysAdmin),
                             _ => None,
                         };
-                        if let (Some(nav), Some(tx)) = (nav, &self.pad_test) {
-                            let _ = tx.send(nav);
-                        }
+                        // Kept apart from the controller's own steps: what
+                        // the hook asks for is known to come from it.
+                        self.control_navs.extend(nav);
+                        ctx.request_repaint();
                     }
                     "snap" => {
                         let path = dir.join(rest);
@@ -3671,10 +4011,12 @@ impl PillApp {
         );
         let pinned: Vec<&str> = c.apps.iter().map(|app| app.name.as_str()).collect();
         let state = format!(
-            "{state}moving_pin={} | dragging={}\nhome_apps={}\n",
+            "{state}moving_pin={} | dragging={}\nhome_apps={}\nadmin_waiting={} | admin_marked={}\n",
             self.moving_pin,
             self.pin_drag.is_some(),
             pinned.join(", "),
+            self.admin_confirm.is_armed(),
+            self.admin_marks.len(),
         );
         let window = self.win.as_ref();
         let state = format!(
@@ -3756,6 +4098,9 @@ impl eframe::App for PillApp {
             raw_input.events.push(pressed);
             self.control_modifiers = true;
         }
+        // The keys of this frame cannot be told apart once they are mixed,
+        // so all of them count as the hook's.
+        self.hook_frame = !self.control_events.is_empty();
         raw_input.events.append(&mut self.control_events);
     }
 
@@ -3820,6 +4165,7 @@ impl eframe::App for PillApp {
         self.follow_pointer();
         self.take_tray_commands(&ctx, now);
         self.handle_input(&ctx, window, now);
+        self.follow_admin(now);
         self.place_window(&ctx);
 
         self.springs.set_response(self.settings.animation.response());

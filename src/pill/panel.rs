@@ -3,6 +3,7 @@
 //! Sizes are in points. The panel is small, so everything is laid out for a
 //! 760 by 600 window rather than scaled to the display.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use eframe::egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
@@ -361,6 +362,30 @@ fn pin_dot(painter: &Painter, frame: &Frame<'_>, rect: Rect, size: f32, inset: f
     );
 }
 
+/// A small "Admin" tag in the top-left corner of `rect`, marking a game or
+/// an app that starts with administrator rights. `text` is the size of its
+/// letters.
+pub(super) fn admin_tag(painter: &Painter, frame: &Frame<'_>, rect: Rect, inset: f32, text: f32) {
+    let galley = painter.layout_no_wrap(
+        "ADMIN".to_owned(),
+        w::font(text, Weight::Semibold),
+        frame.c(INK),
+    );
+    let pad = Vec2::new(text * 0.5, text * 0.2);
+    let tag = Rect::from_min_size(
+        rect.left_top() + Vec2::splat(inset),
+        galley.size() + pad * 2.0,
+    );
+    painter.rect_filled(tag, text * 0.4, frame.c(Color32::from_black_alpha(200)));
+    painter.rect_stroke(
+        tag,
+        text * 0.4,
+        Stroke::new(1.0, frame.c(INK).gamma_multiply(0.55)),
+        StrokeKind::Inside,
+    );
+    painter.galley(tag.min + pad, galley, frame.c(INK));
+}
+
 /// Up to two capital letters standing in for a missing cover.
 fn initials(name: &str) -> String {
     name.split_whitespace()
@@ -624,12 +649,14 @@ fn prepare_grid(
     (grid, scroll)
 }
 
-/// The Library tab: every game, hidden ones dimmed, and an Add tile.
+/// The Library tab: every game, hidden ones dimmed, and an Add tile. Games
+/// in `admin` start with administrator rights and are tagged so.
 pub fn library(
     frame: &Frame<'_>,
     games: &[Game],
     hidden: &[Game],
     pins: &[String],
+    admin: &HashSet<String>,
     small: bool,
     filter: &str,
     state: &mut GridState,
@@ -709,6 +736,9 @@ pub fn library(
                     // A filled dot in the corner marks a game kept on Home.
                     pin_dot(&painter, frame, rect, size::PIN_DOT, size::PIN_DOT_INSET);
                 }
+                if admin.contains(&game.id) {
+                    admin_tag(&painter, frame, rect, 6.0, 9.0);
+                }
                 (game.name.as_str(), game.missing.then_some("Not found"))
             }
             LibraryItem::Hidden(game) => {
@@ -733,11 +763,13 @@ pub fn library(
 }
 
 /// The Apps tab: every app, with the ones shown on Home marked, then the
-/// hidden ones dimmed, then a tile for adding one.
+/// hidden ones dimmed, then a tile for adding one. Apps in `admin` start
+/// with administrator rights and are tagged so.
 pub fn apps(
     frame: &Frame<'_>,
     apps: &[App],
     hidden: &[App],
+    admin: &HashSet<String>,
     state: &mut GridState,
     images: &mut Images,
     springs: &mut Springs,
@@ -797,6 +829,9 @@ pub fn apps(
                     size::PIN_DOT_SMALL,
                     size::PIN_DOT_SMALL_INSET,
                 );
+            }
+            if admin.contains(&app.id) {
+                admin_tag(&painter, frame, rect, 5.0, 8.0);
             }
             app.name.as_str()
         } else if let Some(app) = hidden.get(index - apps.len()) {

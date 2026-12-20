@@ -35,6 +35,11 @@ pub enum Nav {
     Prev,
     /// Right bumper: next section.
     Next,
+    /// Right trigger: start the focused item as administrator, once.
+    Admin,
+    /// Left trigger: always start the focused item as administrator, or
+    /// stop doing so.
+    AlwaysAdmin,
 }
 
 pub const DPAD_UP: u16 = 0x0001;
@@ -54,6 +59,26 @@ pub const X: u16 = 0x4000;
 /// Pressing the left stick in.
 pub const LEFT_STICK: u16 = 0x0040;
 pub const RIGHT_STICK: u16 = 0x0080;
+/// The left trigger pulled past halfway. XInput leaves this bit of the
+/// buttons unused; Tiddy sets it from the trigger's reading, so a pull acts
+/// once like a button press.
+pub const LEFT_TRIGGER: u16 = 0x0400;
+/// The right trigger pulled past halfway, like [`LEFT_TRIGGER`].
+pub const RIGHT_TRIGGER: u16 = 0x0800;
+/// How far a trigger must be pulled (out of 255) to count as pressed.
+const TRIGGER_THRESHOLD: u8 = 128;
+
+/// The trigger bits for the triggers' readings.
+pub fn trigger_buttons(left: u8, right: u8) -> u16 {
+    let mut buttons = 0;
+    if left >= TRIGGER_THRESHOLD {
+        buttons |= LEFT_TRIGGER;
+    }
+    if right >= TRIGGER_THRESHOLD {
+        buttons |= RIGHT_TRIGGER;
+    }
+    buttons
+}
 
 /// View + Menu together: the Home chord.
 pub const CHORD: u16 = VIEW | MENU;
@@ -172,6 +197,8 @@ pub fn map_buttons(previous: u16, now: u16) -> Vec<Nav> {
         (RIGHT_STICK, Nav::Cover),
         (LEFT_BUMPER, Nav::Prev),
         (RIGHT_BUMPER, Nav::Next),
+        (RIGHT_TRIGGER, Nav::Admin),
+        (LEFT_TRIGGER, Nav::AlwaysAdmin),
     ] {
         if pressed & bit != 0 {
             actions.push(nav);
@@ -261,7 +288,8 @@ pub fn read(index: u32) -> Reading {
     }
     Reading {
         connected: true,
-        buttons: state.Gamepad.wButtons.0,
+        buttons: (state.Gamepad.wButtons.0 & !(LEFT_TRIGGER | RIGHT_TRIGGER))
+            | trigger_buttons(state.Gamepad.bLeftTrigger, state.Gamepad.bRightTrigger),
         stick_x: state.Gamepad.sThumbLX,
         stick_y: state.Gamepad.sThumbLY,
     }
@@ -607,6 +635,22 @@ mod tests {
         assert_eq!(map_buttons(0, LEFT_BUMPER), [Nav::Prev]);
         assert_eq!(map_buttons(0, RIGHT_BUMPER), [Nav::Next]);
         assert_eq!(map_buttons(0, MENU), [Nav::Menu]);
+    }
+
+    #[test]
+    fn triggers_act_once_when_pulled_past_halfway() {
+        assert_eq!(trigger_buttons(0, 0), 0);
+        assert_eq!(trigger_buttons(127, 127), 0);
+        assert_eq!(trigger_buttons(128, 0), LEFT_TRIGGER);
+        assert_eq!(trigger_buttons(0, 255), RIGHT_TRIGGER);
+        assert_eq!(map_buttons(0, RIGHT_TRIGGER), [Nav::Admin]);
+        assert_eq!(map_buttons(0, LEFT_TRIGGER), [Nav::AlwaysAdmin]);
+        // Held, it does nothing more.
+        assert_eq!(map_buttons(RIGHT_TRIGGER, RIGHT_TRIGGER), []);
+        // The triggers are no part of the Home chord.
+        let mut chord = ChordTracker::new(1000);
+        chord.update(true, LEFT_TRIGGER | RIGHT_TRIGGER, 0);
+        assert!(!chord.update(true, LEFT_TRIGGER | RIGHT_TRIGGER, 5000));
     }
 
     #[test]

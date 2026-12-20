@@ -336,6 +336,8 @@ pub struct HomeView<'a> {
     pub moving: bool,
     /// A pin the pointer is dragging, if any.
     pub drag: Option<PinDrag>,
+    /// The ids of the games and apps that start with administrator rights.
+    pub admin: &'a std::collections::HashSet<String>,
 }
 
 /// A pinned app being dragged to a new place on Home.
@@ -431,13 +433,24 @@ pub fn home(
             );
             end = chip.left() - 12.0;
         }
-        let words = caps(
+        let mut words = caps(
             &painter,
             Pos2::new(end, row.center().y),
             Align2::RIGHT_CENTER,
             &meta(game, view.now),
             frame.c(theme.low),
         );
+        if view.admin.contains(&game.id) {
+            // The game starts with administrator rights.
+            let tag = caps(
+                &painter,
+                Pos2::new(words.left() - 12.0, row.center().y),
+                Align2::RIGHT_CENTER,
+                "Admin",
+                frame.c(view.accent),
+            );
+            words = words.union(tag);
+        }
         w::text_elided(
             &painter,
             Pos2::new(thumb.right() + 13.0, row.center().y),
@@ -491,6 +504,9 @@ pub fn home(
         if let Some(texture) = images.icon(frame.ui.ctx(), &app.shortcut, frame.icon_cache) {
             let icon = Rect::from_center_size(tile.center(), Vec2::splat(size::APP_ICON));
             w::image_fill(&painter, &texture, icon, 0.0, frame.c(tint));
+        }
+        if view.admin.contains(&app.id) {
+            panel::admin_tag(&painter, frame, tile, 1.0, 7.0);
         }
         hits.push(Hit {
             rect: tile,
@@ -648,15 +664,37 @@ fn game_pane(
     });
     y = button.bottom() + 30.0;
     let pinned = view.content.game_pins.contains(&game.id);
-    let keys: [(&str, &str); 3] = if view.pad {
-        [("On Home", if pinned { "Pinned  \u{2261}" } else { "Recent  \u{2261}" }), ("Hide", "X"), ("Library", "RB")]
+    let mut keys: Vec<(&str, &str)> = if view.pad {
+        vec![("On Home", if pinned { "Pinned  \u{2261}" } else { "Recent  \u{2261}" }), ("Hide", "X"), ("Library", "RB")]
     } else {
-        [("On Home", if pinned { "Pinned  Del" } else { "Recent  Del" }), ("Hide", "F2"), ("Library", "Tab")]
+        vec![("On Home", if pinned { "Pinned  Del" } else { "Recent  Del" }), ("Hide", "F2"), ("Library", "Tab")]
     };
+    let through_steam = matches!(
+        game.launch,
+        crate::model::LaunchSpec::SteamApp { .. } | crate::model::LaunchSpec::SteamShortcut { .. }
+    );
+    if through_steam {
+        // Steam starts its games with its own rights.
+        keys.push(("As administrator", "Through Steam"));
+    } else {
+        keys.extend(admin_keys(view.pad, view.admin.contains(&game.id)));
+    }
     for (name, value) in keys {
         fact(painter, left, right, y, name, value, theme, frame.alpha);
         y += 34.0;
     }
+}
+
+/// The pane's rows for starting the focused item as administrator: once,
+/// and always (`always` says whether it does now).
+fn admin_keys(pad: bool, always: bool) -> [(&'static str, &'static str); 2] {
+    let (once, toggle) = match (pad, always) {
+        (true, true) => ("RT", "On  LT"),
+        (true, false) => ("RT", "Off  LT"),
+        (false, true) => ("Ctrl+Enter", "On  Ctrl+Del"),
+        (false, false) => ("Ctrl+Enter", "Off  Ctrl+Del"),
+    };
+    [("Run as administrator", once), ("Always as administrator", toggle)]
 }
 
 /// The focused app: its icon, its name, the button that opens it.
@@ -713,6 +751,11 @@ fn app_pane(
             "Alt+\u{2190} \u{2192}"
         };
         keys.insert(1, ("Move", keys_to_move));
+    }
+    if app.shortcut.to_string_lossy().to_lowercase().starts_with("shell:") {
+        keys.push(("As administrator", "Not for Store apps"));
+    } else if app.id != crate::content::FILES_ID {
+        keys.extend(admin_keys(view.pad, view.admin.contains(&app.id)));
     }
     for (name, value) in keys {
         fact(painter, left, right, y, name, value, theme, frame.alpha);

@@ -391,14 +391,24 @@ pub fn is_always_admin(exe: &Path) -> bool {
 /// The program behind `target`, if the owner allowed it to start with
 /// administrator rights. The list is read first, so nothing is followed
 /// while it is empty.
+///
+/// While Tiddy has those rights the program starts with no prompt from
+/// Windows, every time, so a shortcut's arguments and working folder are
+/// not used then: any program can rewrite a shortcut, and the list names
+/// only the program. It starts on its own, in its own folder.
 fn always_admin(target: &Path) -> Option<crate::admin::Program> {
     let list = allowed_list();
     if list.is_empty() {
         return None;
     }
-    crate::admin::plan_path(target)
+    let mut program = crate::admin::plan_path(target)
         .ok()
-        .filter(|program| is_listed(&list, &program.exe))
+        .filter(|program| is_listed(&list, &program.exe))?;
+    if crate::trimmer::windows::is_elevated() && program.exe != target {
+        program.args.clear();
+        program.folder = program.exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    }
+    Some(program)
 }
 
 /// The program `game` would start with administrator rights, if the owner
