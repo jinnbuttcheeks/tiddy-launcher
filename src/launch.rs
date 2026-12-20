@@ -536,7 +536,7 @@ pub fn keep_steam_admin() {
         return;
     };
     STEAM_AS_ADMIN.store(true, std::sync::atomic::Ordering::Relaxed);
-    std::thread::spawn(move || {
+    crate::quiet::spawn("tiddy-steam-admin", move || {
         let start = |program: &Path| {
             let _ = std::process::Command::new(program).arg("-silent").spawn();
         };

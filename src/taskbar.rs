@@ -185,7 +185,7 @@ fn start_guards() {
         .into_iter()
         .filter_map(display_of)
         .collect();
-    std::thread::spawn(move || {
+    crate::quiet::spawn("tiddy-taskbar-guards", move || {
         // SAFETY: the class and every window are created and used on this
         // thread only, with static strings and a procedure that lives for the
         // whole program.
@@ -309,9 +309,10 @@ pub fn hide(auto_hide_before: bool) {
     // Windows also shows the taskbar again by itself now and then, so keep
     // checking for as long as it is meant to be hidden.
     if !WATCHING.swap(true, Ordering::Relaxed) {
-        std::thread::spawn(|| {
+        crate::quiet::spawn("tiddy-taskbar-watch", || {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
+                crate::quiet::count(crate::quiet::Source::TaskbarCheck);
                 if HIDDEN.load(Ordering::Relaxed) && is_visible() {
                     set_bars_visible(false);
                 }

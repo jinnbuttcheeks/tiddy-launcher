@@ -116,7 +116,7 @@ pub fn wanted(monitors: &[Monitor], current: Monitor, pointer: (i32, i32)) -> Op
 /// Starts the thread that shows the bars and watches the pointer. A
 /// display to move the pill to is sent on `moves`.
 pub fn start(win: Win, current: Current, moves: Sender<Monitor>) {
-    std::thread::spawn(move || {
+    crate::quiet::spawn("tiddy-ghost", move || {
         // SAFETY: the class structure is fully set up, its strings are
         // static, and the brush lives as long as the process.
         unsafe {
@@ -134,6 +134,7 @@ pub fn start(win: Win, current: Current, moves: Sender<Monitor>) {
         let mut bars: Vec<Bar> = Vec::new();
         let mut displays_at: Option<std::time::Instant> = None;
         loop {
+            crate::quiet::count(crate::quiet::Source::GhostTick);
             // The bars are this thread's windows, so it answers for them.
             // SAFETY: the message structure is a local that Windows fills.
             unsafe {

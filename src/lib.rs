@@ -19,6 +19,7 @@ pub mod pad;
 pub mod peek;
 pub mod pill;
 pub mod power;
+pub mod quiet;
 pub mod rtss;
 pub mod settings;
 pub mod setup;

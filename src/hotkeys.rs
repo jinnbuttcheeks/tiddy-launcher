@@ -131,7 +131,7 @@ fn key_name(key: u32) -> Option<String> {
 pub fn spawn(win: Win, home: &str, exit: &str) -> Receiver<String> {
     let (failed, failures) = channel();
     let wanted = [(HOME_ID, home.to_owned()), (EXIT_ID, exit.to_owned())];
-    std::thread::spawn(move || {
+    crate::quiet::spawn("tiddy-hotkeys", move || {
         for (id, text) in &wanted {
             let registered = parse(text).is_some_and(|(modifiers, key)| {
                 // SAFETY: registering against the calling thread's queue needs

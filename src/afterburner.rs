@@ -201,8 +201,9 @@ pub type Line = std::sync::Arc<std::sync::Mutex<Option<String>>>;
 pub fn watch(changed: impl Fn() + Send + 'static) -> Line {
     let line = Line::default();
     let shared = line.clone();
-    std::thread::spawn(move || {
+    crate::quiet::spawn("tiddy-readings", move || {
         loop {
+            crate::quiet::count(crate::quiet::Source::ReadingsRead);
             let now = read()
                 .filter(Stats::in_game)
                 .map(|stats| {

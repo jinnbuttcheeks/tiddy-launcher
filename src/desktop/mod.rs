@@ -254,12 +254,13 @@ pub fn set_keep_tidy(on: bool, data_dir: std::path::PathBuf, settings: crate::se
     if !on || KEEP_TIDY_STARTED.swap(true, Ordering::Relaxed) {
         return;
     }
-    std::thread::spawn(move || {
+    crate::quiet::spawn("tiddy-keep-tidy", move || {
         let folders = desktop_folders();
         let mut known = folder_listing(&folders);
         let mut was_on = true;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(3));
+            crate::quiet::count(crate::quiet::Source::TidyCheck);
             if !KEEP_TIDY.load(Ordering::Relaxed) {
                 // Switched off: nothing is read from disk.
                 was_on = false;

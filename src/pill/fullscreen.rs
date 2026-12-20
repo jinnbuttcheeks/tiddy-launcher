@@ -207,8 +207,9 @@ pub fn read(own: isize) -> Foreground {
 /// because a hidden window may not be given frames to draw. It also keeps
 /// track of the window in front, so the keyboard can be handed back to it.
 pub fn watch(win: crate::win::Win) {
-    std::thread::spawn(move || {
+    crate::quiet::spawn("tiddy-foreground", move || {
         loop {
+            crate::quiet::count(crate::quiet::Source::ForegroundCheck);
             win.note_foreground();
             // An open panel is Tiddy in front, which never counts.
             let foreground = read(win.raw());

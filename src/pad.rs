@@ -281,7 +281,7 @@ const POLL_NONE: Duration = Duration::from_millis(RECHECK_EMPTY_MS / 4);
 /// Starts the polling thread. Navigation goes to `navigation` while the
 /// launcher is in front; the Home chord brings it to the front from anywhere.
 pub fn spawn(win: Win, navigation: Sender<Nav>, hold_ms: u64) {
-    std::thread::spawn(move || {
+    crate::quiet::spawn("tiddy-pad", move || {
         let started = Instant::now();
         let mut pads: Vec<PadState> = (0..4).map(|_| PadState::new(hold_ms)).collect();
         let mut connected = [false; 4];
@@ -289,6 +289,7 @@ pub fn spawn(win: Win, navigation: Sender<Nav>, hold_ms: u64) {
         // slow checks of empty slots never land together.
         let mut check_empty_at = [0, 1, 2, 3].map(|slot| slot * RECHECK_EMPTY_MS / 4);
         loop {
+            crate::quiet::count(crate::quiet::Source::PadPoll);
             let now_ms = started.elapsed().as_millis() as u64;
             let in_front = win.is_in_front();
             let mut woke = false;

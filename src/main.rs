@@ -324,6 +324,8 @@ fn main() -> eframe::Result {
     let (display, _scale) = tiddy::win::primary_display();
     let launch = PillLaunch {
         control: value_of("--control").map(PathBuf::from),
+        control_quiet: has("--control-quiet"),
+        control_ghosts: has("--control-ghosts"),
         display,
         welcome,
     };

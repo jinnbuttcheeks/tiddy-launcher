@@ -82,6 +82,14 @@ pub struct PillLaunch {
     /// Test hook: take commands from `cmd.txt` in this folder and report to
     /// `state.txt` there.
     pub control: Option<PathBuf>,
+    /// Test hook: read `cmd.txt` only when Windows says a file appeared in
+    /// the folder, instead of ten times a second, so the hook adds no
+    /// wake-ups of its own to a measurement of the resting pill.
+    pub control_quiet: bool,
+    /// Test hook: show the bars on the other displays and follow the
+    /// pointer to them, as the installed Tiddy does. A test copy leaves
+    /// them out unless asked.
+    pub control_ghosts: bool,
     /// The primary display, in points.
     pub display: [f32; 2],
     /// Tiddy has just been set up on this PC: open the panel once and say so.
@@ -424,6 +432,7 @@ pub struct PillApp {
 
 impl PillApp {
     pub fn new(cc: &eframe::CreationContext<'_>, launch: PillLaunch) -> Self {
+        crate::quiet::name_this_thread("tiddy-ui");
         cc.egui_ctx.set_fonts(fonts::definitions());
         let data_dir = store::data_dir();
         let settings: Settings = store::load(&data_dir, "settings.json");
@@ -456,9 +465,12 @@ impl PillApp {
         let monitor_shared = ghost::Current::default();
         let (move_tx, monitor_moves) = channel();
         if let Some(win) = &win
-            && launch.control.is_none()
+            && (launch.control.is_none() || launch.control_ghosts)
         {
             ghost::start(win.clone(), monitor_shared.clone(), move_tx);
+        }
+        if let Some(dir) = launch.control.as_ref().filter(|_| launch.control_quiet) {
+            watch_control_folder(dir, cc.egui_ctx.clone());
         }
         let tray = channel();
         // Switches the owner left on are applied again at start.
@@ -634,7 +646,7 @@ impl PillApp {
         let data_dir = self.data_dir.clone();
         let settings = self.settings.clone();
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        crate::quiet::spawn("tiddy-library", move || {
             let _ = tx.send(content::load(&data_dir, &settings));
             ctx.request_repaint();
         });
@@ -725,7 +737,7 @@ impl PillApp {
         let (tx, rx) = channel();
         let data_dir = self.data_dir.clone();
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        crate::quiet::spawn("tiddy-artwork", move || {
             if crate::artwork::fetch_missing(&data_dir, &games) {
                 let _ = tx.send(());
                 ctx.request_repaint();
@@ -3303,7 +3315,8 @@ impl PillApp {
     /// without a mouse; it never opens the panel), and `power open|close`
     /// (the Power menu over the screen that is showing), `tray
     /// click|open|settings|quit` (as if the notification area's icon was
-    /// clicked or its menu used) and `quit` (close this copy). A copy run
+    /// clicked or its menu used), `wakes` (how often each recurring source
+    /// has run, to `wakes.txt`) and `quit` (close this copy). A copy run
     /// through this hook never carries out Sleep, Restart, Shut down or Sign
     /// out.
     fn run_control(&mut self, ctx: &egui::Context, progress: f32) {
@@ -3314,6 +3327,7 @@ impl PillApp {
             let _ = std::fs::write(dir.join("snap.txt"), line);
         }
         let command_file = dir.join("cmd.txt");
+        crate::quiet::count(crate::quiet::Source::HookPoll);
         // An empty file is one still being written; leave it for the next frame.
         if let Ok(text) = std::fs::read_to_string(&command_file)
             && !text.trim().is_empty()
@@ -3421,6 +3435,16 @@ impl PillApp {
                     // Closes this copy the way Quit does, taking its icon
                     // out of the notification area.
                     "quit" => quit(),
+                    // How often each recurring source has run since start,
+                    // and how long this copy has been running.
+                    "wakes" => {
+                        let report = format!(
+                            "uptime_s={:.3}\n{}",
+                            ctx.input(|i| i.time),
+                            crate::quiet::report()
+                        );
+                        let _ = std::fs::write(dir.join("wakes.txt"), report);
+                    }
                     "peek" => {
                         self.peek_forced = match rest {
                             "on" => Some(true),
@@ -3626,8 +3650,50 @@ impl PillApp {
         let state = format!("{state}{}", self.peek.report());
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("state.txt"), state);
-        ctx.request_repaint_after(Duration::from_millis(100));
+        if !self.launch.control_quiet {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
     }
+}
+
+/// Test hook: wakes the interface whenever a file appears in or leaves the
+/// control folder, so a quiet hook reads `cmd.txt` only when one was
+/// written. The thread waits on Windows' change notification and does
+/// nothing else.
+fn watch_control_folder(dir: &std::path::Path, ctx: egui::Context) {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_NOTIFY_CHANGE_FILE_NAME, FindFirstChangeNotificationW, FindNextChangeNotification,
+    };
+    use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    let _ = std::fs::create_dir_all(dir);
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    crate::quiet::spawn("tiddy-control", move || {
+        // SAFETY: the path is null-terminated and outlives the call; the
+        // handle is only waited on and renewed by this thread.
+        unsafe {
+            let Ok(change) = FindFirstChangeNotificationW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                false,
+                FILE_NOTIFY_CHANGE_FILE_NAME,
+            ) else {
+                return;
+            };
+            loop {
+                if WaitForSingleObject(change, INFINITE).0 != 0 {
+                    return;
+                }
+                ctx.request_repaint();
+                if FindNextChangeNotification(change).is_err() {
+                    return;
+                }
+            }
+        }
+    });
 }
 
 impl eframe::App for PillApp {
@@ -3663,6 +3729,7 @@ impl eframe::App for PillApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.frames += 1;
+        crate::quiet::count(crate::quiet::Source::Frame);
         let now = ctx.input(|i| i.time);
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         let window = ui.max_rect();
