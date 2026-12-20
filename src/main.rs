@@ -9,6 +9,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
 use windows::core::w;
 
 fn main() -> eframe::Result {
+    // A copy of Tiddy started only to open one thing as the owner, without
+    // administrator rights, when Explorer's desktop is not there to do it.
+    // Handled before anything else so that no other flag can be read from
+    // what it is asked to open.
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if raw
+        .first()
+        .is_some_and(|flag| flag == tiddy::as_user::OPEN_FLAG)
+    {
+        std::process::exit(tiddy::as_user::serve_open(&raw[1..]) as i32);
+    }
     // Measure the screen in real pixels from the start. The desktop's icon
     // positions are in real pixels, and so is everything Tiddy compares
     // them with.
@@ -92,6 +103,22 @@ fn main() -> eframe::Result {
         // For checking by hand: has the desktop open something, the way
         // Tiddy opens apps when it runs as administrator.
         println!("{:?}", tiddy::launch::through_desktop(target.as_ref()));
+        return Ok(());
+    }
+    if has("--as-user-check") {
+        // For checking by hand: how Tiddy would open things without
+        // administrator rights here, and what it makes of the shell's
+        // tokens. Starts nothing.
+        println!(
+            "{}",
+            tiddy::as_user::report(tiddy::launch::desktop_available())
+        );
+        return Ok(());
+    }
+    if let Some(target) = std::env::args().skip_while(|arg| arg != "--open-as-user").nth(1) {
+        // For checking by hand: opens something the way Tiddy opens apps,
+        // through the desktop or, without it, through a copy of Tiddy.
+        println!("{:?}", tiddy::launch::open_as_user_anyway(target.as_ref()));
         return Ok(());
     }
     if has("--uninstall") {

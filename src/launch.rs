@@ -105,44 +105,78 @@ fn shell_execute(
     }
 }
 
-/// Opens `target` without administrator rights even when Tiddy has them,
-/// by asking the desktop (Explorer) to open it. Ordinary apps should not
-/// inherit Tiddy's rights. When Tiddy has no such rights, or the desktop
-/// cannot be reached, this is the same as [`open`].
+/// Opens `target` without administrator rights even when Tiddy has them.
+/// Ordinary apps should not inherit Tiddy's rights. When Tiddy has no such
+/// rights this is the same as [`open`]; otherwise see [`as_user`].
 pub fn open_as_user(target: &std::ffi::OsStr) -> Result<(), String> {
     if !crate::trimmer::windows::is_elevated() {
         return open(target);
     }
-    // Never fall back to opening it with Tiddy's own rights: what Tiddy is
-    // asked to open comes from files any program can change.
-    through_desktop(target).ok_or_else(|| {
+    as_user(target, None, None).map_err(|reason| {
         format!(
-            "{} could not be opened without administrator rights. Is the Windows desktop running?",
+            "{} could not be opened without administrator rights: {reason}.",
             target.to_string_lossy()
         )
     })
 }
 
 /// Has Explorer's desktop open `target`, so it starts with Explorer's
-/// ordinary rights. `None` if any step fails.
+/// ordinary rights. `None` if Explorer's desktop is not there or the
+/// opening fails.
 pub fn through_desktop(target: &std::ffi::OsStr) -> Option<()> {
-    through_desktop_with(target, None, None)
+    let shell = desktop_shell()?;
+    shell_execute_in(&shell, target, None, None)
 }
 
 /// Starts `program` with `arguments` in `folder` without administrator
 /// rights, whatever rights Tiddy has.
 fn start_as_user(program: &Path, arguments: &[String], folder: &Path) -> Result<(), String> {
     let arguments = command_line(arguments);
-    through_desktop_with(
+    as_user(
         program.as_os_str(),
         (!arguments.is_empty()).then_some(arguments.as_str()),
         Some(folder),
     )
-    .ok_or_else(|| format!("{} could not be started.", program.display()))
+    .map_err(|reason| format!("{} could not be started: {reason}.", program.display()))
 }
 
-/// Starts `program` with `arguments` in `folder` through the desktop, with
-/// the owner's ordinary rights whatever rights Tiddy has, never directly.
+/// Opens `target` with `parameters` in `folder` with the owner's ordinary
+/// rights: through Explorer's desktop when it is there, otherwise through
+/// a copy of Tiddy without administrator rights (see [`crate::as_user`]).
+/// Never with Tiddy's own rights: what Tiddy is asked to open comes from
+/// files any program can change.
+fn as_user(
+    target: &std::ffi::OsStr,
+    parameters: Option<&str>,
+    folder: Option<&Path>,
+) -> Result<(), String> {
+    use crate::as_user::Route;
+    let desktop = desktop_shell();
+    let elevated = crate::trimmer::windows::is_elevated();
+    match (crate::as_user::route(desktop.is_some(), elevated), desktop) {
+        (Route::Desktop, Some(shell)) => shell_execute_in(&shell, target, parameters, folder)
+            .ok_or_else(|| "the Windows desktop could not open it".to_owned()),
+        (Route::OpenerWithShellToken, _) => {
+            crate::as_user::open(target, parameters, folder, true)
+        }
+        (_, _) => crate::as_user::open(target, parameters, folder, false),
+    }
+}
+
+/// Opens `target` by the route [`open_as_user`] takes with administrator
+/// rights, whatever rights Tiddy has, for checking by hand.
+pub fn open_as_user_anyway(target: &std::ffi::OsStr) -> Result<(), String> {
+    as_user(target, None, None)
+}
+
+/// Whether Explorer's desktop is there to open things, for checking by hand.
+pub fn desktop_available() -> bool {
+    desktop_shell().is_some()
+}
+
+/// Starts `program` with `arguments` in `folder` through the desktop, or
+/// through a copy of Tiddy when there is no Explorer desktop, with the
+/// owner's ordinary rights whatever rights Tiddy has, never directly.
 /// The caller must make sure no argument holds a space or a quote.
 pub fn start_program_as_user(
     program: &Path,
@@ -167,22 +201,20 @@ pub fn command_line(arguments: &[String]) -> String {
         .join(" ")
 }
 
-/// Has Explorer's desktop start `target` with `arguments` in `folder`.
-fn through_desktop_with(
-    target: &std::ffi::OsStr,
-    arguments: Option<&str>,
-    folder: Option<&Path>,
-) -> Option<()> {
+/// Explorer's desktop automation object, through which Explorer opens
+/// things with its own ordinary rights. `None` when Explorer's desktop is
+/// not there, as when another shell has replaced Explorer.
+fn desktop_shell() -> Option<windows::Win32::UI::Shell::IShellDispatch2> {
     use windows::Win32::System::Com::{
         CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
         IDispatch, IServiceProvider,
     };
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Shell::{
-        IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows,
-        SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
+        IShellBrowser, IShellFolderViewDual, IShellWindows, SID_STopLevelBrowser,
+        SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
     };
-    use windows::core::{BSTR, Interface};
+    use windows::core::Interface;
 
     // SAFETY: COM is initialised on this thread before use, and every
     // interface comes from the shell's documented calls.
@@ -200,7 +232,23 @@ fn through_desktop_with(
         let view = browser.QueryActiveShellView().ok()?;
         let background: IDispatch = view.GetItemObject(SVGIO_BACKGROUND).ok()?;
         let folder_view: IShellFolderViewDual = background.cast().ok()?;
-        let shell: IShellDispatch2 = folder_view.Application().ok()?.cast().ok()?;
+        folder_view.Application().ok()?.cast().ok()
+    }
+}
+
+/// Has Explorer's desktop start `target` with `arguments` in `folder`.
+fn shell_execute_in(
+    shell: &windows::Win32::UI::Shell::IShellDispatch2,
+    target: &std::ffi::OsStr,
+    arguments: Option<&str>,
+    folder: Option<&Path>,
+) -> Option<()> {
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::BSTR;
+
+    // SAFETY: the object came from the shell's documented calls on this
+    // thread, and every argument is an owned value that outlives the call.
+    unsafe {
         shell
             .ShellExecute(
                 &BSTR::from(target.to_string_lossy().as_ref()),

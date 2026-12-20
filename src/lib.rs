@@ -4,6 +4,7 @@
 pub mod afterburner;
 pub mod apps;
 pub mod artwork;
+pub mod as_user;
 pub mod autostart;
 pub mod clock;
 pub mod content;
