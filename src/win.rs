@@ -206,6 +206,41 @@ impl Win {
         ))
     }
 
+    /// The bounding box of the region the window is cut to, in pixels from
+    /// the window's corner as `(left, top, right, bottom)`; `None` when the
+    /// window has no region. For the control test hook's report.
+    pub fn region_box(&self) -> Option<(i32, i32, i32, i32)> {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{GDI_ERROR, GetWindowRgnBox};
+        let mut rect = RECT::default();
+        // SAFETY: the handle is Tiddy's own window and the rectangle is a
+        // local that Windows fills.
+        let kind = unsafe { GetWindowRgnBox(self.handle(), &mut rect) };
+        // 0 is ERROR: the window has no region.
+        if kind.0 == 0 || kind.0 == GDI_ERROR {
+            return None;
+        }
+        Some((rect.left, rect.top, rect.right, rect.bottom))
+    }
+
+    /// True while the window is in the topmost band. For the control test
+    /// hook's report.
+    pub fn is_topmost(&self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_TOPMOST,
+        };
+        // SAFETY: the handle is Tiddy's own window.
+        let style = unsafe { GetWindowLongPtrW(self.handle(), GWL_EXSTYLE) } as u32;
+        style & WS_EX_TOPMOST.0 != 0
+    }
+
+    /// True while Windows shows the window.
+    pub fn is_visible(&self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        // SAFETY: the handle is Tiddy's own window.
+        unsafe { IsWindowVisible(self.handle()) }.as_bool()
+    }
+
     /// Makes the home hotkey and the controller chord ask the pill to open or
     /// close, by sending on `requests`, instead of raising a full-screen window.
     pub fn with_home_requests(mut self, requests: Sender<()>) -> Self {

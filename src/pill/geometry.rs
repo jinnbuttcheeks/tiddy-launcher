@@ -361,6 +361,52 @@ mod tests {
         assert_eq!((right, bottom), (155, 6));
     }
 
+    /// The cut for the sliver at rest in the closed window, in pixels.
+    fn resting_cut(form: Form, scale: f32) -> (i32, i32, i32, i32) {
+        let closed = window_rect(display(), false, form);
+        let rest = shown_rect(closed, form, SLIVER, 0.0, 0.0);
+        window_shape(rest, closed, form, 0.0, scale)
+    }
+
+    #[test]
+    fn the_resting_cut_does_not_depend_on_the_panel_it_closed_from() {
+        // Whatever size the panel was open at, the ordinary one or any of
+        // Peek's, the closed window and its cut are the same: both come
+        // from the closed window alone.
+        for form in [FLAT, GLASS] {
+            let expected = resting_cut(form, 1.0);
+            for panel in std::iter::once(PANEL).chain(PEEK_PANELS) {
+                let open = sized_window_rect(display(), open_window_size(panel, form));
+                assert_ne!(open, window_rect(display(), false, form));
+                let closed = window_rect(display(), false, form);
+                let rest = shown_rect(closed, form, SLIVER, 0.0, 0.0);
+                assert_eq!(window_shape(rest, closed, form, 0.0, 1.0), expected);
+            }
+        }
+        assert_eq!(resting_cut(FLAT, 1.0), (82, 0, 155, 6));
+    }
+
+    #[test]
+    fn a_cut_left_from_the_closing_panel_misses_the_resting_sliver() {
+        // The contents stop being drawn when the closing panel is 0.45 of
+        // the way open. A cut taken then, in the open window, and kept for
+        // the closed window lies wholly to the right of the sliver, so the
+        // sliver could be neither seen nor reached. The window must be cut
+        // again on every frame, contents or not.
+        for form in [FLAT, GLASS] {
+            let (_, _, sliver_right, _) = resting_cut(form, 1.0);
+            for panel in std::iter::once(PANEL).chain(PEEK_PANELS) {
+                let open = sized_window_rect(display(), open_window_size(panel, form));
+                let closing = shown_rect(open, form, SLIVER, 0.0, 0.45);
+                let (stale_left, ..) = window_shape(closing, open, form, 0.45, 1.0);
+                assert!(
+                    stale_left >= sliver_right,
+                    "{panel:?}: {stale_left} < {sliver_right}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_closed_window_is_all_card() {
         let closed = window_rect(display(), false, FLAT);

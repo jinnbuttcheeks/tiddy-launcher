@@ -944,6 +944,20 @@ impl PillApp {
         self.peek.park(return_to);
     }
 
+    /// Cuts the window to `shape`, less `hole` for Peek's page, both in
+    /// pixels within the window, unless it is already cut so. Every frame
+    /// `draw` draws ends in exactly one call, whatever it shows.
+    fn cut_window(&mut self, shape: (i32, i32, i32, i32), hole: Option<(i32, i32, i32, i32)>) {
+        if (shape, hole) == (self.shape, self.hole) {
+            return;
+        }
+        self.shape = shape;
+        self.hole = hole;
+        if let Some(win) = &self.win {
+            win.set_shape_with_hole(shape, hole);
+        }
+    }
+
     /// Opens the panel on the Peek tab with the keyboard, as the Peek
     /// shortcut asks; pressed again while the tab shows, it closes.
     fn open_on_peek(&mut self, ctx: &egui::Context) {
@@ -2985,14 +2999,17 @@ impl PillApp {
             );
         }
         self.hits.clear();
-        if progress <= 0.01 {
-            return;
-        }
         // The contents fade in over the second half of the opening, once
         // the panel is large enough to hold them.
         let enter = ((progress - 0.45) / 0.55).clamp(0.0, 1.0);
         let alpha = widgets::ease_out(enter);
-        if alpha <= 0.0 {
+        if progress <= 0.01 || alpha <= 0.0 {
+            // No contents, so no page and no hole: the window is cut to the
+            // capsule alone. This is the only cut at rest, while the pill
+            // grows under the pointer, and through the second half of the
+            // closing; without it the window kept a cut taken from the
+            // larger open window, which missed the sliver entirely.
+            self.cut_window(shape, None);
             return;
         }
         // The search line, with the readings and the date before the clock.
@@ -3134,13 +3151,7 @@ impl PillApp {
                 .hole()
                 .map(|_| geometry::to_pixels(page, window, scale));
         }
-        if (shape, hole) != (self.shape, self.hole) {
-            self.shape = shape;
-            self.hole = hole;
-            if let Some(win) = &self.win {
-                win.set_shape_with_hole(shape, hole);
-            }
-        }
+        self.cut_window(shape, hole);
         shell::rail(
             ui.painter(),
             card,
@@ -3601,6 +3612,16 @@ impl PillApp {
             self.moving_pin,
             self.pin_drag.is_some(),
             pinned.join(", "),
+        );
+        let window = self.win.as_ref();
+        let state = format!(
+            "{state}window_rect={:?}\nregion={:?}\ncut={:?} hole={:?}\ntopmost={}\nvisible={}\n",
+            window.and_then(Win::screen_rect),
+            window.and_then(Win::region_box),
+            self.shape,
+            self.hole,
+            window.is_some_and(Win::is_topmost),
+            window.is_some_and(Win::is_visible),
         );
         let state = format!("{state}{}", self.peek.report());
         let _ = std::fs::create_dir_all(&dir);
