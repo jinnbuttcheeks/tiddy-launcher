@@ -195,6 +195,20 @@ pub fn backdrop(
     if amount <= 0.0 {
         return;
     }
+    glass_light(painter, rect, corners, &glass, amount);
+}
+
+/// The light on a glass body: a sheen fading down over it, a rim, a light
+/// across the top that follows the top corners, and a shaded foot. The
+/// capsule and the menus that open over it share it, so both read as the
+/// same glass. `amount` scales every part, 0 to 1.
+pub fn glass_light(
+    painter: &Painter,
+    rect: Rect,
+    corners: eframe::egui::CornerRadius,
+    glass: &crate::ui::theme::Glass,
+    amount: f32,
+) {
     painter.add(eframe::egui::Shape::mesh(super::glass::sheen(
         rect,
         corners,
@@ -829,7 +843,8 @@ pub fn power_menu_row(menu: Rect, index: usize) -> Rect {
 /// is showing: Sleep, Restart, Shut down, Sign out and Close Tiddy, with a
 /// second press asked for anything that ends the session. It is a popup of
 /// the look's own material: a solid pane with a hairline edge in a solid
-/// look, a denser pane of the same glass in a glass look.
+/// look; in a glass look a dense sheet of the same glass, which hides the
+/// panel beneath it, with the capsule's light and a shadow outside it.
 #[allow(clippy::too_many_arguments)]
 pub fn power_menu(
     painter: &Painter,
@@ -854,20 +869,9 @@ pub fn power_menu(
     )));
     painter.rect_filled(menu, corners, c(theme.popup));
     match theme.glass {
-        Some(glass) => {
-            painter.add(eframe::egui::Shape::mesh(super::glass::sheen(
-                menu,
-                corners,
-                c(glass.sheen_top),
-                c(glass.sheen_bottom),
-            )));
-            painter.rect_stroke(
-                menu,
-                corners,
-                Stroke::new(glass.hairline, c(glass.rim)),
-                StrokeKind::Inside,
-            );
-        }
+        // The capsule's own light, so the menu reads as a sheet of the same
+        // glass laid over the panel.
+        Some(glass) => glass_light(painter, menu, corners, &glass, alpha),
         None => {
             painter.rect_stroke(
                 menu,

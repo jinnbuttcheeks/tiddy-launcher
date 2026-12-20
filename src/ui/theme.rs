@@ -248,6 +248,13 @@ pub const OPACITY_SMOKED: f32 = 0.58;
 /// The glass body's opacity without the blur: over a full-screen program,
 /// or when the blur could not be set up. The same at every strength.
 pub const OPACITY_ALONE: f32 = 0.90;
+/// The glass body's opacity in a menu that opens over the panel, such as the
+/// Power menu. A menu lies over the panel's own content, never straight over
+/// the blur, so what would show through it is icons and text that collide
+/// with its rows. Even three per cent of a bright icon still reads on the
+/// dark body, so the body is solid; the capsule's light, rim and shadow keep
+/// it reading as a sheet of the same glass.
+pub const OPACITY_POPUP: f32 = 1.0;
 
 /// The alpha of Liquid's least important text, white with the alpha
 /// multiplied in: 60 %.
@@ -355,10 +362,9 @@ impl Theme {
         // The glass body's colour at 62 %, with the alpha multiplied in: a
         // dark veil of the same glass rather than a black box.
         dim: Color32::from_rgba_premultiplied(16, 17, 21, 158),
-        // The glass body's colour at 85 %, with the alpha multiplied in:
-        // dense enough to read the menu over bright icons and covers, thin
-        // enough that the screen still shows faintly through it.
-        popup: Color32::from_rgba_premultiplied(22, 24, 29, 217),
+        // The glass body's colour at OPACITY_POPUP, so the icons and text
+        // beneath a menu do not show through and collide with its own.
+        popup: Glass::DARK.body,
         popup_shadow: Glass::DARK.shadow,
     };
 }
@@ -579,7 +585,6 @@ mod tests {
             liquid.mid,
             liquid.low,
             liquid.selected,
-            liquid.popup,
         ];
         for colour in veils {
             assert!(colour.a() < u8::MAX, "{colour:?}");
@@ -591,6 +596,18 @@ mod tests {
             assert!(theme.tile.a() > 0 && theme.tile.a() < u8::MAX);
             assert!(theme.dim.a() > 0 && theme.dim.a() < u8::MAX);
         }
+    }
+
+    #[test]
+    fn a_glass_popup_is_the_glass_body_dense_enough_to_hide_the_panel() {
+        // A menu over the panel's content in Liquid is the glass body, and
+        // nothing beneath it shows through.
+        let popup = Theme::LIQUID.popup;
+        let body = Glass::DARK.body.gamma_multiply(OPACITY_POPUP);
+        for (made, wanted) in popup.to_array().into_iter().zip(body.to_array()) {
+            assert!(made.abs_diff(wanted) <= 1, "{popup:?} against {body:?}");
+        }
+        assert_eq!(popup.a(), u8::MAX);
     }
 
     #[test]
