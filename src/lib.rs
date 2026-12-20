@@ -1,6 +1,7 @@
 //! Tiddy: a clock pill at the top of the Windows desktop that opens a
 //! compact launcher panel.
 
+pub mod admin;
 pub mod afterburner;
 pub mod apps;
 pub mod artwork;

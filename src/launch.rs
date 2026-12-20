@@ -275,22 +275,18 @@ pub fn start(command: &LaunchCommand) -> Result<Option<std::process::Child>, Str
             open_steam_link(url).map(|()| None)
         }
         LaunchCommand::OpenAsUser(url) => open_as_user(url.as_ref()).map(|()| None),
-        LaunchCommand::OpenUrl(url) if !crate::trimmer::windows::is_elevated() => {
-            open(url.as_ref()).map(|()| None)
-        }
-        // With administrator rights, a shortcut is never simply opened: it
-        // sits where any program can rewrite it. Its program gets Tiddy's
-        // rights only if it asks for them and the owner allowed it.
-        LaunchCommand::OpenUrl(url) => match program_behind(Path::new(url)) {
-            Some(exe) if may_have_admin(&exe) => {
-                let folder = exe.parent().unwrap_or(Path::new("."));
-                std::process::Command::new(&exe)
-                    .current_dir(folder)
-                    .spawn()
-                    .map(Some)
-                    .map_err(|error| format!("{} could not start: {error}", exe.display()))
+        // A program the owner chose to always start as administrator: the
+        // shortcut is followed to its program, which is started with the
+        // rights directly, or through Windows' own prompt without them.
+        LaunchCommand::OpenUrl(url) => match always_admin(Path::new(url)) {
+            Some(program) => crate::admin::start(&program),
+            // With administrator rights, a shortcut is never simply opened:
+            // it sits where any program can rewrite it. Its program gets
+            // Tiddy's rights only if the owner allowed it, as above.
+            None if crate::trimmer::windows::is_elevated() => {
+                open_as_user(url.as_ref()).map(|()| None)
             }
-            _ => open_as_user(url.as_ref()).map(|()| None),
+            None => open(url.as_ref()).map(|()| None),
         },
         LaunchCommand::SteamShortcut { url, exe } => {
             if steam_is_kept_admin() && crate::steam::needs_admin(exe) {
@@ -299,9 +295,14 @@ pub fn start(command: &LaunchCommand) -> Result<Option<std::process::Child>, Str
                 open_steam_link(url).map(|()| None)
             }
         }
-        LaunchCommand::Spawn { exe, args, cwd }
-            if crate::trimmer::windows::is_elevated() && !may_have_admin(exe) =>
-        {
+        LaunchCommand::Spawn { exe, args, cwd } if may_have_admin(exe) => {
+            crate::admin::start(&crate::admin::Program {
+                exe: exe.clone(),
+                args: args.clone(),
+                folder: cwd.clone(),
+            })
+        }
+        LaunchCommand::Spawn { exe, args, cwd } if crate::trimmer::windows::is_elevated() => {
             start_as_user(exe, args, cwd).map(|()| None)
         }
         LaunchCommand::Spawn { exe, args, cwd } => {
@@ -356,9 +357,15 @@ fn allowed_name(exe: &Path) -> String {
     exe.to_string_lossy().replace('/', "\\").to_lowercase()
 }
 
-fn allowed_list() -> Vec<String> {
-    allowed_file()
-        .and_then(|file| std::fs::read_to_string(file).ok())
+/// The programs the owner allowed to start with administrator rights.
+pub fn allowed_list() -> Vec<String> {
+    allowed_file().map(|file| listed_at(&file)).unwrap_or_default()
+}
+
+/// The programs listed in `file`; none if it is missing or unreadable.
+pub fn listed_at(file: &Path) -> Vec<String> {
+    std::fs::read_to_string(file)
+        .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
@@ -368,10 +375,30 @@ pub fn is_listed(list: &[String], exe: &Path) -> bool {
     list.contains(&allowed_name(exe))
 }
 
-/// Whether Tiddy, running with administrator rights, may start `exe` with
-/// them: the program asks for them and the owner said yes once.
+/// Whether `exe` starts with administrator rights: the owner allowed it,
+/// either when it asked for them or by choosing to always run it that
+/// way. Only a program that already has those rights can add to the list.
 fn may_have_admin(exe: &Path) -> bool {
-    crate::steam::needs_admin(exe) && is_listed(&allowed_list(), exe)
+    is_listed(&allowed_list(), exe)
+}
+
+/// Whether `exe` is on the list of programs that start with administrator
+/// rights.
+pub fn is_always_admin(exe: &Path) -> bool {
+    may_have_admin(exe)
+}
+
+/// The program behind `target`, if the owner allowed it to start with
+/// administrator rights. The list is read first, so nothing is followed
+/// while it is empty.
+fn always_admin(target: &Path) -> Option<crate::admin::Program> {
+    let list = allowed_list();
+    if list.is_empty() {
+        return None;
+    }
+    crate::admin::plan_path(target)
+        .ok()
+        .filter(|program| is_listed(&list, &program.exe))
 }
 
 /// The program `game` would start with administrator rights, if the owner
@@ -391,12 +418,38 @@ pub fn needs_approval(game: &Game) -> Option<PathBuf> {
 
 /// Records that the owner allows `exe` to start with administrator rights.
 pub fn allow(exe: &Path) -> Result<(), String> {
-    let file = allowed_file().ok_or("Program Files could not be found.")?;
-    let mut list = allowed_list();
+    allow_at(&allowed_file().ok_or("Program Files could not be found.")?, exe)
+}
+
+/// Takes `exe` off the list of programs allowed to start with
+/// administrator rights.
+pub fn disallow(exe: &Path) -> Result<(), String> {
+    disallow_at(&allowed_file().ok_or("Program Files could not be found.")?, exe)
+}
+
+/// Adds `exe` to the list in `file`.
+pub fn allow_at(file: &Path, exe: &Path) -> Result<(), String> {
+    let mut list = listed_at(file);
     if !is_listed(&list, exe) {
         list.push(allowed_name(exe));
     }
-    let text = serde_json::to_string_pretty(&list).map_err(|error| error.to_string())?;
+    write_list(file, &list)
+}
+
+/// Takes `exe` off the list in `file`. A list that does not hold it is
+/// left alone.
+pub fn disallow_at(file: &Path, exe: &Path) -> Result<(), String> {
+    let mut list = listed_at(file);
+    let name = allowed_name(exe);
+    if !list.contains(&name) {
+        return Ok(());
+    }
+    list.retain(|listed| *listed != name);
+    write_list(file, &list)
+}
+
+fn write_list(file: &Path, list: &[String]) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(list).map_err(|error| error.to_string())?;
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
     }
@@ -623,9 +676,14 @@ pub fn game(game: &Game, data_dir: &Path) -> Result<Option<std::process::Child>,
     Ok(child)
 }
 
-/// Opens an app and counts the opening.
+/// Opens an app and counts the opening. An app the owner chose to always
+/// run as administrator starts that way; any other app opens without
+/// Tiddy's rights.
 pub fn app(app: &crate::model::App, data_dir: &Path) -> Result<(), String> {
-    open_as_user(app.shortcut.as_os_str())?;
+    match always_admin(&app.shortcut) {
+        Some(program) => crate::admin::start(&program).map(|_| ())?,
+        None => open_as_user(app.shortcut.as_os_str())?,
+    }
     crate::usage::record_app(data_dir, &app.id);
     Ok(())
 }
@@ -670,6 +728,37 @@ mod tests {
         let list = vec![allowed_name(Path::new(r"D:\Games\Mine\Game.exe"))];
         assert!(is_listed(&list, Path::new("d:/games/mine/game.EXE")));
         assert!(!is_listed(&list, Path::new(r"D:\Games\Other\Game.exe")));
+    }
+
+    #[test]
+    fn programs_are_added_to_and_taken_off_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Tiddy").join("allowed.json");
+        let game = Path::new(r"D:\Games\Mine\Game.exe");
+        let tool = Path::new(r"C:\Tools\tool.exe");
+        // No file yet: nothing is listed, and taking off changes nothing.
+        assert!(listed_at(&file).is_empty());
+        disallow_at(&file, game).unwrap();
+        assert!(!file.exists());
+
+        allow_at(&file, game).unwrap();
+        allow_at(&file, tool).unwrap();
+        // Adding again does not list it twice, whatever the case.
+        allow_at(&file, Path::new("d:/games/mine/GAME.exe")).unwrap();
+        let list = listed_at(&file);
+        assert_eq!(list.len(), 2);
+        assert!(is_listed(&list, game) && is_listed(&list, tool));
+
+        disallow_at(&file, Path::new("D:/GAMES/Mine/game.exe")).unwrap();
+        let list = listed_at(&file);
+        assert!(!is_listed(&list, game));
+        assert!(is_listed(&list, tool));
+        disallow_at(&file, tool).unwrap();
+        assert!(listed_at(&file).is_empty());
+
+        // A damaged list reads as empty rather than failing.
+        std::fs::write(&file, "not json").unwrap();
+        assert!(listed_at(&file).is_empty());
     }
 
     #[test]
