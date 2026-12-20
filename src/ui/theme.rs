@@ -427,6 +427,10 @@ pub mod size {
     pub const PIN_DOT_INSET: f32 = 11.0;
     pub const PIN_DOT_SMALL: f32 = 3.5;
     pub const PIN_DOT_SMALL_INSET: f32 = 10.0;
+    /// The width of the bar that marks where a dragged pin will land.
+    pub const DROP_MARK: f32 = 3.0;
+    /// How faint a pinned app looks while it is being dragged away.
+    pub const DRAGGED: f32 = 0.3;
 }
 
 /// Corner radii, in points. Each is about half the one above it, so nested

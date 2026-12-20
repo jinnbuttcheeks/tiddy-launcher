@@ -328,6 +328,21 @@ pub struct HomeView<'a> {
     pub now: u64,
     /// True when a controller was used last, so its buttons are named.
     pub pad: bool,
+    /// The focused pin is picked up, and the arrows or the D-pad move it.
+    pub moving: bool,
+    /// A pin the pointer is dragging, if any.
+    pub drag: Option<PinDrag>,
+}
+
+/// A pinned app being dragged to a new place on Home.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PinDrag {
+    /// The pin being dragged, by position.
+    pub from: usize,
+    /// The gap it would drop into: 0 is before the first pin.
+    pub gap: usize,
+    /// Where the pointer is.
+    pub at: Pos2,
 }
 
 /// The pane's rectangle: the right of the panel, under the search line.
@@ -439,26 +454,78 @@ pub fn home(
     y += 14.0;
     let columns = crate::content::HOME_APP_COLUMNS;
     let cell = ((right - left + 10.0) / columns as f32).min(48.0);
-    for (index, app) in view.content.apps.iter().enumerate() {
-        let focused = view.focus.zone == Zone::Apps && index == view.focus.app;
-        let tile = Rect::from_min_size(
+    let tile_at = |index: usize| {
+        Rect::from_min_size(
             Pos2::new(
                 left - 7.0 + (index % columns) as f32 * cell,
                 y + (index / columns) as f32 * cell,
             ),
             Vec2::splat(cell - 2.0),
-        );
+        )
+    };
+    for (index, app) in view.content.apps.iter().enumerate() {
+        let focused = view.focus.zone == Zone::Apps && index == view.focus.app;
+        let tile = tile_at(index);
         if focused {
             painter.rect_filled(tile, radius::ROW + 1.0, frame.c(theme.selected));
+            if view.moving {
+                // Picked up: the arrows or the D-pad move it.
+                painter.rect_stroke(
+                    tile,
+                    radius::ROW + 1.0,
+                    Stroke::new(size::FOCUS_RING, frame.c(view.accent)),
+                    StrokeKind::Inside,
+                );
+            }
         }
+        let dragged = view.drag.is_some_and(|drag| drag.from == index);
+        let tint = if dragged {
+            Color32::WHITE.gamma_multiply(size::DRAGGED)
+        } else {
+            Color32::WHITE
+        };
         if let Some(texture) = images.icon(frame.ui.ctx(), &app.shortcut, frame.icon_cache) {
             let icon = Rect::from_center_size(tile.center(), Vec2::splat(size::APP_ICON));
-            w::image_fill(&painter, &texture, icon, 0.0, frame.c(Color32::WHITE));
+            w::image_fill(&painter, &texture, icon, 0.0, frame.c(tint));
         }
         hits.push(Hit {
             rect: tile,
             target: Target::App(index),
         });
+    }
+    if let Some(drag) = view.drag {
+        // A bar in the gap the pin will drop into: before the tile there, or
+        // after the last tile of a row.
+        let gap = drag.gap;
+        let (beside, x) = if gap > 0 && gap % columns == 0 && gap >= view.content.apps.len() {
+            let tile = tile_at(gap - 1);
+            (tile, tile.right() + 1.0)
+        } else {
+            let tile = tile_at(gap);
+            (tile, tile.left() - 1.0)
+        };
+        // The pin itself follows the pointer, under the bar so the bar is
+        // never hidden.
+        if let Some(app) = view.content.apps.get(drag.from)
+            && let Some(texture) = images.icon(frame.ui.ctx(), &app.shortcut, frame.icon_cache)
+        {
+            let icon = Rect::from_center_size(drag.at, Vec2::splat(size::APP_ICON));
+            w::image_fill(
+                frame.ui.painter(),
+                &texture,
+                icon,
+                0.0,
+                frame.c(Color32::WHITE),
+            );
+        }
+        // The first tile sits just past the clip at the area's edge, so the
+        // bar is drawn without it.
+        let mark = Rect::from_center_size(
+            Pos2::new(x, beside.center().y),
+            Vec2::new(size::DROP_MARK, beside.height()),
+        );
+        let unclipped = frame.ui.painter();
+        unclipped.rect_filled(mark, size::DROP_MARK / 2.0, frame.c(view.accent));
     }
 
     let pane_painter = frame.ui.painter().with_clip_rect(pane);
@@ -630,11 +697,19 @@ fn app_pane(
         target: Target::App(view.focus.app),
     });
     y = button.bottom() + 30.0;
-    let keys: [(&str, &str); 2] = if view.pad {
-        [("Take off Home", "\u{2261}"), ("All apps", "RB RB")]
+    let mut keys: Vec<(&str, &str)> = if view.pad {
+        vec![("Take off Home", "\u{2261}"), ("All apps", "RB RB")]
     } else {
-        [("Take off Home", "Del"), ("All apps", "Tab Tab")]
+        vec![("Take off Home", "Del"), ("All apps", "Tab Tab")]
     };
+    if app.pinned && app.id != crate::content::FILES_ID {
+        let keys_to_move = if view.pad {
+            "L3"
+        } else {
+            "Alt+\u{2190} \u{2192}"
+        };
+        keys.insert(1, ("Move", keys_to_move));
+    }
     for (name, value) in keys {
         fact(painter, left, right, y, name, value, theme, frame.alpha);
         y += 34.0;

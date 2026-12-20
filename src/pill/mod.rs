@@ -47,6 +47,9 @@ const FORGET_AFTER: f64 = 30.0;
 const WHEEL_STEP: f32 = 40.0;
 /// How far a list scrolls for each point of wheel movement.
 const WHEEL_SCROLL: f32 = 2.5;
+/// How far the pointer must move with the button down on a pinned app
+/// before the app is being dragged, in points.
+const PIN_DRAG_START: f32 = 6.0;
 
 /// How the pill was started.
 #[derive(Debug, Clone, Default)]
@@ -282,6 +285,11 @@ pub struct PillApp {
     /// the icon hears the click, so a click that came just after means
     /// close, not open again.
     closed_by_focus_at: Option<f64>,
+    /// The focused pin on Home is picked up: the arrows or the D-pad move
+    /// it until it is put down again.
+    moving_pin: bool,
+    /// A pin on Home the pointer is dragging.
+    pin_drag: Option<shell::PinDrag>,
     pad_input: Option<Receiver<Nav>>,
     /// Sends into `pad_input`, for the control test hook.
     pad_test: Option<Sender<Nav>>,
@@ -370,6 +378,8 @@ pub struct PillApp {
 
     /// Input queued by the control test hook.
     control_events: Vec<egui::Event>,
+    /// The test hook held a modifier down last frame; it is let go now.
+    control_modifiers: bool,
     snapshots: (Sender<String>, Receiver<String>),
 }
 
@@ -437,6 +447,8 @@ impl PillApp {
             toggles,
             tray,
             closed_by_focus_at: None,
+            moving_pin: false,
+            pin_drag: None,
             pad_input,
             pad_test,
             frames: 0,
@@ -483,6 +495,7 @@ impl PillApp {
             optimize: OptimizeState::default(),
             optimize_news: None,
             control_events: Vec::new(),
+            control_modifiers: false,
             snapshots: channel(),
         };
         app.place_tray_icon();
@@ -538,10 +551,12 @@ impl PillApp {
 
     // ----- reading the library -------------------------------------------
 
-    /// Starts reading the library on a background thread, unless a read is
-    /// already running.
+    /// Starts reading the library on a background thread. If a read is
+    /// already running, another follows it, since it may have read the disk
+    /// before the change that asked for this one.
     fn start_loading(&mut self, ctx: &egui::Context) {
         if self.loading.is_some() {
+            self.reload = true;
             return;
         }
         let (tx, rx) = channel();
@@ -800,6 +815,8 @@ impl PillApp {
             return;
         }
         self.shell.close();
+        self.moving_pin = false;
+        self.pin_drag = None;
         self.opened_by_hover = false;
         self.left_since = None;
         self.hover_since = None;
@@ -940,6 +957,74 @@ impl PillApp {
             }
         }
         self.start_loading(ctx);
+    }
+
+    /// How many apps at the start of Home's grid can be moved: the pinned
+    /// ones. Files always stays last, and apps that only stand in until
+    /// something is pinned have no place of their own to keep.
+    fn movable_pins(&self) -> usize {
+        self.content
+            .apps
+            .iter()
+            .take_while(|app| app.pinned && app.id != FILES_ID)
+            .count()
+    }
+
+    /// Moves the pin at `from` on Home to `to`, shifting the ones between,
+    /// and keeps the new order.
+    fn move_home_pin(&mut self, from: usize, to: usize, now: f64) {
+        let count = self.movable_pins();
+        if from >= count {
+            let files = self
+                .content
+                .apps
+                .get(from)
+                .is_some_and(|app| app.id == FILES_ID);
+            let message = if files {
+                "Files always stays last"
+            } else {
+                "Pin an app to Home to arrange it"
+            };
+            return self.say(message.to_owned(), now);
+        }
+        let to = to.min(count - 1);
+        if !usage::move_item(&mut self.content.apps, from, to) {
+            return;
+        }
+        self.home.zone = Zone::Apps;
+        self.home.app = to;
+        let order: Vec<String> = self.content.apps[..count]
+            .iter()
+            .map(|app| app.id.clone())
+            .collect();
+        usage::set_pin_order(&self.data_dir, &order);
+        // A read of the library already under way may have the old order.
+        if self.loading.is_some() {
+            self.reload = true;
+        }
+    }
+
+    /// Moves the focused pin on Home by `step` places, if there is room.
+    fn step_home_pin(&mut self, step: isize, now: f64) {
+        let from = self.home.app;
+        let count = self.movable_pins();
+        match from.checked_add_signed(step) {
+            Some(to) if to < count || from >= count => self.move_home_pin(from, to, now),
+            _ => {}
+        }
+    }
+
+    /// Picks up the focused pin on Home so the arrows or the D-pad move it,
+    /// or puts it down.
+    fn toggle_moving_pin(&mut self, now: f64) {
+        if self.moving_pin {
+            self.moving_pin = false;
+        } else if self.home.app < self.movable_pins() {
+            self.moving_pin = true;
+        } else {
+            // Says why this one cannot move.
+            self.move_home_pin(self.home.app, self.home.app, now);
+        }
     }
 
     /// Pins `game` to Home if it is not pinned, and unpins it if it is.
@@ -1729,6 +1814,7 @@ impl PillApp {
     /// keyboard, the controller and mouse clicks all end up here.
     fn act(&mut self, nav: Nav, ctx: &egui::Context, now: f64) {
         if matches!(nav, Nav::Next | Nav::Prev) {
+            self.moving_pin = false;
             return match self.browse.bumper(nav == Nav::Next) {
                 screens::Bumper::Go(to) => self.go(to, ctx),
                 screens::Bumper::OpenPower => self.browse.open_power(),
@@ -1760,8 +1846,18 @@ impl PillApp {
                 }
                 _ => {}
             },
+            // A picked-up pin moves with the D-pad or the arrows, and any
+            // button puts it down.
+            Screen::Home if self.moving_pin => match nav {
+                Nav::Left => self.step_home_pin(-1, now),
+                Nav::Right => self.step_home_pin(1, now),
+                Nav::Up => self.step_home_pin(-(content::HOME_APP_COLUMNS as isize), now),
+                Nav::Down => self.step_home_pin(content::HOME_APP_COLUMNS as isize, now),
+                _ => self.moving_pin = false,
+            },
             Screen::Home => match nav {
                 Nav::Left | Nav::Right | Nav::Up | Nav::Down => self.home_step(nav),
+                Nav::Move if self.home.zone == Zone::Apps => self.toggle_moving_pin(now),
                 Nav::Accept => match self.home.zone {
                     Zone::Games => {
                         if let Some(game) = self.content.games.get(self.home.game).cloned() {
@@ -1877,6 +1973,8 @@ impl PillApp {
         if screen != self.browse.screen {
             self.springs.reset(widgets::key("tab-fade", 0), 0.0);
         }
+        self.moving_pin = false;
+        self.pin_drag = None;
         self.browse.go(screen);
     }
 
@@ -1996,9 +2094,30 @@ impl PillApp {
         let mut typed = String::new();
         let mut erase = false;
         let mut own_cover = false;
+        let mut pin_steps: Vec<isize> = Vec::new();
+        let arranging = self.browse.screen == Screen::Home
+            && self.query.is_empty()
+            && !self.browse.power_open()
+            && self.home.zone == Zone::Apps;
         ctx.input(|i| {
             // Shift+F4 chooses a picture file; plain F4 steps through covers.
             own_cover = i.key_pressed(Key::F4) && i.modifiers.shift;
+            // On Home's pinned apps, Alt and an arrow moves the focused pin
+            // instead of the focus.
+            let alt_moves = arranging && i.modifiers.alt;
+            if alt_moves {
+                let row = content::HOME_APP_COLUMNS as isize;
+                for (key, step) in [
+                    (Key::ArrowLeft, -1),
+                    (Key::ArrowRight, 1),
+                    (Key::ArrowUp, -row),
+                    (Key::ArrowDown, row),
+                ] {
+                    if i.key_pressed(key) {
+                        pin_steps.push(step);
+                    }
+                }
+            }
             for (key, nav) in [
                 (Key::ArrowLeft, Nav::Left),
                 (Key::ArrowRight, Nav::Right),
@@ -2012,7 +2131,9 @@ impl PillApp {
                 (Key::F4, Nav::Cover),
                 (Key::F5, Nav::Search),
             ] {
-                if i.key_pressed(key) && !(nav == Nav::Cover && own_cover) {
+                let arrow = matches!(nav, Nav::Left | Nav::Right | Nav::Up | Nav::Down);
+                if i.key_pressed(key) && !(nav == Nav::Cover && own_cover) && !(arrow && alt_moves)
+                {
                     actions.push(nav);
                 }
             }
@@ -2034,9 +2155,13 @@ impl PillApp {
             self.opened_by_hover = false;
             self.library_own_cover(ctx, now);
         }
-        if !actions.is_empty() || !typed.is_empty() || erase {
+        if !actions.is_empty() || !typed.is_empty() || erase || !pin_steps.is_empty() {
             // The keyboard is in use: the panel no longer follows the pointer.
             self.opened_by_hover = false;
+        }
+        for step in pin_steps {
+            self.pad_last = false;
+            self.step_home_pin(step, now);
         }
         // Typing on Home goes into the search field, unless the Power menu
         // is open over it.
@@ -2044,6 +2169,7 @@ impl PillApp {
             && !self.browse.power_open()
             && (!typed.is_empty() || erase)
         {
+            self.moving_pin = false;
             if erase {
                 self.query.pop();
             }
@@ -2131,6 +2257,12 @@ impl PillApp {
             }
             return;
         }
+        if self.drag_pin(ctx, pos, now) {
+            return;
+        }
+        if clicked || menu_click || hide_click {
+            self.moving_pin = false;
+        }
         // The lists scroll under the wheel, so what is under a resting pointer
         // changes: it takes the focus. Elsewhere the wheel steps the focus,
         // and a pointer that trembles while the wheel turns must not pull it
@@ -2157,10 +2289,15 @@ impl PillApp {
                 }
             }
             Some(Target::Game(index)) if touched => {
+                self.moving_pin = false;
                 self.home.zone = Zone::Games;
                 self.home.game = index;
             }
             Some(Target::App(index)) if touched => {
+                // The pointer taking the focus puts a picked-up pin down.
+                if index != self.home.app {
+                    self.moving_pin = false;
+                }
                 self.home.zone = Zone::Apps;
                 self.home.app = index;
             }
@@ -2220,11 +2357,68 @@ impl PillApp {
             (_, false) => Nav::Up,
         };
         if self.browse.screen == Screen::Home && steps != 0.0 && self.query.is_empty() {
+            self.moving_pin = false;
             self.home.zone = Zone::Games;
         }
         for _ in 0..steps.abs() as usize {
             self.act(nav, ctx, now);
         }
+    }
+
+    /// Lets the pointer drag a pinned app on Home to a new place. True while
+    /// a drag has the pointer, including the frame it ends on, so the drop
+    /// is not also taken as a click.
+    fn drag_pin(&mut self, ctx: &egui::Context, pos: Option<egui::Pos2>, now: f64) -> bool {
+        let (down, dragging, origin) = ctx.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.is_decidedly_dragging(),
+                i.pointer.press_origin(),
+            )
+        });
+        let count = self.movable_pins();
+        if self.pin_drag.is_none() {
+            let on_home = self.browse.screen == Screen::Home && self.query.is_empty();
+            let (Some(origin), Some(pos)) = (origin, pos) else {
+                return false;
+            };
+            // A press held still is not a drag.
+            if !on_home || !dragging || origin.distance(pos) < PIN_DRAG_START {
+                return false;
+            }
+            let from = hit::pinned_tiles(&self.hits)
+                .find(|(_, tile)| tile.contains(origin))
+                .map(|(index, _)| index);
+            let Some(from) = from.filter(|from| *from < count) else {
+                return false;
+            };
+            self.moving_pin = false;
+            self.home.zone = Zone::Apps;
+            self.home.app = from;
+            self.pin_drag = Some(shell::PinDrag {
+                from,
+                gap: from,
+                at: pos,
+            });
+        }
+        let Some(mut drag) = self.pin_drag else {
+            return false;
+        };
+        if let Some(pos) = pos {
+            drag.at = pos;
+            if let Some(gap) = hit::drop_gap(&self.hits, pos, count) {
+                drag.gap = gap;
+            }
+        }
+        if down {
+            self.pin_drag = Some(drag);
+        } else {
+            self.pin_drag = None;
+            let to = usage::drop_position(drag.from, drag.gap);
+            self.move_home_pin(drag.from, to, now);
+        }
+        ctx.request_repaint();
+        true
     }
 
     // ----- drawing --------------------------------------------------------
@@ -2260,6 +2454,19 @@ impl PillApp {
         let parts: Vec<String> = match self.browse.screen {
             Screen::Home if !self.query.is_empty() => {
                 vec!["Enter  Open".to_owned(), "Esc  Clear".to_owned()]
+            }
+            Screen::Home if self.pin_drag.is_some() => vec!["Drop to place the pin".to_owned()],
+            Screen::Home if self.moving_pin => {
+                vec![key("D-pad", "Arrows", "Move"), key("A", "Enter", "Done")]
+            }
+            Screen::Home if self.home.zone == Zone::Apps && self.home.app < self.movable_pins() => {
+                vec![
+                    key("A", "Enter", "Open"),
+                    pin,
+                    hide,
+                    key("L3", "Alt+\u{2190}\u{2192}", "Move"),
+                    close,
+                ]
             }
             Screen::Home => vec![key("A", "Enter", "Open"), pin, hide, close],
             Screen::Library => {
@@ -2529,6 +2736,8 @@ impl PillApp {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |since| since.as_secs()),
                     pad: self.pad_last,
+                    moving: self.moving_pin,
+                    drag: self.pin_drag,
                 },
                 &mut self.images,
                 &mut self.springs,
@@ -2720,7 +2929,7 @@ impl PillApp {
     }
 
     /// The control test hook. Commands, one per line in `cmd.txt`:
-    /// `toggle`, `key <name>`, `pad <name>`, `text <words>`, `snap <file>`,
+    /// `toggle`, `key <name>` (or `key Alt+<name>`), `pad <name>`, `text <words>`, `snap <file>`,
     /// `look dark|amoled|liquid` (the look, in memory only: the settings
     /// file is not written, so the owner's own choice is untouched),
     /// `glass clear|frosted|smoked` (the glass strength, in memory only in
@@ -2750,6 +2959,11 @@ impl PillApp {
                 match command {
                     "toggle" => self.toggle(ctx),
                     "key" => {
+                        // `key Alt+Left` holds Alt down for the key.
+                        let (modifiers, rest) = match rest.strip_prefix("Alt+") {
+                            Some(rest) => (egui::Modifiers::ALT, rest),
+                            None => (egui::Modifiers::NONE, rest),
+                        };
                         let key = match rest {
                             "Left" => Some(Key::ArrowLeft),
                             "Right" => Some(Key::ArrowRight),
@@ -2767,7 +2981,7 @@ impl PillApp {
                             physical_key: None,
                             pressed: true,
                             repeat: false,
-                            modifiers: egui::Modifiers::NONE,
+                            modifiers,
                         }));
                     }
                     "text" => self.control_events.push(egui::Event::Text(rest.to_owned())),
@@ -2908,6 +3122,13 @@ impl PillApp {
             self.optimize.busy,
             self.optimize.last_result,
         );
+        let pinned: Vec<&str> = c.apps.iter().map(|app| app.name.as_str()).collect();
+        let state = format!(
+            "{state}moving_pin={} | dragging={}\nhome_apps={}\n",
+            self.moving_pin,
+            self.pin_drag.is_some(),
+            pinned.join(", "),
+        );
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("state.txt"), state);
         ctx.request_repaint_after(Duration::from_millis(100));
@@ -2921,6 +3142,20 @@ impl eframe::App for PillApp {
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // A key from the test hook holds its modifiers down for one frame.
+        if std::mem::take(&mut self.control_modifiers) {
+            let none = egui::Modifiers::NONE;
+            raw_input.events.push(egui::Event::ModifiersChanged(none));
+        }
+        let held = self.control_events.iter().find_map(|event| match event {
+            egui::Event::Key { modifiers, .. } if !modifiers.is_none() => Some(*modifiers),
+            _ => None,
+        });
+        if let Some(modifiers) = held {
+            let pressed = egui::Event::ModifiersChanged(modifiers);
+            raw_input.events.push(pressed);
+            self.control_modifiers = true;
+        }
         raw_input.events.append(&mut self.control_events);
     }
 
@@ -2949,10 +3184,10 @@ impl eframe::App for PillApp {
         if self.frames < 5 {
             ctx.request_repaint();
         }
+        self.finish_loading();
         if std::mem::take(&mut self.reload) {
             self.start_loading(&ctx);
         }
-        self.finish_loading();
         self.look_for_artwork(&ctx);
         self.finish_cover_change(&ctx, now);
         if let Some(answer) = self
