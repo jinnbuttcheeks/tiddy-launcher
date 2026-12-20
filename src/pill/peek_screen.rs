@@ -31,6 +31,8 @@ const ROW_STEP: f32 = 56.0;
 const SECTION: f32 = 26.0;
 /// The height of a row in the pane.
 const PANE_ROW: f32 = 34.0;
+/// The most characters a reference's name field holds.
+const NAME_LIMIT: usize = 60;
 
 /// A row of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -465,19 +467,24 @@ impl PeekUi {
         self.save(data_dir).map_or(After::Nothing, After::Say)
     }
 
+    /// The most characters the field being edited holds, or `None` when no
+    /// field is open.
+    pub fn field_limit(&self) -> Option<usize> {
+        match self.editing {
+            Some(Editing::Address(_)) => Some(store::MAX_ADDRESS),
+            Some(_) => Some(NAME_LIMIT),
+            None => None,
+        }
+    }
+
     /// Takes typed text, a paste or Backspace while a field is open.
     pub fn type_text(&mut self, typed: &str, erase: bool) {
-        if self.editing.is_none() {
+        let Some(limit) = self.field_limit() else {
             return;
-        }
+        };
         if erase {
             self.text.pop();
         }
-        let limit = if matches!(self.editing, Some(Editing::Address(_))) {
-            2048
-        } else {
-            60
-        };
         for c in typed.chars().filter(|c| !c.is_control()) {
             if self.text.chars().count() < limit {
                 self.text.push(c);
@@ -1168,5 +1175,17 @@ mod tests {
         };
         assert_eq!(ui.references.find(id).unwrap().1.name, "example.com");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_an_open_field_takes_a_paste() {
+        let mut ui = with_references();
+        assert_eq!(ui.field_limit(), None);
+        ui.type_text("https://example.com", false);
+        assert!(ui.text.is_empty());
+        ui.editing = Some(Editing::Address(Scope::Global));
+        assert_eq!(ui.field_limit(), Some(store::MAX_ADDRESS));
+        ui.editing = Some(Editing::Rename(1));
+        assert_eq!(ui.field_limit(), Some(NAME_LIMIT));
     }
 }

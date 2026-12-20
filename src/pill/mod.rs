@@ -51,6 +51,30 @@ const WHEEL_SCROLL: f32 = 2.5;
 /// How far the pointer must move with the button down on a pinned app
 /// before the app is being dragged, in points.
 const PIN_DRAG_START: f32 = 6.0;
+/// The most characters Home's search field holds.
+const SEARCH_LIMIT: usize = 40;
+
+/// Whether a key press is the paste chord: Ctrl+V, or Shift+Insert as on
+/// other Windows programs.
+fn is_paste_chord(key: Key, modifiers: egui::Modifiers) -> bool {
+    let ctrl_only = modifiers.ctrl && !modifiers.alt && !modifiers.shift;
+    let shift_only = modifiers.shift && !modifiers.alt && !modifiers.ctrl;
+    (key == Key::V && ctrl_only) || (key == Key::Insert && shift_only)
+}
+
+/// Tidies clipboard text for a one-line field: its first line with any
+/// text, without control characters or the spaces around it, and at most
+/// `limit` characters.
+fn clean_paste(text: &str, limit: usize) -> String {
+    text.split(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
+        .map(|line| {
+            let kept: String = line.chars().filter(|c| !c.is_control()).collect();
+            let cut: String = kept.trim().chars().take(limit).collect();
+            cut.trim_end().to_owned()
+        })
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+}
 
 /// How the pill was started.
 #[derive(Debug, Clone, Default)]
@@ -2192,6 +2216,8 @@ impl PillApp {
         let mut erase = false;
         let mut own_cover = false;
         let mut pin_steps: Vec<isize> = Vec::new();
+        let mut pasted: Option<String> = None;
+        let mut paste_chord = false;
         let arranging = self.browse.screen == Screen::Home
             && self.query.is_empty()
             && !self.browse.power_open()
@@ -2245,14 +2271,45 @@ impl PillApp {
             for event in &i.events {
                 match event {
                     egui::Event::Text(text) => typed.push_str(text),
-                    // A pasted address goes into Peek's field.
-                    egui::Event::Paste(text) if self.browse.screen == Screen::Peek => {
-                        typed.push_str(text);
-                    }
+                    // A clipboard backend in egui would hand the paste over
+                    // as text; Tiddy is built without one, so this only
+                    // happens if one is ever added.
+                    egui::Event::Paste(text) => pasted = Some(text.clone()),
+                    // Ctrl+V or Shift+Insert, once per press. Ctrl+V types
+                    // no "v": a key held with Ctrl gives no text.
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if is_paste_chord(*key, *modifiers) => paste_chord = true,
                     _ => {}
                 }
             }
         });
+        // The clipboard is read only for the paste keys, and only while a
+        // field takes typing: Home's search, or a Peek field being edited.
+        let field_limit = if self.browse.power_open() {
+            None
+        } else if self.browse.screen == Screen::Home {
+            Some(SEARCH_LIMIT)
+        } else if self.browse.screen == Screen::Peek {
+            self.peek.field_limit()
+        } else {
+            None
+        };
+        if let Some(limit) = field_limit {
+            // An egui paste and the keys are never both used for one press.
+            let clipboard = match pasted {
+                Some(text) => Some(text),
+                None if paste_chord => crate::win::clipboard_text(),
+                None => None,
+            };
+            if let Some(text) = clipboard {
+                typed.push_str(&clean_paste(&text, limit));
+            }
+        }
         if own_cover && self.browse.screen == Screen::Library {
             self.opened_by_hover = false;
             self.library_own_cover(ctx, now);
@@ -2276,7 +2333,7 @@ impl PillApp {
                 self.query.pop();
             }
             for c in typed.chars().filter(|c| !c.is_control()) {
-                if self.query.chars().count() < 40 {
+                if self.query.chars().count() < SEARCH_LIMIT {
                     self.query.push(c);
                 }
             }
@@ -3063,7 +3120,8 @@ impl PillApp {
     }
 
     /// The control test hook. Commands, one per line in `cmd.txt`:
-    /// `toggle`, `key <name>` (or `key Alt+<name>`), `pad <name>`, `text <words>`, `snap <file>`,
+    /// `toggle`, `key <name>` (or `key Alt+<name>`; `key Ctrl+V` and
+    /// `key Shift+Insert` paste from the real clipboard), `pad <name>`, `text <words>`, `snap <file>`,
     /// `look dark|amoled|liquid` (the look, in memory only: the settings
     /// file is not written, so the owner's own choice is untouched),
     /// `glass clear|frosted|smoked` (the glass strength, in memory only in
@@ -3103,10 +3161,16 @@ impl PillApp {
                     }
                     "toggle" => self.toggle(ctx),
                     "key" => {
-                        // `key Alt+Left` holds Alt down for the key.
-                        let (modifiers, rest) = match rest.strip_prefix("Alt+") {
-                            Some(rest) => (egui::Modifiers::ALT, rest),
-                            None => (egui::Modifiers::NONE, rest),
+                        // `key Alt+Left` holds Alt down for the key;
+                        // `key Ctrl+V` and `key Shift+Insert` paste.
+                        let (modifiers, rest) = if let Some(rest) = rest.strip_prefix("Alt+") {
+                            (egui::Modifiers::ALT, rest)
+                        } else if let Some(rest) = rest.strip_prefix("Ctrl+") {
+                            (egui::Modifiers::CTRL, rest)
+                        } else if let Some(rest) = rest.strip_prefix("Shift+") {
+                            (egui::Modifiers::SHIFT, rest)
+                        } else {
+                            (egui::Modifiers::NONE, rest)
                         };
                         let key = match rest {
                             "Left" => Some(Key::ArrowLeft),
@@ -3118,15 +3182,23 @@ impl PillApp {
                             "Delete" => Some(Key::Delete),
                             "Tab" => Some(Key::Tab),
                             "Backspace" => Some(Key::Backspace),
+                            "V" => Some(Key::V),
+                            "Insert" => Some(Key::Insert),
                             _ => None,
                         };
-                        self.control_events.extend(key.map(|key| egui::Event::Key {
-                            key,
-                            physical_key: None,
-                            pressed: true,
-                            repeat: false,
-                            modifiers,
-                        }));
+                        // Pressed and let go again, so the next press of the
+                        // same key is a new press and not a held key's repeat.
+                        if let Some(key) = key {
+                            for pressed in [true, false] {
+                                self.control_events.push(egui::Event::Key {
+                                    key,
+                                    physical_key: None,
+                                    pressed,
+                                    repeat: false,
+                                    modifiers,
+                                });
+                            }
+                        }
                     }
                     "text" => self.control_events.push(egui::Event::Text(rest.to_owned())),
                     "look" => {
@@ -3501,6 +3573,70 @@ mod tests {
         assert_eq!(tray_click(false, Some(0.1)), None);
         // A later click opens it again.
         assert_eq!(tray_click(false, Some(5.0)), Some(true));
+    }
+
+    #[test]
+    fn a_paste_keeps_one_tidy_line() {
+        assert_eq!(clean_paste("  https://x.com/a  ", 2048), "https://x.com/a");
+        assert_eq!(
+            clean_paste("https://x.com/a\r\nsecond line", 2048),
+            "https://x.com/a"
+        );
+        assert_eq!(
+            clean_paste("\r\n  \nhttps://x.com/a\n", 2048),
+            "https://x.com/a"
+        );
+        assert_eq!(
+            clean_paste("https://x.com/a\u{2028}more", 2048),
+            "https://x.com/a"
+        );
+        assert_eq!(
+            clean_paste("https://x\t.com/\u{7}a\u{1b}", 2048),
+            "https://x.com/a"
+        );
+        assert_eq!(clean_paste(" \r\n\t\u{0} ", 2048), "");
+        assert_eq!(clean_paste("", 2048), "");
+    }
+
+    #[test]
+    fn a_paste_is_cut_to_the_fields_length() {
+        let long = format!("https://x.com/{}", "a".repeat(5000));
+        assert_eq!(clean_paste(&long, 2048).chars().count(), 2048);
+        assert_eq!(clean_paste("Wiki page", 4), "Wiki");
+        // A cut that ends on a space leaves no space at the end.
+        assert_eq!(clean_paste("Wiki page", 5), "Wiki");
+        assert_eq!(clean_paste("\u{e9}t\u{e9} carte", 3), "\u{e9}t\u{e9}");
+    }
+
+    #[test]
+    fn a_rejected_paste_gets_the_same_message_as_a_typed_address() {
+        use crate::peek::store::validate_address;
+        let pasted = clean_paste("  javascript:alert(1)\n", 2048);
+        assert_eq!(
+            validate_address(&pasted),
+            validate_address("javascript:alert(1)")
+        );
+        assert!(validate_address(&pasted).is_err());
+        let good = clean_paste("\thttps://example.com/page\r\n", 2048);
+        assert_eq!(
+            validate_address(&good).as_deref(),
+            Ok("https://example.com/page")
+        );
+    }
+
+    #[test]
+    fn ctrl_v_and_shift_insert_paste_and_nothing_else_does() {
+        use egui::Modifiers;
+        assert!(is_paste_chord(Key::V, Modifiers::CTRL));
+        assert!(is_paste_chord(Key::Insert, Modifiers::SHIFT));
+        assert!(!is_paste_chord(Key::V, Modifiers::NONE));
+        assert!(!is_paste_chord(Key::V, Modifiers::SHIFT));
+        assert!(!is_paste_chord(Key::V, Modifiers::CTRL | Modifiers::SHIFT));
+        // Ctrl+Alt is AltGr on many layouts, which types characters.
+        assert!(!is_paste_chord(Key::V, Modifiers::CTRL | Modifiers::ALT));
+        assert!(!is_paste_chord(Key::Insert, Modifiers::NONE));
+        assert!(!is_paste_chord(Key::Insert, Modifiers::CTRL));
+        assert!(!is_paste_chord(Key::C, Modifiers::CTRL));
     }
 
     #[test]

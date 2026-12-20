@@ -334,6 +334,10 @@ fn main() -> eframe::Result {
     let mut options = eframe::NativeOptions {
         viewport: tiddy::pill::viewport(display, saved.look.theme().form),
         renderer: eframe::Renderer::Wgpu,
+        // Tiddy is built without egui's clipboard, which would swallow
+        // Ctrl+V and Shift+Insert and paste nothing. With its shortcuts off
+        // the keys reach Tiddy, which reads the clipboard itself.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     // DirectX 12 presenting through DirectComposition is the one way found

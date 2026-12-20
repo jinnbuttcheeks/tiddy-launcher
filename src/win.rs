@@ -327,6 +327,69 @@ impl Win {
     }
 }
 
+/// The most UTF-16 units read from the clipboard. A paste only ever fills
+/// a short field, so anything past this is never looked at.
+const CLIPBOARD_MAX_UNITS: usize = 64 * 1024;
+/// How many times opening the clipboard is tried, 10 ms apart.
+const CLIPBOARD_TRIES: usize = 5;
+
+/// The clipboard's text, if it holds any.
+///
+/// Called only when the owner presses the paste keys while a text field is
+/// being edited; Tiddy never watches the clipboard. Text longer than
+/// [`CLIPBOARD_MAX_UNITS`] is cut short.
+pub fn clipboard_text() -> Option<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
+    // Another program may hold the clipboard for a moment, as clipboard
+    // history does right after a copy: a few short tries ride that out.
+    let opened = (0..CLIPBOARD_TRIES).any(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: opening the clipboard takes no pointers.
+        unsafe { OpenClipboard(None) }.is_ok()
+    });
+    if !opened {
+        return None;
+    }
+    // SAFETY: the clipboard is open on this thread, and is closed again
+    // right after the read.
+    unsafe {
+        let text = read_clipboard_text();
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+/// Reads the open clipboard's Unicode text.
+///
+/// # Safety
+///
+/// The clipboard must be open on this thread.
+unsafe fn read_clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::GetClipboardData;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    // SAFETY: the clipboard is open, so the handle it gives stays valid
+    // until it is closed; the memory is read only between GlobalLock and
+    // GlobalUnlock, and never past the size Windows reports for it.
+    unsafe {
+        let handle = GetClipboardData(u32::from(CF_UNICODETEXT.0)).ok()?;
+        let memory = HGLOBAL(handle.0);
+        let units = (GlobalSize(memory) / 2).min(CLIPBOARD_MAX_UNITS);
+        let data = GlobalLock(memory).cast::<u16>();
+        if data.is_null() {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(data, units);
+        let end = slice.iter().position(|&unit| unit == 0).unwrap_or(units);
+        let text = String::from_utf16_lossy(&slice[..end]);
+        let _ = GlobalUnlock(memory);
+        Some(text)
+    }
+}
+
 fn bring_to_front(hwnd: isize) {
     let hwnd = HWND(hwnd as *mut _);
     // SAFETY: the handle came from a live window; these calls tolerate a
