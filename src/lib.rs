@@ -8,6 +8,7 @@ pub mod autostart;
 pub mod clock;
 pub mod content;
 pub mod desktop;
+pub mod gpu;
 pub mod hotkeys;
 pub mod images;
 pub mod launch;

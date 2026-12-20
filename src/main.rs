@@ -346,6 +346,9 @@ fn main() -> eframe::Result {
         create.instance_descriptor.backends = wgpu::Backends::DX12;
         create.instance_descriptor.backend_options.dx12.presentation_system =
             wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        // Small memory blocks and a descriptor heap sized for what Tiddy
+        // draws, so the resting sliver holds little video memory.
+        create.device_descriptor = std::sync::Arc::new(|_| tiddy::gpu::device_descriptor());
         options.wgpu_options.wgpu_setup = WgpuSetup::CreateNew(create);
     }
     eframe::run_native(
