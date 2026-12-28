@@ -239,6 +239,23 @@ fn this_pc_lines(lab: &mut Lab, scratch: &Path) {
     lab.time("this PC, nothing changed", 50, || {
         assert!(reader.load_if_changed(&data, &settings).is_none());
     });
+    // The pictures Home shows, as they load after having been let go of.
+    let ctx = egui::Context::default();
+    let mut pictures = |name: &str, size: u32, paths: Vec<PathBuf>| {
+        if paths.is_empty() {
+            return;
+        }
+        let name = format!("this PC, load {} {name}", paths.len());
+        lab.time(&name, 7, || {
+            let mut images = Images::default();
+            load_all(&ctx, &mut images, &paths, size)
+        });
+    };
+    let games = &first.games;
+    pictures("covers", 480, games.iter().filter_map(|game| game.cover.clone()).collect());
+    pictures("backgrounds", 900, games.iter().filter_map(|game| game.hero.clone()).collect());
+    pictures("background", 900, games.iter().filter_map(|game| game.hero.clone()).take(1).collect());
+    pictures("logos", 400, games.iter().filter_map(|game| game.logo.clone()).collect());
 }
 
 fn drawing_lines(lab: &mut Lab) {
@@ -290,12 +307,12 @@ fn drawing_lines(lab: &mut Lab) {
 }
 
 /// Waits until every picture asked for has been decoded or has failed.
-fn load_all(ctx: &egui::Context, images: &mut Images, paths: &[PathBuf]) -> usize {
+fn load_all(ctx: &egui::Context, images: &mut Images, paths: &[PathBuf], size: u32) -> usize {
     let give_up = Instant::now() + Duration::from_secs(60);
     loop {
         let ready = paths
             .iter()
-            .filter(|path| images.get(ctx, path, 480).is_some())
+            .filter(|path| images.get(ctx, path, size).is_some())
             .count();
         if images.idle() || Instant::now() > give_up {
             return ready;
@@ -321,7 +338,7 @@ fn picture_lines(lab: &mut Lab, scratch: &Path) {
     let ctx = egui::Context::default();
     lab.time("load 24 covers, 600x900", 7, || {
         let mut images = Images::default();
-        assert_eq!(load_all(&ctx, &mut images, &covers), covers.len());
+        assert_eq!(load_all(&ctx, &mut images, &covers, 480), covers.len());
     });
     // Pictures that are missing, empty, cut short or not pictures at all
     // must fail quietly, and only once.
@@ -343,7 +360,7 @@ fn picture_lines(lab: &mut Lab, scratch: &Path) {
     .collect();
     lab.time("load 4 broken pictures", 7, || {
         let mut images = Images::default();
-        assert_eq!(load_all(&ctx, &mut images, &bad), 0);
+        assert_eq!(load_all(&ctx, &mut images, &bad, 480), 0);
     });
 }
 
