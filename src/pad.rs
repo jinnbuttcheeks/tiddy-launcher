@@ -43,6 +43,11 @@ pub enum Nav {
     /// F6 on the keyboard: the focused game's own page. On Home the Y
     /// button opens it too.
     Setup,
+    /// Right stick left and right: the song before, and the next one.
+    SongBack,
+    SongNext,
+    /// Right stick down: play or pause.
+    SongToggle,
 }
 
 pub const DPAD_UP: u16 = 0x0001;
@@ -185,6 +190,34 @@ pub fn direction(buttons: u16, stick_x: i16, stick_y: i16) -> Option<Nav> {
     })
 }
 
+/// The right stick, whose pushes are the music's buttons. One push is one
+/// press: the stick has to come back towards the middle before the next.
+#[derive(Debug, Clone, Default)]
+struct SongStick {
+    pushed: bool,
+}
+
+impl SongStick {
+    fn update(&mut self, x: i16, y: i16) -> Option<Nav> {
+        let (x, y) = (i32::from(x), i32::from(y));
+        let far = x.abs().max(y.abs());
+        if self.pushed {
+            self.pushed = far >= STICK_THRESHOLD / 2;
+            return None;
+        }
+        if far < STICK_THRESHOLD {
+            return None;
+        }
+        self.pushed = true;
+        if x.abs() >= y.abs() {
+            Some(if x > 0 { Nav::SongNext } else { Nav::SongBack })
+        } else {
+            // XInput reports up as positive. Up does nothing.
+            (y < 0).then_some(Nav::SongToggle)
+        }
+    }
+}
+
 /// The actions for buttons that went down between two readings. Holding a
 /// button produces nothing more. Menu is ignored while View is held, so the
 /// Home chord does not also open a menu.
@@ -220,6 +253,8 @@ pub struct Reading {
     pub buttons: u16,
     pub stick_x: i16,
     pub stick_y: i16,
+    pub right_x: i16,
+    pub right_y: i16,
 }
 
 /// Everything remembered about one controller between readings.
@@ -227,6 +262,7 @@ pub struct Reading {
 pub struct PadState {
     previous_buttons: u16,
     repeat: NavRepeat,
+    songs: SongStick,
     chord: ChordTracker,
     /// True until the first reading after connecting, so buttons already held
     /// when the launcher gains the focus do not act.
@@ -247,6 +283,7 @@ impl PadState {
         Self {
             previous_buttons: 0,
             repeat: NavRepeat::default(),
+            songs: SongStick::default(),
             chord: ChordTracker::new(hold_ms),
             fresh: true,
         }
@@ -269,10 +306,12 @@ impl PadState {
             // Treat whatever is held right now as already handled.
             let held = direction(reading.buttons, reading.stick_x, reading.stick_y);
             self.repeat.update(held, now_ms);
+            self.songs.update(reading.right_x, reading.right_y);
         } else {
             let held = direction(reading.buttons, reading.stick_x, reading.stick_y);
             navigation.extend(self.repeat.update(held, now_ms));
             navigation.extend(map_buttons(self.previous_buttons, reading.buttons));
+            navigation.extend(self.songs.update(reading.right_x, reading.right_y));
         }
         self.previous_buttons = reading.buttons;
         Outcome { navigation, home }
@@ -295,6 +334,8 @@ pub fn read(index: u32) -> Reading {
             | trigger_buttons(state.Gamepad.bLeftTrigger, state.Gamepad.bRightTrigger),
         stick_x: state.Gamepad.sThumbLX,
         stick_y: state.Gamepad.sThumbLY,
+        right_x: state.Gamepad.sThumbRX,
+        right_y: state.Gamepad.sThumbRY,
     }
 }
 
@@ -513,8 +554,7 @@ mod tests {
         Reading {
             connected: true,
             buttons,
-            stick_x: 0,
-            stick_y: 0,
+            ..Reading::default()
         }
     }
 
@@ -706,6 +746,32 @@ mod tests {
     }
 
     #[test]
+    fn a_push_of_the_right_stick_is_one_press_of_the_players_buttons() {
+        let mut pad = PadState::new(1000);
+        let at = |right_x, right_y| Reading {
+            connected: true,
+            right_x,
+            right_y,
+            ..Reading::default()
+        };
+        pad.update(at(0, 0), true, 0);
+        assert_eq!(pad.update(at(30000, 0), true, 16).navigation, [Nav::SongNext]);
+        // Held, or trembling round the threshold, it is still one push.
+        assert_eq!(pad.update(at(16000, 0), true, 900).navigation, []);
+        assert_eq!(pad.update(at(17000, 0), true, 916).navigation, []);
+        assert_eq!(pad.update(at(0, 0), true, 932).navigation, []);
+        assert_eq!(pad.update(at(-30000, 0), true, 948).navigation, [Nav::SongBack]);
+        pad.update(at(0, 0), true, 964);
+        assert_eq!(pad.update(at(0, -30000), true, 980).navigation, [Nav::SongToggle]);
+        pad.update(at(0, 0), true, 996);
+        assert_eq!(pad.update(at(0, 30000), true, 1012).navigation, []);
+        // Already pushed when Tiddy comes to the front: not a press.
+        pad.update(at(0, 0), false, 1028);
+        pad.update(at(30000, 0), true, 1044);
+        assert_eq!(pad.update(at(30000, 0), true, 1060).navigation, []);
+    }
+
+    #[test]
     fn pad_stick_steps_and_repeats() {
         let mut pad = PadState::new(1000);
         pad.update(held(0), true, 0);
@@ -713,7 +779,7 @@ mod tests {
             connected: true,
             buttons: 0,
             stick_x: 32767,
-            stick_y: 0,
+            ..Reading::default()
         };
         assert_eq!(pad.update(right, true, 16).navigation, [Nav::Right]);
         assert_eq!(pad.update(right, true, 200).navigation, []);

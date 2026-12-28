@@ -14,6 +14,11 @@ pub enum Icon {
     Power,
     Search,
     Play,
+    Pause,
+    /// The song before.
+    SongBack,
+    /// The next song.
+    SongNext,
     /// Tiddy Peek: a globe, for web references.
     Peek,
     /// A loudspeaker.
@@ -115,6 +120,18 @@ pub fn draw(painter: &Painter, icon: Icon, centre: Pos2, size: f32, colour: Colo
                 colour,
                 Stroke::NONE,
             ));
+        }
+        Icon::Pause => {
+            line(&[(9.0, 6.0), (9.0, 18.0)]);
+            line(&[(15.0, 6.0), (15.0, 18.0)]);
+        }
+        Icon::SongBack => {
+            line(&[(6.5, 6.0), (6.5, 18.0)]);
+            closed(&[(18.0, 6.5), (18.0, 17.5), (10.0, 12.0)]);
+        }
+        Icon::SongNext => {
+            line(&[(17.5, 6.0), (17.5, 18.0)]);
+            closed(&[(6.0, 6.5), (6.0, 17.5), (14.0, 12.0)]);
         }
         Icon::Peek => {
             // The outline, one meridian as an ellipse, and the equator.

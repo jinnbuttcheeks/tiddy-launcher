@@ -13,6 +13,7 @@ pub mod peek_screen;
 mod quick;
 mod setup_page;
 pub mod shell;
+mod song;
 mod sound_tab;
 pub mod state;
 
@@ -169,6 +170,7 @@ enum DesktopAction {
     ShowCpuTemp,
     ShowGpuLoad,
     ShowFps,
+    ShowMusic,
 }
 
 /// The choices for how long the pointer rests on the pill before the
@@ -451,6 +453,11 @@ pub struct PillApp {
     pointer_ignored: bool,
     /// The Sound tab, while it is on screen.
     sound: Option<sound_tab::SoundTab>,
+    /// The player on this PC, while the pill or the panel is in use.
+    music: Option<song::Music>,
+    /// Test hook: made-up songs are playing. A test copy never asks
+    /// Windows about real ones.
+    made_up_songs: bool,
     /// Test hook: egui has yet to be told that the pointer is not there.
     pointer_leaves: bool,
     /// Test hook: how many pointer events have reached the window.
@@ -657,6 +664,8 @@ impl PillApp {
             peek_forced: None,
             pointer_ignored: false,
             sound: None,
+            music: None,
+            made_up_songs: false,
             pointer_leaves: false,
             pointer_events: 0,
             hover_since: None,
@@ -2016,6 +2025,10 @@ impl PillApp {
                 switch("   Frame rate", self.settings.readings.fps),
             ),
             (
+                DesktopAction::ShowMusic,
+                switch("Show music", self.settings.show_music),
+            ),
+            (
                 DesktopAction::HideOverGames,
                 switch("Hide over games", self.settings.hide_over_games),
             ),
@@ -2306,6 +2319,10 @@ impl PillApp {
                 crate::afterburner::set_shown(self.settings.readings);
                 self.save_settings();
             }
+            DesktopAction::ShowMusic => {
+                self.settings.show_music = !self.settings.show_music;
+                self.save_settings();
+            }
             DesktopAction::HideOverGames => {
                 self.settings.hide_over_games = !self.settings.hide_over_games;
                 self.save_settings();
@@ -2558,6 +2575,9 @@ impl PillApp {
     /// Carries out one step or action on whichever tab is showing. The
     /// keyboard, the controller and mouse clicks all end up here.
     fn act(&mut self, nav: Nav, ctx: &egui::Context, now: f64) {
+        if let Some(press) = song::press_of(nav) {
+            return self.press_song(press);
+        }
         if matches!(nav, Nav::Next | Nav::Prev) {
             self.moving_pin = false;
             return match self.browse.bumper(nav == Nav::Next) {
@@ -2921,6 +2941,7 @@ impl PillApp {
             && !self.browse.power_open()
             && self.home.zone == Zone::Apps;
         self.enter_repeats = false;
+        let music = self.song().is_some();
         ctx.input(|i| {
             self.enter_repeats = i.events.iter().any(|event| {
                 matches!(event, egui::Event::Key { key: Key::Enter, pressed: true, repeat: true, .. })
@@ -2946,6 +2967,21 @@ impl PillApp {
             // Ctrl+Enter runs the focused item as administrator once, and
             // Ctrl+Delete has it always do so, or stop.
             let ctrl = i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
+            // Ctrl with the arrows and the space bar are the player's
+            // buttons while there is a song. Held down is one press.
+            let song_keys = ctrl && music;
+            if song_keys {
+                for event in &i.events {
+                    if let egui::Event::Key { key, pressed: true, repeat: false, .. } = event {
+                        actions.extend(match key {
+                            Key::ArrowLeft => Some(Nav::SongBack),
+                            Key::ArrowRight => Some(Nav::SongNext),
+                            Key::Space => Some(Nav::SongToggle),
+                            _ => None,
+                        });
+                    }
+                }
+            }
             let (enter, delete) = if ctrl {
                 (Nav::Admin, Nav::AlwaysAdmin)
             } else {
@@ -2966,8 +3002,9 @@ impl PillApp {
                 (Key::F6, Nav::Setup),
             ] {
                 let arrow = matches!(nav, Nav::Left | Nav::Right | Nav::Up | Nav::Down);
-                if i.key_pressed(key) && !(nav == Nav::Cover && own_cover) && !(arrow && alt_moves)
-                {
+                let taken = arrow
+                    && (alt_moves || (song_keys && matches!(nav, Nav::Left | Nav::Right)));
+                if i.key_pressed(key) && !(nav == Nav::Cover && own_cover) && !taken {
                     actions.push(nav);
                 }
             }
@@ -3147,6 +3184,17 @@ impl PillApp {
             }
             return;
         }
+        // The player's buttons are there on every tab. What is being
+        // dragged keeps the pointer until it is let go.
+        if let Some(Target::Song(press)) = target
+            && self.pin_drag.is_none()
+            && !self.dragging_volume()
+        {
+            if clicked {
+                self.press_song(press);
+            }
+            return;
+        }
         if self.setup.is_some() && !matches!(target, Some(Target::Tab(_))) {
             let touched = moved || clicked || menu_click;
             return self.setup_pointer(target, pos, touched, clicked, menu_click, scroll, now);
@@ -3227,7 +3275,7 @@ impl PillApp {
             let after = self.peek.click(index, &self.data_dir);
             self.peek_after(after, now);
         } else if self.browse.screen != Screen::Sound
-            && target.is_some_and(|target| !matches!(target, Target::Tab(_) | Target::Filter | Target::Setup))
+            && target.is_some_and(|target| !matches!(target, Target::Tab(_) | Target::Filter | Target::Setup | Target::Song(_)))
         {
             if clicked {
                 self.act(Nav::Accept, ctx, now);
@@ -3618,11 +3666,21 @@ impl PillApp {
         // The clock sits in the middle of the pill, or at its left when the
         // readings are beside it, and slides to the panel's top-left corner
         // as it opens. The sliver is too small to hold it.
+        // With a song beside it, it makes room by moving to the right.
+        let beside_song = stats_text.is_none() && self.song().is_some();
+        let aside = self
+            .springs
+            .value(widgets::key("song-clock", 0), f32::from(u8::from(beside_song)), dt);
         let pill_centre = if line.is_some() {
             Pos2::new(pill.left() + 46.0, pill.center().y)
         } else {
-            pill.center()
+            let right = pill.right() - 46.0;
+            Pos2::new(widgets::lerp(pill.center().x, right, aside), pill.center().y)
         };
+        if beside_song && reading {
+            let fade = ((shown - 0.5) * 2.0) * (1.0 - progress * 2.0) * aside;
+            self.draw_pill_song(painter, &theme, pill, pill.right() - 86.0, fade);
+        }
         let open_spot = Pos2::new(
             panel_rect.right() - crate::ui::theme::size::PAD - 34.0,
             panel_rect.top() + crate::ui::theme::size::HEADER / 2.0,
@@ -3652,7 +3710,10 @@ impl PillApp {
             return;
         }
         // The search line, with the readings and the date before the clock.
-        shell::header(
+        // A song takes the date's room, and gives way to a search.
+        let song = self.song().is_some() && (self.query.is_empty() || self.setup.is_some());
+        let date = clock.date_text();
+        let taken_from = shell::header(
             painter,
             card,
             &theme,
@@ -3660,8 +3721,11 @@ impl PillApp {
             if self.setup.is_some() { "" } else { &self.query },
             self.browse.screen == Screen::Home && self.setup.is_none(),
             stats_text.as_deref(),
-            &clock.date_text(),
+            (!song).then_some(date.as_str()),
         );
+        if song {
+            self.draw_song(painter, &theme, card, taken_from, alpha);
+        }
         let icon_cache = self.data_dir.join("cache");
         // Lay out against the full-size panel so nothing shifts as it grows.
         // A tab that has just been switched to fades in and rises a little.
@@ -3958,7 +4022,7 @@ impl PillApp {
     /// click|open|settings|quit` (as if the notification area's icon was
     /// clicked or its menu used), `wakes` (how often each recurring source
     /// has run, to `wakes.txt`), `pointer off|on` (whether the real pointer
-    /// counts) and `quit` (close this copy). A copy run through this hook
+    /// counts), `song on|off` (made-up songs) and `quit` (close this copy). A copy run through this hook
     /// never starts a game or an app, and never carries out Sleep, Restart,
     /// Shut down or Sign out.
     fn run_control(&mut self, ctx: &egui::Context, progress: f32) {
@@ -4018,6 +4082,7 @@ impl PillApp {
                             "F5" => Some(Key::F5),
                             "F6" => Some(Key::F6),
                             "M" => Some(Key::M),
+                            "Space" => Some(Key::Space),
                             _ => None,
                         };
                         // Pressed and let go again, so the next press of the
@@ -4033,6 +4098,12 @@ impl PillApp {
                                 });
                             }
                         }
+                    }
+                    // `song on|off`: made-up songs, with nothing asked of
+                    // the player on this PC.
+                    "song" => {
+                        self.made_up_songs = rest == "on";
+                        ctx.request_repaint();
                     }
                     "text" => self.control_events.push(egui::Event::Text(rest.to_owned())),
                     // `mouse move|down|up <x> <y>`, in points within the window: a
@@ -4244,6 +4315,9 @@ impl PillApp {
                             "Prev" => Some(Nav::Prev),
                             "Admin" => Some(Nav::Admin),
                             "AlwaysAdmin" => Some(Nav::AlwaysAdmin),
+                            "SongBack" => Some(Nav::SongBack),
+                            "SongToggle" => Some(Nav::SongToggle),
+                            "SongNext" => Some(Nav::SongNext),
                             _ => None,
                         };
                         // Kept apart from the controller's own steps: what
@@ -4317,7 +4391,10 @@ impl PillApp {
         );
         let pinned: Vec<&str> = c.apps.iter().map(|app| app.name.as_str()).collect();
         let state = format!(
-            "{state}moving_pin={} | dragging={}\nhome_apps={}\nadmin_waiting={} | admin_marked={}\n",
+            "{state}song={}\nmoving_pin={} | dragging={}\nhome_apps={}\nadmin_waiting={} | admin_marked={}\n",
+            self.song().map_or_else(String::new, |song| {
+                format!("{} | {}", song.title, if song.playing { "playing" } else { "paused" })
+            }),
             self.moving_pin,
             self.pin_drag.is_some(),
             pinned.join(", "),
@@ -4519,6 +4596,7 @@ impl eframe::App for PillApp {
         self.take_tray_commands(&ctx, now);
         self.handle_input(&ctx, window, now);
         self.follow_sound(&ctx, now);
+        self.follow_song(&ctx, now);
         self.follow_admin(now);
         self.place_window(&ctx);
 

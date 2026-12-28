@@ -45,6 +45,9 @@ pub struct Settings {
     pub show_readings: bool,
     /// Which of the readings are shown.
     pub readings: crate::afterburner::Shown,
+    /// Show what is playing, with its buttons, on the pill and the panel.
+    /// While off, Windows is not asked about it at all.
+    pub show_music: bool,
     /// List the Library with the games played last first, then the rest by
     /// name. Off lists every game by name.
     pub library_recent_first: bool,
@@ -196,6 +199,7 @@ impl Default for Settings {
             hover_open_ms: Some(400),
             show_readings: true,
             readings: crate::afterburner::Shown::default(),
+            show_music: true,
             library_recent_first: false,
             small_covers: false,
             hide_over_games: false,

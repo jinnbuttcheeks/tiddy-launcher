@@ -57,6 +57,7 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 <td width="50%" valign="top">
 
 ### Tune
+- **Music**: the song that is playing, with its cover and buttons, in the top bar of the panel
 - **Sound**: choose the headset or speakers, and set the volume of the PC, each app and the microphone
 - **Optimize**: switch off background services and sign-in tasks you do not use, each one undoable
 - **Desktop**: arrange icons into groups, keep them tidy, hide the taskbar
@@ -139,6 +140,8 @@ Tiddy uses these when they are there and works the same without them.
 | Change a volume on Sound | Left and right arrow keys, drag the slider | D-pad |
 | Mute on Sound | `M`, click the speaker | A |
 | Move between volumes and outputs on Sound | `F5` | Y |
+| Play or pause the music | `Ctrl+Space`, click the button | Right stick down |
+| Song before, next song | `Ctrl+Left`, `Ctrl+Right`, click the buttons | Right stick left, right |
 | Next cover for a game | `F4` | Right stick click |
 | Use your own picture as a cover | `Shift+F4` | |
 | Scroll a list | Mouse wheel | |
@@ -203,6 +206,20 @@ A change made elsewhere, such as with the volume keys, shows at once.
 Windows tells Tiddy about it, so nothing is checked on a timer, and Tiddy
 listens only while the tab is on screen. It reads names and levels, never
 the sound itself.
+
+## Music
+
+While a player has a song on, the panel's top bar shows its cover, name
+and artist with the buttons for the song before, pause and the next one, on
+every tab. The date makes room for it, and it makes room for a search. With
+the pointer on the pill, the song shows beside the clock, unless the game
+readings are there. A new song never pops up.
+
+It works with every player that reports its songs to Windows, as Spotify
+and most browsers do. Windows tells Tiddy when the song changes, so nothing
+is checked on a timer, and Tiddy listens only while the pill is under the
+pointer or the panel is open. Nothing about your music is saved or sent.
+**Settings**, **Show music** turns it off.
 
 ## Running something as administrator
 

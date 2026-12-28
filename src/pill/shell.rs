@@ -70,7 +70,8 @@ fn caps(painter: &Painter, pos: Pos2, anchor: Align2, text: &str, colour: Color3
 /// The search line across the top of the panel. It is a line of text, not
 /// a box: typing anywhere on Home fills it. On the right, the readings
 /// (while a game is running) and the date; the clock sits after them and
-/// is drawn by the caller, since it travels there from the pill.
+/// is drawn by the caller, since it travels there from the pill. Without a
+/// `date` its room is free. Returns where what is on the right begins.
 pub fn header(
     painter: &Painter,
     panel: Rect,
@@ -79,8 +80,8 @@ pub fn header(
     query: &str,
     searching_here: bool,
     stats: Option<&str>,
-    date: &str,
-) {
+    date: Option<&str>,
+) -> f32 {
     let c = |colour: Color32| colour.gamma_multiply(alpha);
     let y = panel.top() + size::HEADER / 2.0;
     hairline(
@@ -128,25 +129,29 @@ pub fn header(
     }
     // Right to left from where the clock begins.
     let mut right = panel.right() - size::PAD - 78.0;
-    let date = w::text(
-        painter,
-        Pos2::new(right, y),
-        Align2::RIGHT_CENTER,
-        date,
-        w::font(type_size::SMALL, Weight::Regular),
-        c(theme.low),
-    );
-    right = date.left() - 16.0;
+    if let Some(date) = date {
+        let date = w::text(
+            painter,
+            Pos2::new(right, y),
+            Align2::RIGHT_CENTER,
+            date,
+            w::font(type_size::SMALL, Weight::Regular),
+            c(theme.low),
+        );
+        right = date.left() - 16.0;
+    }
     if let Some(stats) = stats {
-        w::text(
+        right = w::text(
             painter,
             Pos2::new(right, y),
             Align2::RIGHT_CENTER,
             stats,
             w::font(type_size::SMALL, Weight::Semibold),
             c(theme.mid),
-        );
+        )
+        .left();
     }
+    right
 }
 
 /// The icon rail: the everyday screens at the top, the seldom-used ones at

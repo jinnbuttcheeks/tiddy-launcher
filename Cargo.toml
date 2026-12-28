@@ -61,6 +61,9 @@ windows = { version = "0.101", features = [
     "UI_Composition",
     "UI_Composition_Desktop",
     "Foundation_Numerics",
+    # What is playing, and its cover.
+    "Media_Control",
+    "Storage_Streams",
 ] }
 # Named for the code that lets Windows call Tiddy; `windows` is built on it.
 windows-core = "0.101"

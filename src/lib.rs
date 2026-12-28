@@ -19,6 +19,7 @@ pub mod library;
 pub mod mixer;
 pub mod model;
 pub mod monitors;
+pub mod music;
 pub mod pad;
 pub mod peek;
 pub mod perf;
