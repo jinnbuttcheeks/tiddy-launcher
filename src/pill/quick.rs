@@ -145,6 +145,10 @@ impl PillApp {
                     self.say("Type a number, or up or down", now);
                 }
             }
+            // Nor does it change how loud the owner's PC is.
+            Command::Sound(_) if self.launch.control.is_some() => {
+                self.say(format!("Test copy: would do {title}"), now);
+            }
             Command::Sound(change) => {
                 let (tx, rx) = channel();
                 let ctx = ctx.clone();

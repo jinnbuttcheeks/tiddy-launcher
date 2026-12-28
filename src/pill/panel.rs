@@ -670,6 +670,7 @@ fn command_icon(command: &crate::commands::Command) -> Icon {
     use crate::commands::Command;
     match command {
         Command::Sound(_) | Command::Type("vol ") => Icon::Sound,
+        Command::Go(crate::ui::screens::Screen::Sound) => Icon::Sound,
         Command::Readings => Icon::Optimize,
         Command::Tidy | Command::PutBack | Command::Taskbar => Icon::Desktop,
         Command::Folder(_) => Icon::Folder,

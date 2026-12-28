@@ -16,6 +16,7 @@ pub mod hotkeys;
 pub mod images;
 pub mod launch;
 pub mod library;
+pub mod mixer;
 pub mod model;
 pub mod monitors;
 pub mod pad;

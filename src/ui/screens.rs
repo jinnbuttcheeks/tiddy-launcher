@@ -10,6 +10,8 @@ pub enum Screen {
     Home,
     Library,
     Apps,
+    /// The sound output in use, and every volume.
+    Sound,
     /// Tiddy Peek's web references. On the rail only while Peek is on.
     Peek,
     /// Desktop tidy-up and the taskbar switch.
@@ -21,10 +23,11 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub const ALL: [Screen; 7] = [
+    pub const ALL: [Screen; 8] = [
         Screen::Home,
         Screen::Library,
         Screen::Apps,
+        Screen::Sound,
         Screen::Peek,
         Screen::Desktop,
         Screen::Optimize,
@@ -37,6 +40,7 @@ impl Screen {
             Screen::Home => "Home",
             Screen::Library => "Library",
             Screen::Apps => "Apps",
+            Screen::Sound => "Sound",
             Screen::Peek => "Peek",
             Screen::Desktop => "Desktop",
             Screen::Optimize => "Optimize",
@@ -340,11 +344,11 @@ impl Browse {
             });
         }
         match (forward, self.screen) {
-            // Peek sits between Apps and Desktop while it is on.
-            (true, Screen::Apps) if self.peek => Bumper::Go(Screen::Peek),
+            // Peek sits between Sound and Desktop while it is on.
+            (true, Screen::Sound) if self.peek => Bumper::Go(Screen::Peek),
             (false, Screen::Desktop) if self.peek => Bumper::Go(Screen::Peek),
             (true, Screen::Peek) => Bumper::Go(Screen::Desktop),
-            (false, Screen::Peek) => Bumper::Go(Screen::Apps),
+            (false, Screen::Peek) => Bumper::Go(Screen::Sound),
             (true, screen) if screen == Screen::last() => Bumper::OpenPower,
             (false, screen) if screen == Screen::first() => Bumper::OpenPower,
             (true, screen) => Bumper::Go(screen.next()),
@@ -378,7 +382,8 @@ mod tests {
     fn bumpers_cycle_through_the_screens_and_wrap() {
         assert_eq!(Screen::Home.next(), Screen::Library);
         assert_eq!(Screen::Library.next(), Screen::Apps);
-        assert_eq!(Screen::Apps.next(), Screen::Desktop);
+        assert_eq!(Screen::Apps.next(), Screen::Sound);
+        assert_eq!(Screen::Sound.next(), Screen::Desktop);
         assert_eq!(Screen::Desktop.next(), Screen::Optimize);
         assert_eq!(Screen::Optimize.next(), Screen::Settings);
         assert_eq!(Screen::Settings.next(), Screen::Home);
@@ -405,13 +410,13 @@ mod tests {
     #[test]
     fn the_bumpers_stop_at_peek_only_while_it_is_on() {
         let mut browse = Browse::default();
-        browse.go(Screen::Apps);
+        browse.go(Screen::Sound);
         assert_eq!(browse.bumper(true), Bumper::Go(Screen::Desktop));
         browse.peek = true;
         assert_eq!(browse.bumper(true), Bumper::Go(Screen::Peek));
         browse.go(Screen::Peek);
         assert_eq!(browse.bumper(true), Bumper::Go(Screen::Desktop));
-        assert_eq!(browse.bumper(false), Bumper::Go(Screen::Apps));
+        assert_eq!(browse.bumper(false), Bumper::Go(Screen::Sound));
         browse.go(Screen::Desktop);
         assert_eq!(browse.bumper(false), Bumper::Go(Screen::Peek));
     }

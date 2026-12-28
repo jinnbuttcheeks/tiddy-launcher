@@ -7,9 +7,9 @@
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE_ACTIVE, ERole, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eCommunications, eConsole,
-    eMultimedia, eRender,
+    AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eCommunications,
+    eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -49,7 +49,7 @@ impl Level {
     }
 
     /// The state `change` leads to. Choosing a volume turns the sound on.
-    fn after(self, change: Change) -> Self {
+    pub fn after(self, change: Change) -> Self {
         match change {
             Change::To(percent) => Self { percent: percent.min(100), muted: false },
             Change::By(step) => Self {
@@ -95,13 +95,136 @@ fn read(output: &IAudioEndpointVolume) -> windows::core::Result<Level> {
 fn with_output<T>(
     work: impl FnOnce(&IAudioEndpointVolume) -> windows::core::Result<T>,
 ) -> Result<T, String> {
+    with_end(eRender, eMultimedia, work)
+        .map_err(|error| format!("The volume could not be changed: {error}"))
+}
+
+/// Calls `work` for the volume of the default output or microphone.
+fn with_end<T>(
+    flow: EDataFlow,
+    role: ERole,
+    work: impl FnOnce(&IAudioEndpointVolume) -> windows::core::Result<T>,
+) -> Result<T, String> {
     // SAFETY: calls on live interfaces with plain values.
     with_devices(|devices| unsafe {
-        let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
-        let output: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
-        work(&output)
+        let device = devices.GetDefaultAudioEndpoint(flow, role)?;
+        let end: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+        work(&end)
     })
-    .map_err(|error| format!("The volume could not be changed: {error}"))
+}
+
+/// Sets the volume and whether it is off. A volume that already reads as
+/// the one asked for is left alone, so that muting does not round it.
+fn put(end: &IAudioEndpointVolume, to: Level) -> windows::core::Result<()> {
+    // SAFETY: calls on a live interface with plain values and no event
+    // context.
+    unsafe {
+        let now = read(end)?;
+        if now.percent != to.percent {
+            end.SetMasterVolumeLevelScalar(f32::from(to.percent.min(100)) / 100.0, std::ptr::null())?;
+        }
+        if now.muted != to.muted {
+            end.SetMute(to.muted, std::ptr::null())?;
+        }
+    }
+    Ok(())
+}
+
+/// Sets the default output's volume.
+pub fn set_level(to: Level) -> Result<(), String> {
+    with_output(|output| put(output, to))
+}
+
+/// The default microphone's volume.
+pub fn microphone() -> Result<Level, String> {
+    with_end(eCapture, eConsole, read)
+}
+
+/// Sets the default microphone's volume.
+pub fn set_microphone(to: Level) -> Result<(), String> {
+    with_end(eCapture, eConsole, |microphone| put(microphone, to))
+        .map_err(|error| format!("The microphone could not be changed: {error}"))
+}
+
+/// Every program that has sound open, by name, with its volume. One that
+/// has it open more than once counts once, as loud as its loudest.
+pub fn programs() -> Result<Vec<(String, Level)>, String> {
+    let mut found: Vec<(String, Level)> = Vec::new();
+    each_program(|program, volume| {
+        let level = read_app(volume)?;
+        match found.iter_mut().find(|(name, _)| name == program) {
+            Some((_, known)) => {
+                known.percent = known.percent.max(level.percent);
+                known.muted &= level.muted;
+            }
+            None => found.push((program.to_owned(), level)),
+        }
+        Ok(())
+    })?;
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
+}
+
+/// Sets the volume of `program` wherever it has sound open.
+pub fn set_program(program: &str, to: Level) -> Result<(), String> {
+    let mut any = false;
+    each_program(|name, volume| {
+        if name == program {
+            any = true;
+            let now = read_app(volume)?;
+            // SAFETY: calls on a live interface with plain values and no
+            // event context.
+            unsafe {
+                if now.percent != to.percent {
+                    volume.SetMasterVolume(f32::from(to.percent.min(100)) / 100.0, std::ptr::null())?;
+                }
+                if now.muted != to.muted {
+                    volume.SetMute(to.muted, std::ptr::null())?;
+                }
+            }
+        }
+        Ok(())
+    })
+    .map_err(|error| format!("The app's volume could not be changed: {error}"))?;
+    if any { Ok(()) } else { Err("That app has no sound open any more".to_owned()) }
+}
+
+fn read_app(volume: &ISimpleAudioVolume) -> windows::core::Result<Level> {
+    // SAFETY: calls on a live interface that only return values.
+    unsafe {
+        Ok(Level {
+            percent: (volume.GetMasterVolume()? * 100.0).round() as u8,
+            muted: volume.GetMute()?.as_bool(),
+        })
+    }
+}
+
+/// Calls `work` for every sound a program has open, with the program's file
+/// name. Windows' own sounds and Tiddy itself are passed over.
+fn each_program(
+    mut work: impl FnMut(&str, &ISimpleAudioVolume) -> windows::core::Result<()>,
+) -> Result<(), String> {
+    each_session(|_, _, control, volume| {
+        // SAFETY: calls on a live interface that only return values.
+        let (system, state, process) = unsafe {
+            (
+                control.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK,
+                control.GetState(),
+                control.GetProcessId(),
+            )
+        };
+        let (false, Ok(state), Ok(process)) = (system, state, process) else {
+            return Ok(());
+        };
+        if state == AudioSessionStateExpired || process == std::process::id() {
+            return Ok(());
+        }
+        let program = crate::peek::window::file_name(&crate::peek::window::program_of(process));
+        if program.is_empty() || program == "tiddy.exe" {
+            return Ok(());
+        }
+        work(&program, volume)
+    })
 }
 
 /// The uses Windows keeps a default output for, in the order the rest of
@@ -193,6 +316,21 @@ pub fn set_default(role: usize, output: &str) -> Result<(), String> {
     }
 }
 
+/// Makes `output` the default for every use, or for none: if Windows
+/// refuses one of them, those already changed are put back.
+pub fn use_everywhere(output: &str) -> Result<(), String> {
+    let before = defaults()?;
+    for (role, _) in before.iter().enumerate().filter(|(_, was)| *was != output) {
+        if let Err(error) = set_default(role, output) {
+            for (role, was) in before.iter().enumerate().take(role).filter(|(_, was)| *was != output) {
+                let _ = set_default(role, was);
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 /// The volume of every app that has sound open, on every output that is on.
 pub fn volumes() -> Result<Vec<AppVolume>, String> {
     let mut volumes = Vec::new();
@@ -270,7 +408,7 @@ fn each_session(
 }
 
 /// The outputs that are plugged in and on.
-fn active(devices: &IMMDeviceEnumerator) -> windows::core::Result<Vec<IMMDevice>> {
+pub(crate) fn active(devices: &IMMDeviceEnumerator) -> windows::core::Result<Vec<IMMDevice>> {
     // SAFETY: calls on live interfaces with plain values.
     unsafe {
         let all = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
@@ -341,6 +479,9 @@ mod tests {
         assert!(outputs.iter().all(|output| !output.name.is_empty()));
         assert!(defaults.iter().all(|id| outputs.iter().any(|output| output.id == *id)));
         assert!(volumes.iter().all(|app| (0.0..=1.0).contains(&app.volume)));
+        let (programs, microphone) = (programs().unwrap(), microphone());
+        println!("{programs:?}\n{microphone:?}");
+        assert!(programs.iter().all(|(name, level)| name != "tiddy.exe" && level.percent <= 100));
     }
 
     /// Chooses the output for calls that is chosen already, which changes

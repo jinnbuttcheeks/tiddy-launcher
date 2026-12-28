@@ -13,6 +13,7 @@ pub mod peek_screen;
 mod quick;
 mod setup_page;
 pub mod shell;
+mod sound_tab;
 pub mod state;
 
 use std::collections::HashSet;
@@ -448,6 +449,8 @@ pub struct PillApp {
     /// Test hook: the real pointer is not there for this copy, so that
     /// someone using the PC does not take part in the test.
     pointer_ignored: bool,
+    /// The Sound tab, while it is on screen.
+    sound: Option<sound_tab::SoundTab>,
     /// Test hook: egui has yet to be told that the pointer is not there.
     pointer_leaves: bool,
     /// Test hook: how many pointer events have reached the window.
@@ -653,6 +656,7 @@ impl PillApp {
             hovering: false,
             peek_forced: None,
             pointer_ignored: false,
+            sound: None,
             pointer_leaves: false,
             pointer_events: 0,
             hover_since: None,
@@ -2676,6 +2680,7 @@ impl PillApp {
                     _ => {}
                 }
             }
+            Screen::Sound => self.sound_act(nav, now),
             Screen::Peek => {
                 let after = self.peek.act(nav, &self.data_dir);
                 self.peek_after(after, now);
@@ -2854,7 +2859,10 @@ impl PillApp {
             self.opened_by_hover = false;
         }
         // Notes being typed keep it open too.
-        if self.opened_by_hover && !self.writing_notes() && self.shell.phase() == Phase::Open {
+        if self.opened_by_hover
+            && !self.writing_notes()
+            && !self.dragging_volume()
+            && self.shell.phase() == Phase::Open {
             if pointer_on {
                 self.left_since = None;
             } else {
@@ -3059,6 +3067,17 @@ impl PillApp {
             self.pad_last = false;
             self.act(action, ctx, now);
         }
+        // Held down, it is still one press.
+        let mute = ctx.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key: Key::M, pressed: true, repeat: false, .. })
+            })
+        });
+        if mute && self.browse.screen == Screen::Sound && !self.browse.power_open() {
+            self.pad_last = false;
+            self.opened_by_hover = false;
+            self.sound_mute(now);
+        }
     }
 
     fn handle_pointer(&mut self, ctx: &egui::Context, window: Rect, now: f64) {
@@ -3132,6 +3151,12 @@ impl PillApp {
             let touched = moved || clicked || menu_click;
             return self.setup_pointer(target, pos, touched, clicked, menu_click, scroll, now);
         }
+        if self.browse.screen == Screen::Sound && !matches!(target, Some(Target::Tab(_))) {
+            self.sound_pointer(ctx, target, moved || clicked, clicked, now);
+            if scroll == 0.0 {
+                return;
+            }
+        }
         if self.drag_pin(ctx, pos, now) {
             return;
         }
@@ -3187,6 +3212,7 @@ impl PillApp {
                 Screen::Apps => self.browse.apps.focus = index,
                 Screen::Optimize => self.optimize.focus_on(index),
                 Screen::Peek => self.peek.focus_on(index),
+                Screen::Sound => {}
                 Screen::Desktop | Screen::Settings => {
                     if let Some((action, _)) = self.list_rows().get(index) {
                         self.set_list_focus(*action);
@@ -3200,7 +3226,9 @@ impl PillApp {
         {
             let after = self.peek.click(index, &self.data_dir);
             self.peek_after(after, now);
-        } else if target.is_some_and(|target| !matches!(target, Target::Tab(_) | Target::Filter | Target::Setup)) {
+        } else if self.browse.screen != Screen::Sound
+            && target.is_some_and(|target| !matches!(target, Target::Tab(_) | Target::Filter | Target::Setup))
+        {
             if clicked {
                 self.act(Nav::Accept, ctx, now);
             } else if menu_click {
@@ -3425,6 +3453,11 @@ impl PillApp {
                 .map(|(on_pad, on_keys, does)| key(on_pad, on_keys, does))
                 .collect(),
             Screen::Desktop => vec![key("A", "Enter", "Choose"), close],
+            Screen::Sound => self
+                .sound_hints()
+                .into_iter()
+                .map(|(on_pad, on_keys, does)| key(on_pad, on_keys, does))
+                .collect(),
         };
         let hint = parts.join("   \u{b7}   ");
         (hint, false)
@@ -3723,6 +3756,7 @@ impl PillApp {
                 &mut self.springs,
                 &mut self.hits,
             ),
+            Screen::Sound => self.draw_sound(&frame, now),
             Screen::Peek => {}
         }
         let (note, is_message) = self.note(now);
@@ -3882,6 +3916,7 @@ impl PillApp {
                     "Add an app".to_owned()
                 })
             }
+            Screen::Sound => self.sound_focused_name(),
             Screen::Peek => Some(format!("{:?}", self.peek.focused())),
             Screen::Desktop | Screen::Settings => {
                 self.list_rows()
@@ -3980,7 +4015,9 @@ impl PillApp {
                             "Insert" => Some(Key::Insert),
                             "Home" => Some(Key::Home),
                             "End" => Some(Key::End),
+                            "F5" => Some(Key::F5),
                             "F6" => Some(Key::F6),
+                            "M" => Some(Key::M),
                             _ => None,
                         };
                         // Pressed and let go again, so the next press of the
@@ -4462,6 +4499,7 @@ impl eframe::App for PillApp {
         self.follow_pointer();
         self.take_tray_commands(&ctx, now);
         self.handle_input(&ctx, window, now);
+        self.follow_sound(&ctx, now);
         self.follow_admin(now);
         self.place_window(&ctx);
 

@@ -77,6 +77,7 @@ type Entry = (&'static [&'static str], &'static str, Command);
 /// Every fixed command: its names, the shortest first, and its title.
 const ENTRIES: &[Entry] = &[
     (&["vol", "volume", "sound"], "Volume", Command::Type("vol ")),
+    (&["mixer", "outputs", "headphones", "microphone"], "Sound outputs and volumes", Command::Go(Screen::Sound)),
     (&["mute", "unmute"], "Sound off or on", Command::Sound(Change::Mute)),
     (&["temp", "temps", "temperature", "temperatures", "fps"], "Temperatures and frame rate", Command::Readings),
     (&["tidy", "clean desktop"], "Tidy the desktop", Command::Tidy),

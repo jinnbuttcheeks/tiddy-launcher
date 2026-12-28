@@ -18,6 +18,9 @@ pub enum Icon {
     Peek,
     /// A loudspeaker.
     Sound,
+    /// A speaker that is off.
+    Muted,
+    Microphone,
     Folder,
 }
 
@@ -127,6 +130,18 @@ pub fn draw(painter: &Painter, icon: Icon, centre: Pos2, size: f32, colour: Colo
             closed(&[(4.0, 9.8), (7.6, 9.8), (12.4, 5.6), (12.4, 18.4), (7.6, 14.2), (4.0, 14.2)]);
             line(&arc((12.4, 12.0), 4.2, -45.0, 45.0));
             line(&arc((12.4, 12.0), 7.8, -45.0, 45.0));
+        }
+        Icon::Muted => {
+            closed(&[(4.0, 9.8), (7.6, 9.8), (12.4, 5.6), (12.4, 18.4), (7.6, 14.2), (4.0, 14.2)]);
+            line(&[(16.0, 9.6), (20.8, 14.4)]);
+            line(&[(20.8, 9.6), (16.0, 14.4)]);
+        }
+        Icon::Microphone => {
+            let mut body = arc((12.0, 7.0), 3.0, 180.0, 360.0);
+            body.extend(arc((12.0, 11.4), 3.0, 0.0, 180.0));
+            closed(&body);
+            line(&arc((12.0, 11.4), 6.2, 0.0, 180.0));
+            line(&[(12.0, 17.6), (12.0, 20.6)]);
         }
         Icon::Folder => closed(&[
             (4.0, 6.0),

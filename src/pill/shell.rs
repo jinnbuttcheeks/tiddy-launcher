@@ -16,7 +16,8 @@ use crate::ui::widgets::{self as w, Springs, Weight};
 
 /// The screens the rail shows at its top: the ones used every day. Peek is
 /// shown only while it is on.
-const PRIMARY: [Screen; 4] = [Screen::Home, Screen::Library, Screen::Apps, Screen::Peek];
+const PRIMARY: [Screen; 5] =
+    [Screen::Home, Screen::Library, Screen::Apps, Screen::Sound, Screen::Peek];
 /// The ones at its foot: set up once, then seldom opened. The Power button
 /// sits below them, at the very foot.
 const UTILITY: [Screen; 3] = [Screen::Desktop, Screen::Optimize, Screen::Settings];
@@ -26,6 +27,7 @@ fn icon_of(screen: Screen) -> Icon {
         Screen::Home => Icon::Home,
         Screen::Library => Icon::Library,
         Screen::Apps => Icon::Apps,
+        Screen::Sound => Icon::Sound,
         Screen::Peek => Icon::Peek,
         Screen::Desktop => Icon::Desktop,
         Screen::Optimize => Icon::Optimize,
