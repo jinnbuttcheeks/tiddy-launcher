@@ -34,8 +34,9 @@ impl Index {
     }
 
     /// Up to `most` entries that match `query`, best first: names that begin
-    /// with it, then names with a word that does, then names that hold it
-    /// anywhere. Case makes no difference. An empty query matches nothing.
+    /// with it, then names with a word that does, then names it is short for
+    /// ("pz" for Project Zomboid, "mc" for Minecraft), then names that hold
+    /// it anywhere. Case makes no difference. An empty query matches nothing.
     pub fn find(&self, query: &str, most: usize) -> Vec<usize> {
         let query = query.trim().to_lowercase();
         if query.is_empty() {
@@ -43,9 +44,14 @@ impl Index {
         }
         // The names are in order already, so the first ones found of each
         // kind are the best of that kind.
-        let mut found: [Vec<usize>; 3] = Default::default();
+        let mut found: [Vec<usize>; 5] = Default::default();
         for (name, place) in &self.names {
-            let Some(kind) = kind_of_match(name, &query) else {
+            let short = || short_for(name, &query).map(|initials| if initials { 2 } else { 3 });
+            let Some(kind) = (match kind_of_match(name, &query) {
+                Some(4) => short().or(Some(4)),
+                None => short(),
+                kind => kind,
+            }) else {
                 continue;
             };
             if found[kind].len() < most {
@@ -55,6 +61,11 @@ impl Index {
                 }
             }
         }
+        // Two letters are a short name; three or four that begin a name are
+        // more likely its beginning, and then looser matches only distract.
+        if query.len() > 2 && !(found[0].is_empty() && found[1].is_empty()) {
+            found[3].clear();
+        }
         let mut best = found.concat();
         best.truncate(most);
         best
@@ -62,7 +73,7 @@ impl Index {
 }
 
 /// How `name` matches `query`: 0 at its start, 1 at the start of a later
-/// word, 2 elsewhere. Both are in lower case.
+/// word, 4 elsewhere. Both are in lower case.
 fn kind_of_match(name: &str, query: &str) -> Option<usize> {
     let first = name.find(query)?;
     if first == 0 {
@@ -74,7 +85,30 @@ fn kind_of_match(name: &str, query: &str) -> Option<usize> {
             .next_back()
             .is_none_or(|before| !before.is_alphanumeric())
     });
-    Some(if starts_a_word { 1 } else { 2 })
+    Some(if starts_a_word { 1 } else { 4 })
+}
+
+/// Whether `query`, two to four letters, is short for `name`: the first
+/// letters of its words (`Some(true)`), or its first letter and others that
+/// follow in its first word (`Some(false)`). Both are in lower case.
+fn short_for(name: &str, query: &str) -> Option<bool> {
+    let letters = query.as_bytes();
+    if !(2..=4).contains(&letters.len())
+        || name.as_bytes().first() != letters.first()
+        || !letters.iter().all(u8::is_ascii_alphanumeric)
+    {
+        return None;
+    }
+    let words = || name.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
+    let mut initials = words().filter_map(|word| word.bytes().next());
+    if letters.iter().all(|letter| initials.next() == Some(*letter)) {
+        return Some(true);
+    }
+    let mut first = words().next()?.bytes();
+    letters
+        .iter()
+        .all(|letter| first.any(|have| have == *letter))
+        .then_some(false)
 }
 
 #[cfg(test)]
@@ -136,6 +170,27 @@ mod tests {
         let entries = [game("Raft"), app("Brave")];
         assert_eq!(names("  RAF ", &entries), ["Raft"]);
         assert_eq!(names("bRaVe", &entries), ["Brave"]);
+    }
+
+    #[test]
+    fn short_names_find_what_they_stand_for() {
+        let entries = [
+            game("Minecraft"),
+            game("Project Zomboid"),
+            app("Discord"),
+            app("Podcasts"),
+            app("Brave"),
+        ];
+        assert_eq!(names("mc", &entries), ["Minecraft"]);
+        assert_eq!(names("pz", &entries), ["Project Zomboid"]);
+        assert_eq!(names("dc", &entries), ["Discord", "Podcasts"]);
+        assert_eq!(names("br", &entries), ["Brave"]);
+        // Not from the middle of a name, nor out of order.
+        assert!(names("cm", &entries).is_empty());
+        // The beginning of a name leaves looser matches out.
+        let entries = [game("Raft"), app("Radio Fun")];
+        assert_eq!(names("raf", &entries), ["Raft"]);
+        assert_eq!(names("rf", &entries), ["Radio Fun", "Raft"]);
     }
 
     #[test]

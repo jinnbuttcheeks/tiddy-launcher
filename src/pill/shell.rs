@@ -97,7 +97,7 @@ pub fn header(
     let left = Pos2::new(panel.left() + size::RAIL + size::PAD, y);
     if query.is_empty() {
         let hint = if searching_here {
-            "Search games and apps"
+            "Search, or type a command"
         } else {
             "Tiddy"
         };
@@ -328,6 +328,10 @@ pub struct HomeView<'a> {
     pub query: &'a str,
     pub results: &'a [Found],
     pub result_focus: usize,
+    /// The commands among the results.
+    pub commands: &'a [crate::commands::Row],
+    /// The focused command waits for a second press.
+    pub confirming: bool,
     /// Seconds since 1970, for "2 h ago".
     pub now: u64,
     /// True when a controller was used last, so its buttons are named.
@@ -377,6 +381,8 @@ pub fn home(
             view.content,
             frame.area.top() + 6.0,
             view.results,
+            view.commands,
+            view.confirming,
             view.result_focus,
             images,
             springs,

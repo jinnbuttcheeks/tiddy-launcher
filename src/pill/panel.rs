@@ -12,6 +12,7 @@ use super::hit::{Hit, Target};
 use crate::content::Content;
 use crate::images::Images;
 use crate::model::{App, Game};
+use crate::ui::icons::{self, Icon};
 use crate::ui::grid::Grid;
 use crate::ui::optimize::{Entry, OptimizeAction, OptimizeState};
 use crate::ui::screens::{
@@ -59,6 +60,8 @@ impl Default for HomeFocus {
 pub enum Found {
     Game(usize),
     App(usize),
+    /// A place in the list of commands found.
+    Command(usize),
 }
 
 /// What every tab needs to draw itself.
@@ -554,6 +557,8 @@ pub(super) fn search_results(
     content: &Content,
     top: f32,
     results: &[Found],
+    commands: &[crate::commands::Row],
+    confirming: bool,
     result_focus: usize,
     images: &mut Images,
     springs: &mut Springs,
@@ -564,7 +569,7 @@ pub(super) fn search_results(
             painter,
             Pos2::new(frame.area.left() + 18.0, top + 26.0),
             Align2::LEFT_CENTER,
-            "Nothing matches",
+            "Nothing matches. Type ? to see what you can do.",
             w::font(15.0, Weight::Regular),
             frame.c(MUTED),
         );
@@ -618,27 +623,61 @@ pub(super) fn search_results(
                 }
                 None => continue,
             },
+            Found::Command(i) => match commands.get(i) {
+                Some(row) => {
+                    icons::draw(
+                        painter,
+                        command_icon(&row.command),
+                        thumb.center(),
+                        22.0,
+                        frame.c(frame.accent),
+                    );
+                    (row.title.as_str(), row.kind.as_str())
+                }
+                None => continue,
+            },
         };
-        w::text_elided(
-            painter,
-            Pos2::new(row.left() + 68.0, row.center().y),
-            row.width() - 150.0,
-            name,
-            w::font(16.0, Weight::Semibold),
-            frame.c(INK),
-        );
-        w::text(
+        let (kind, tone) = if focused && confirming {
+            ("Press again to confirm", INK)
+        } else {
+            (kind, MUTED)
+        };
+        let kind = w::text(
             painter,
             Pos2::new(row.right() - 18.0, row.center().y),
             Align2::RIGHT_CENTER,
             kind,
             w::font(13.0, Weight::Regular),
-            frame.c(MUTED),
+            frame.c(tone),
+        );
+        w::text_elided(
+            painter,
+            Pos2::new(row.left() + 68.0, row.center().y),
+            kind.left() - row.left() - 68.0 - 16.0,
+            name,
+            w::font(16.0, Weight::Semibold),
+            frame.c(INK),
         );
         hits.push(Hit {
             rect: row,
             target: Target::Item(index),
         });
+    }
+}
+
+/// The picture that stands for a command.
+fn command_icon(command: &crate::commands::Command) -> Icon {
+    use crate::commands::Command;
+    match command {
+        Command::Sound(_) | Command::Type("vol ") => Icon::Sound,
+        Command::Readings => Icon::Optimize,
+        Command::Tidy | Command::PutBack | Command::Taskbar => Icon::Desktop,
+        Command::Folder(_) => Icon::Folder,
+        Command::Page(_) => Icon::Peek,
+        Command::Go(crate::ui::screens::Screen::Optimize) => Icon::Optimize,
+        Command::Go(_) => Icon::Settings,
+        Command::Type(_) | Command::Close(_) => Icon::Apps,
+        Command::Power(_) | Command::CloseTiddy => Icon::Power,
     }
 }
 

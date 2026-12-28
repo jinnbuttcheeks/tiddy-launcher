@@ -10,6 +10,7 @@ pub mod ghost;
 pub mod hit;
 pub mod panel;
 pub mod peek_screen;
+mod quick;
 pub mod shell;
 pub mod state;
 
@@ -418,6 +419,18 @@ pub struct PillApp {
     /// The names to search, made when the library was read.
     search_index: search::Index,
     result_focus: usize,
+    /// The quick commands among the results.
+    commands: Vec<crate::commands::Row>,
+    /// The apps with a window open, while "close" is typed.
+    running: Option<Vec<crate::commands::Running>>,
+    /// The result waiting for a second press, and when it was asked.
+    command_confirm: Option<(usize, f64)>,
+    /// What a command that is still working will come to.
+    command_news: Option<Receiver<Result<String, String>>>,
+    /// What each search opened last.
+    picks: crate::commands::Picks,
+    /// The Enter key is being held, and this press is only its repeat.
+    enter_repeats: bool,
     /// Clickable areas from the last frame drawn.
     hits: Vec<Hit>,
     last_pointer: Option<Pos2>,
@@ -557,6 +570,7 @@ impl PillApp {
         }
         let app = Self {
             launch,
+            picks: store::load(&data_dir, quick::PICKS_FILE),
             data_dir,
             settings,
             win,
@@ -604,6 +618,11 @@ impl PillApp {
             results: Vec::new(),
             search_index: search::Index::default(),
             result_focus: 0,
+            commands: Vec::new(),
+            running: None,
+            command_confirm: None,
+            command_news: None,
+            enter_repeats: false,
             hits: Vec::new(),
             last_pointer: None,
             hovering: false,
@@ -1236,6 +1255,7 @@ impl PillApp {
             Screen::Home if searching => match *self.results.get(self.result_focus)? {
                 Found::Game(i) => ItemRef::Game(c.all_games.get(i)?),
                 Found::App(i) => ItemRef::App(c.all_apps.get(i)?),
+                Found::Command(_) => return None,
             },
             Screen::Home => match self.home.zone {
                 Zone::Games => ItemRef::Game(c.games.get(self.home.game)?),
@@ -1470,40 +1490,6 @@ impl PillApp {
             let _ = tx.send(marks);
         });
         self.admin_marks_news = Some(rx);
-    }
-
-    /// Recomputes the search results for the current query.
-    fn update_results(&mut self) {
-        let game_count = self.content.all_games.len();
-        self.results = self
-            .search_index
-            .find(&self.query, panel::MAX_RESULTS)
-            .into_iter()
-            .map(|index| {
-                if index < game_count {
-                    Found::Game(index)
-                } else {
-                    Found::App(index - game_count)
-                }
-            })
-            .collect();
-        self.result_focus = self.result_focus.min(self.results.len().saturating_sub(1));
-    }
-
-    fn open_result(&mut self, index: usize, now: f64) {
-        match self.results.get(index).copied() {
-            Some(Found::Game(i)) => {
-                if let Some(game) = self.content.all_games.get(i).cloned() {
-                    self.start_game(&game, now);
-                }
-            }
-            Some(Found::App(i)) => {
-                if let Some(app) = self.content.all_apps.get(i).cloned() {
-                    self.open_app(&app, now);
-                }
-            }
-            None => {}
-        }
     }
 
     /// Pin on Home: keep the focused game or app on Home, or stop keeping it.
@@ -2549,8 +2535,13 @@ impl PillApp {
                     self.result_focus =
                         (self.result_focus + 1).min(self.results.len().saturating_sub(1));
                 }
-                Nav::Accept => self.open_result(self.result_focus, now),
-                // Back clears the search before it closes the panel.
+                Nav::Accept => self.open_result(self.result_focus, ctx, now),
+                // Back takes back a first press, then clears the search,
+                // before it closes the panel.
+                Nav::Back if self.command_waits(now) => {
+                    self.command_confirm = None;
+                    self.toast = None;
+                }
                 Nav::Back => {
                     self.query.clear();
                     self.update_results();
@@ -2854,7 +2845,11 @@ impl PillApp {
             && self.query.is_empty()
             && !self.browse.power_open()
             && self.home.zone == Zone::Apps;
+        self.enter_repeats = false;
         ctx.input(|i| {
+            self.enter_repeats = i.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key: Key::Enter, pressed: true, repeat: true, .. })
+            });
             // Shift+F4 chooses a picture file; plain F4 steps through covers.
             own_cover = i.key_pressed(Key::F4) && i.modifiers.shift;
             // On Home's pinned apps, Alt and an arrow moves the focused pin
@@ -3266,6 +3261,13 @@ impl PillApp {
             return (parts.join("   \u{b7}   "), false);
         }
         let parts: Vec<String> = match self.browse.screen {
+            Screen::Home if self.command_waits(now) => confirm,
+            Screen::Home
+                if !self.query.is_empty()
+                    && matches!(self.results.get(self.result_focus), Some(Found::Command(_))) =>
+            {
+                vec!["Enter  Do it".to_owned(), "Esc  Clear".to_owned()]
+            }
             Screen::Home if !self.query.is_empty() => vec![
                 "Enter  Open".to_owned(),
                 "Ctrl+Enter  As admin".to_owned(),
@@ -3562,6 +3564,8 @@ impl PillApp {
                     query: &self.query,
                     results: &self.results,
                     result_focus: self.result_focus,
+                    commands: &self.commands,
+                    confirming: self.command_waits(now),
                     now: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |since| since.as_secs()),
@@ -3749,6 +3753,7 @@ impl PillApp {
             Screen::Home if !self.query.is_empty() => match self.results.get(self.result_focus) {
                 Some(Found::Game(i)) => c.all_games.get(*i).map(|g| g.name.clone()),
                 Some(Found::App(i)) => c.all_apps.get(*i).map(|a| a.name.clone()),
+                Some(Found::Command(i)) => self.commands.get(*i).map(|row| row.title.clone()),
                 None => None,
             },
             Screen::Home => match self.home.zone {
@@ -4305,6 +4310,7 @@ impl eframe::App for PillApp {
             }
         }
         self.take_optimize_news(now);
+        self.take_command_news(now);
         if let Some(message) = self.peek.take_message() {
             self.say(message, now);
         }

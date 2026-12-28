@@ -387,6 +387,13 @@ impl PeekUi {
             .collect()
     }
 
+    /// Shows one reference on the tab, as choosing it in the strip does.
+    pub fn show(&mut self, id: u64) {
+        if let Some(index) = self.entries().iter().position(|entry| *entry == Entry::Reference(id)) {
+            self.click(index, Path::new(""));
+        }
+    }
+
     /// Keeps the reference shown if it is still listed; otherwise the one
     /// whose window is open, the default for the game, or the first.
     fn choose_current(&mut self) {

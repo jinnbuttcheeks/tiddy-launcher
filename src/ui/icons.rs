@@ -16,6 +16,9 @@ pub enum Icon {
     Play,
     /// Tiddy Peek: a globe, for web references.
     Peek,
+    /// A loudspeaker.
+    Sound,
+    Folder,
 }
 
 /// Points along an arc of a circle, angles in degrees clockwise from the
@@ -120,6 +123,19 @@ pub fn draw(painter: &Painter, icon: Icon, centre: Pos2, size: f32, colour: Colo
             closed(&meridian);
             line(&[(4.0, 12.0), (20.0, 12.0)]);
         }
+        Icon::Sound => {
+            closed(&[(4.0, 9.8), (7.6, 9.8), (12.4, 5.6), (12.4, 18.4), (7.6, 14.2), (4.0, 14.2)]);
+            line(&arc((12.4, 12.0), 4.2, -45.0, 45.0));
+            line(&arc((12.4, 12.0), 7.8, -45.0, 45.0));
+        }
+        Icon::Folder => closed(&[
+            (4.0, 6.0),
+            (9.6, 6.0),
+            (11.6, 8.4),
+            (20.0, 8.4),
+            (20.0, 18.6),
+            (4.0, 18.6),
+        ]),
     }
 }
 
