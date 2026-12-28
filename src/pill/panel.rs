@@ -19,8 +19,6 @@ use crate::ui::screens::{
 };
 use crate::ui::widgets::{self as w, Springs, Weight};
 
-/// Fill of the pill and the panel.
-pub const GROUND: Color32 = Color32::from_rgb(12, 12, 13);
 /// Fill of tiles and fields, one tone step up from the ground.
 /// It is a thin veil of white, not a solid grey, so the panel's colour
 /// shows through it.
@@ -89,18 +87,6 @@ pub struct Frame<'a> {
 impl Frame<'_> {
     pub(super) fn c(&self, color: Color32) -> Color32 {
         color.gamma_multiply(self.alpha)
-    }
-
-    /// This frame for the section that comes in `index`th: each section
-    /// starts a little after the one before, fading in and rising into place.
-    pub fn stage(&self, index: usize) -> Self {
-        let delay = 0.13 * index as f32;
-        let t = w::ease_out(((self.enter - delay) / (1.0 - 0.39)).clamp(0.0, 1.0));
-        Self {
-            alpha: self.fade * t,
-            area: self.area.translate(Vec2::new(0.0, (1.0 - t) * 12.0)),
-            ..*self
-        }
     }
 
     /// A painter that cannot draw outside the tab's area.

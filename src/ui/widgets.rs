@@ -156,9 +156,18 @@ pub fn text_elided(
     font: FontId,
     color: Color32,
 ) {
-    let mut job = LayoutJob::simple_singleline(content.to_owned(), font, color);
+    let mut job = LayoutJob::simple_singleline(content.to_owned(), font.clone(), color);
     job.wrap = TextWrapping::truncate_at_width(max_width);
-    let galley = painter.layout_job(job);
+    let mut galley = painter.layout_job(job);
+    if galley.elided {
+        // Cut after a word, the space before the ellipsis goes too.
+        let kept = galley.rows.first().map_or(0, |row| row.glyphs.len());
+        let cut: String = content.chars().take(kept.saturating_sub(1)).collect();
+        let word = cut.trim_end();
+        if word.len() < cut.len() {
+            galley = painter.layout_no_wrap(format!("{word}…"), font, color);
+        }
+    }
     let pos = Pos2::new(left_center.x, left_center.y - galley.size().y / 2.0);
     painter.galley(pos, galley, color);
 }
@@ -210,56 +219,9 @@ pub fn fit_left(texture: &TextureHandle, bounds: Rect) -> Rect {
     )
 }
 
-/// A controller button glyph: a filled disc with a letter.
-pub fn button_glyph(
-    painter: &Painter,
-    center: Pos2,
-    radius: f32,
-    letter: &str,
-    fill: Color32,
-    ink: Color32,
-) {
-    painter.circle_filled(center, radius, fill);
-    painter.text(
-        center,
-        Align2::CENTER_CENTER,
-        letter,
-        font(radius * 1.15, Weight::Bold),
-        ink,
-    );
-}
-
 /// Scales `rect` about its centre.
 pub fn scaled(rect: Rect, scale: f32) -> Rect {
     Rect::from_center_size(rect.center(), rect.size() * scale)
-}
-
-/// A vertical black scrim over `rect`, from `top_alpha` at the top to `bottom_alpha` at the bottom.
-pub fn scrim_vertical(painter: &Painter, rect: Rect, top_alpha: f32, bottom_alpha: f32) {
-    let top = Color32::from_black_alpha((top_alpha.clamp(0.0, 1.0) * 255.0) as u8);
-    let bottom = Color32::from_black_alpha((bottom_alpha.clamp(0.0, 1.0) * 255.0) as u8);
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.left_top(), top);
-    mesh.colored_vertex(rect.right_top(), top);
-    mesh.colored_vertex(rect.right_bottom(), bottom);
-    mesh.colored_vertex(rect.left_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(egui::Shape::mesh(mesh));
-}
-
-/// A horizontal black scrim over `rect`, from `left_alpha` at the left to `right_alpha` at the right.
-pub fn scrim_horizontal(painter: &Painter, rect: Rect, left_alpha: f32, right_alpha: f32) {
-    let left = Color32::from_black_alpha((left_alpha.clamp(0.0, 1.0) * 255.0) as u8);
-    let right = Color32::from_black_alpha((right_alpha.clamp(0.0, 1.0) * 255.0) as u8);
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.left_top(), left);
-    mesh.colored_vertex(rect.right_top(), right);
-    mesh.colored_vertex(rect.right_bottom(), right);
-    mesh.colored_vertex(rect.left_bottom(), left);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// Offsets a point.

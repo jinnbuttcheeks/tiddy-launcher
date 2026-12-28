@@ -450,6 +450,8 @@ pub fn set_keep_tidy(on: bool, data_dir: std::path::PathBuf, settings: crate::se
             .collect();
         let mut known = folder_listing(&folders);
         let mut was_on = true;
+        // A change was seen while a full-screen program was in front.
+        let mut waiting = false;
         loop {
             let mut handles = watches.clone();
             handles.push(doorbell.handle());
@@ -482,11 +484,19 @@ pub fn set_keep_tidy(on: bool, data_dir: std::path::PathBuf, settings: crate::se
                 // Just switched back on: start from what is there now, so it
                 // does not react to changes made while it was off.
                 was_on = true;
+                waiting = false;
                 known = folder_listing(&folders);
                 continue;
             }
-            if !folder_changed {
+            if !folder_changed && !waiting {
                 // The doorbell rang for something else.
+                continue;
+            }
+            // Tidying reads the whole library and moves icons, which can
+            // wait while a game has the screen. The doorbell rings when it
+            // leaves the front.
+            waiting = crate::pill::fullscreen::full_screen_in_front();
+            if waiting {
                 continue;
             }
             if !shell_is_explorer() {

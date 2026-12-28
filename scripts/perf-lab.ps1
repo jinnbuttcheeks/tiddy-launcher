@@ -9,6 +9,9 @@
 # Tiddy and its settings are not touched. The panel opens and closes on the
 # screen while it runs, without taking the keyboard. Nothing is measured
 # while a full-screen window is in front.
+#
+#   -Stress 200   looks for leaks: 200 opens, 2,000 tab switches, 2,000 searches
+#   -Check        fails when a budget is exceeded
 param(
   [Parameter(Mandatory)][string]$Exe,
   [Parameter(Mandatory)][string]$Tag,
@@ -18,7 +21,13 @@ param(
   [string]$Cover = '',
   [int]$Opens = 60,
   [int]$Starts = 5,
-  [int]$RestSeconds = 15
+  [int]$RestSeconds = 15,
+  # Opens this many times, then switches tabs and types ten times as often
+  # each, and compares memory and handles before and after. A thousand takes
+  # about five minutes.
+  [int]$Stress = 0,
+  # Ends with an error if a budget below is exceeded; docs\performance.md explains them.
+  [switch]$Check
 )
 $ErrorActionPreference = 'Stop'
 $Exe = (Resolve-Path $Exe).Path
@@ -61,12 +70,19 @@ function Start-Copy([string[]]$more) {
 function Stop-Copy {
   Send 'quit'; if (-not $copy.WaitForExit(3000)) { Stop-Process -Id $copy.Id -Force }
 }
+function Limit([string]$what, [double]$value, [double]$most) {
+  if ($Check -and $value -gt $most) { $script:over += "$what is $value, at most $most" }
+}
+function Median([string[]]$lines, [string]$name) {
+  $line = $lines | Where-Object { $_ -like "$name *" } | Select-Object -First 1
+  if ($line -match 'median=\s*([\d.]+)') { [double]$Matches[1] } else { [double]::PositiveInfinity }
+}
 function Bench([string]$what) {
   Remove-Item "$ctl\bench.txt" -ErrorAction SilentlyContinue
   Send "bench $what"; $t = [Diagnostics.Stopwatch]::StartNew()
   while (-not (Test-Path "$ctl\bench.txt")) {
     if ($copy.HasExited) { throw 'The copy being measured ended.' }
-    if ($t.Elapsed.TotalSeconds -gt 90) { "bench $what did not finish"; return }
+    if ($t.Elapsed.TotalSeconds -gt 600) { "bench $what did not finish"; return }
     Start-Sleep -Milliseconds 100
   }
   Start-Sleep -Milliseconds 50
@@ -76,9 +92,11 @@ function Memory([string]$label) {
   $copy.Refresh()
   $gpu = ((Get-Counter "\GPU Process Memory(pid_$($copy.Id)_*)\Dedicated Usage" -ErrorAction SilentlyContinue).CounterSamples | Measure-Object CookedValue -Sum).Sum
   $private = (Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "IDProcess=$($copy.Id)").WorkingSetPrivate
+  $script:privateMB = $private / 1MB; $script:handles = $copy.HandleCount
   '{0,-24} video_MB={1,6:N1} private_ws_MB={2,6:N1} commit_MB={3,6:N1} ws_MB={4,6:N1} threads={5} handles={6}' -f $label, ($gpu / 1MB), ($private / 1MB), ($copy.PrivateMemorySize64 / 1MB), ($copy.WorkingSet64 / 1MB), $copy.Threads.Count, $copy.HandleCount
 }
 
+$over = @()
 Assert-NoGame
 # Nothing that would change the owner's desktop, taskbar or Steam.
 @{ peek = $false; hide_over_games = $false; tray_icon = $false; keep_tidy = $false; hide_taskbar = $false; steam_as_admin = $false } |
@@ -98,16 +116,44 @@ if ($Games) {
   [void](Start-Copy @()); Start-Sleep -Seconds 3; Stop-Copy   # The first start fills the caches.
   $starts = foreach ($n in 1..$Starts) { [math]::Round((Start-Copy @()), 1); Start-Sleep -Milliseconds 400; Stop-Copy }
   "start to first frame, ms: $($starts -join ', ')"
+  Limit 'Start to first frame, ms' ($starts | Measure-Object -Minimum).Minimum 400
+  Limit 'Program size, MB' ((Get-Item $Exe).Length / 1MB) 10
   [void](Start-Copy @('--control-quiet')); Start-Sleep -Seconds 4
   Memory 'at rest, never opened'
+  Limit 'Memory at rest, MB' $privateMB 95
   $a = $copy.TotalProcessorTime; $w = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Seconds $RestSeconds
-  $copy.Refresh(); 'at rest: {0:N1} ms of processor time in {1:N1} s' -f ($copy.TotalProcessorTime - $a).TotalMilliseconds, $w.Elapsed.TotalSeconds
+  $copy.Refresh(); $used = ($copy.TotalProcessorTime - $a).TotalMilliseconds
+  'at rest: {0:N1} ms of processor time in {1:N1} s' -f $used, $w.Elapsed.TotalSeconds
+  Limit 'Processor time at rest, ms a second' ($used / $w.Elapsed.TotalSeconds) 3.2
   Assert-NoGame
-  Bench "open $Opens"
+  $open = Bench "open $Opens"; $open
+  Limit 'Open, drawn, us' (Median $open 'Open drawn') 5000
+  Limit 'Open, library settled, us' (Median $open 'Open library settled') 30000
   Memory 'after opening'
   Send 'toggle quiet'; Start-Sleep -Milliseconds 800
-  Bench 'tabs 300'
+  $tabs = Bench 'tabs 300'; $tabs
+  Limit 'Tabs, interface code, us' (Median $tabs 'Tabs interface code per frame') 200
   Bench 'type 300'
   Memory 'open, after tabs'
+  if ($Stress) {
+    $mb = $privateMB; $had = $handles
+    foreach ($round in 1..2) {
+      Assert-NoGame
+      Send 'toggle quiet'; Start-Sleep -Milliseconds 800
+      Bench "open $($Stress / 2)"
+      Send 'toggle quiet'; Start-Sleep -Milliseconds 800
+      Bench "tabs $($Stress * 5)"
+      Bench "type $($Stress * 5)"
+      Memory "stress, round $round"
+      # The first round may still be filling caches.
+      if ($round -eq 1) { $mb = $privateMB; $had = $handles }
+    }
+    Limit 'Memory grown in the second round, MB' ($privateMB - $mb) 5
+    Limit 'Handles grown in the second round' ($handles - $had) 20
+  }
   Stop-Copy
 } | Tee-Object "$work\report.txt"
+if ($Check) {
+  if ($over) { $over | ForEach-Object { "OVER BUDGET: $_" }; exit 1 }
+  'Within every budget.'
+}

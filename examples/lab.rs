@@ -231,8 +231,14 @@ fn this_pc_lines(lab: &mut Lab, scratch: &Path) {
     std::fs::create_dir_all(&data).expect("the folder is made");
     let settings = tiddy::settings::Settings::default();
     let first = tiddy::content::load(&data, &settings);
-    println!("this PC: {} games, {} apps", first.all_games.len(), first.all_apps.len());
-    lab.time("this PC, first read", 7, || tiddy::content::load(&data, &settings));
+    println!(
+        "this PC: {} games, {} apps",
+        first.all_games.len(),
+        first.all_apps.len()
+    );
+    lab.time("this PC, first read", 7, || {
+        tiddy::content::load(&data, &settings)
+    });
     let mut reader = tiddy::content::Reader::default();
     reader.load(&data, &settings);
     lab.time("this PC, read again", 50, || reader.load(&data, &settings));
@@ -252,10 +258,30 @@ fn this_pc_lines(lab: &mut Lab, scratch: &Path) {
         });
     };
     let games = &first.games;
-    pictures("covers", 480, games.iter().filter_map(|game| game.cover.clone()).collect());
-    pictures("backgrounds", 900, games.iter().filter_map(|game| game.hero.clone()).collect());
-    pictures("background", 900, games.iter().filter_map(|game| game.hero.clone()).take(1).collect());
-    pictures("logos", 400, games.iter().filter_map(|game| game.logo.clone()).collect());
+    pictures(
+        "covers",
+        480,
+        games.iter().filter_map(|game| game.cover.clone()).collect(),
+    );
+    pictures(
+        "backgrounds",
+        900,
+        games.iter().filter_map(|game| game.hero.clone()).collect(),
+    );
+    pictures(
+        "background",
+        900,
+        games
+            .iter()
+            .filter_map(|game| game.hero.clone())
+            .take(1)
+            .collect(),
+    );
+    pictures(
+        "logos",
+        400,
+        games.iter().filter_map(|game| game.logo.clone()).collect(),
+    );
 }
 
 fn drawing_lines(lab: &mut Lab) {

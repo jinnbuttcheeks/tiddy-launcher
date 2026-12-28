@@ -451,8 +451,6 @@ pub mod radius {
     /// A popup menu: a row's radius plus the menu's padding, so the rows
     /// inside it sit concentric with its corners.
     pub const MENU: f32 = ROW + super::size::MENU_PAD;
-    /// Covers and small pictures.
-    pub const COVER: f32 = 4.0;
     /// A tile in the Library or Apps grid, cover or icon. A small cover
     /// takes a smaller corner, so a thumbnail is not a blob: at most
     /// [`TILE_SHARE`] of its width.

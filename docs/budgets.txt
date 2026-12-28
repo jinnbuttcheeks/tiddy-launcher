@@ -1,0 +1,20 @@
+# Performance budgets, checked by:
+#   cargo run --release --example lab -- --check docs/budgets.txt
+# Each line is a measurement's name, a tab, and the most microseconds its
+# median may take: about three times what it took when it was last improved
+# (28 December 2026), so that a slower day passes and a lost optimization
+# does not.
+search 1000+5000 's'	10
+search 1000+5000 'zom'	250
+search 1000+5000 'command 19'	300
+read 100 Steam games	25000
+read 1000 Steam games	230000
+read 5000 shortcuts	30000
+merge 5000 apps	9000
+sort 1000 games by last played	1200
+draw Library, 1000 games	75
+draw Library, 5000 games	75
+draw Apps, 1000 apps	120
+draw Apps, 5000 apps	130
+load 24 covers, 600x900	100000
+load 4 broken pictures	3000
