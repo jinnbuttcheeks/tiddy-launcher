@@ -23,6 +23,7 @@ pub mod peek;
 pub mod perf;
 pub mod pill;
 pub mod power;
+pub mod profiles;
 pub mod quiet;
 pub mod rtss;
 pub mod settings;

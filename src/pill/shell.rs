@@ -342,6 +342,8 @@ pub struct HomeView<'a> {
     pub drag: Option<PinDrag>,
     /// The ids of the games and apps that start with administrator rights.
     pub admin: &'a std::collections::HashSet<String>,
+    /// The games' own setups and notes.
+    pub profiles: &'a crate::profiles::Profiles,
 }
 
 /// A pinned app being dragged to a new place on Home.
@@ -685,6 +687,18 @@ fn game_pane(
     } else {
         keys.extend(admin_keys(view.pad, view.admin.contains(&game.id)));
     }
+    let own = view.profiles.get(&game.id).is_some();
+    let open = match (view.pad, own) {
+        (true, true) => "In use  Y",
+        (true, false) => "Y",
+        (false, true) => "In use  F6",
+        (false, false) => "F6",
+    };
+    keys.insert(0, ("Setup and notes", open));
+    hits.push(Hit {
+        rect: Rect::from_min_max(Pos2::new(left, y - 17.0), Pos2::new(right, y + 17.0)),
+        target: Target::Setup,
+    });
     for (name, value) in keys {
         fact(painter, left, right, y, name, value, theme, frame.alpha);
         y += 34.0;

@@ -127,6 +127,7 @@ Tiddy uses these when they are there and works the same without them.
 | Always run it as administrator, or stop | `Ctrl+Del` (twice to turn on) | Left trigger (twice to turn on) |
 | Back, close | `Esc`, move the pointer away | B |
 | Switch tab | `Tab`, `Shift+Tab`, click a tab | Bumpers |
+| A game's setup and notes | `F6`, or click **Setup and notes** on Home | Y on Home |
 | Power menu | Click the Power button, or `Tab` one stop past Settings | Bumpers, one stop past Settings |
 | Search | Type on Home | |
 | Pin to Home, or unpin | `Del`, right-click | Menu |
@@ -158,6 +159,34 @@ and `Alt+Down`. With the mouse, drag a pin and drop it where a bar marks
 the gap it will land in. On a controller, click the left stick to pick the
 pin up, move it with the D-pad and press A to put it down. The order is
 kept for next time. The Files tile always stays last.
+
+## A setup and notes for each game
+
+Focus a game on **Home** or in the **Library** and press `F6` (Y on a
+controller, on Home). The page that opens holds what Tiddy changes while
+that game runs, and your notes for it. Everything is off until you turn it
+on, for that game only.
+
+- **Sound output.** Windows uses the headset or speakers you choose.
+- **Turn an app down.** One app, such as Discord, is quieter. It is never
+  turned up, and if you change its volume during the game, yours stays.
+- **Show first in Peek.** The saved page that shows when you open Peek
+  during the game.
+- **Start as administrator.** The same switch as `Ctrl+Del`.
+
+The setup starts when the game comes to the front, however you started it,
+and goes back a few seconds after the game closes or as soon as Tiddy
+does. What was set before is written to disk first, so it also goes back
+after a crash, the next time Tiddy starts. If the app that was turned down
+is closed by then, its volume goes back when it is opened again.
+
+Tiddy asks Windows only which program is in front and when it ends. It
+does not touch the game. Windows has no documented way for a program to
+choose the sound output, so Tiddy uses the call Windows' own sound settings
+use, and checks afterwards that it worked.
+
+Notes and setups are kept in `%LOCALAPPDATA%\Tiddy\profiles.json`, on this
+PC only.
 
 ## Running something as administrator
 

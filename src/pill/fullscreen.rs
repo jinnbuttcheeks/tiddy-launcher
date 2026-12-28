@@ -383,6 +383,7 @@ pub fn watch(win: crate::win::Win) {
             crate::quiet::count(crate::quiet::Source::ForegroundCheck);
             let looked_at = Instant::now();
             win.note_foreground();
+            crate::profiles::keeper::note_front(crate::peek::window::foreground());
             // An open panel is Tiddy in front, which never counts.
             let foreground = read(win.raw());
             let was_full = full_screen_in_front();

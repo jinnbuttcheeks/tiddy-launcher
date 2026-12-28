@@ -40,6 +40,9 @@ pub enum Nav {
     /// Left trigger: always start the focused item as administrator, or
     /// stop doing so.
     AlwaysAdmin,
+    /// F6 on the keyboard: the focused game's own page. On Home the Y
+    /// button opens it too.
+    Setup,
 }
 
 pub const DPAD_UP: u16 = 0x0001;

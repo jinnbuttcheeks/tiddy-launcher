@@ -156,6 +156,7 @@ pub fn spawn(win: Win, home: &str, exit: &str) -> Receiver<String> {
                 HOME_ID => win.come_home(),
                 // Leave at once, without waiting for the interface thread.
                 EXIT_ID => {
+                    crate::profiles::keeper::on_exit();
                     crate::peek::on_exit();
                     crate::pill::fullscreen::on_exit();
                     crate::tray::remove();

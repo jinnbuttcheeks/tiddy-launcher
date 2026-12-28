@@ -11,6 +11,7 @@ pub mod hit;
 pub mod panel;
 pub mod peek_screen;
 mod quick;
+mod setup_page;
 pub mod shell;
 pub mod state;
 
@@ -259,6 +260,7 @@ fn tray_tip(test_copy: bool) -> &'static str {
 /// Closes Tiddy: takes its icon out of the notification area and puts the
 /// taskbar back as the owner had it, then ends the program.
 fn quit() -> ! {
+    crate::profiles::keeper::on_exit();
     crate::peek::on_exit();
     fullscreen::on_exit();
     crate::tray::remove();
@@ -497,6 +499,13 @@ pub struct PillApp {
     optimize_news: Option<Receiver<OptimizeNews>>,
     /// Tiddy Peek's screen, and its thread while Peek is on.
     peek: peek_screen::PeekUi,
+    /// What the owner wants changed while each game runs, and the notes
+    /// kept for it.
+    profiles: crate::profiles::Profiles,
+    /// A game's own page, while it is open over Home or the Library.
+    setup: Option<setup_page::Setup>,
+    /// When this frame began, in seconds since the start.
+    time: f64,
 
     /// Input queued by the control test hook.
     control_events: Vec<egui::Event>,
@@ -517,6 +526,8 @@ impl PillApp {
         crate::afterburner::set_enabled(settings.show_readings);
         // A reference window that a crash left moved is put back first.
         crate::peek::put_everything_back();
+        // So is the sound a game's profile changed.
+        crate::profiles::keeper::start(&data_dir);
 
         let (toggle_tx, toggles) = channel();
         let win = Win::new(cc).map(|win| win.with_home_requests(toggle_tx));
@@ -571,6 +582,7 @@ impl PillApp {
         let app = Self {
             launch,
             picks: store::load(&data_dir, quick::PICKS_FILE),
+            profiles: crate::profiles::Profiles::load(&data_dir),
             data_dir,
             settings,
             win,
@@ -653,6 +665,8 @@ impl PillApp {
             optimize: OptimizeState::default(),
             optimize_news: None,
             peek: peek_screen::PeekUi::default(),
+            setup: None,
+            time: 0.0,
             control_events: Vec::new(),
             control_modifiers: false,
             snapshots: channel(),
@@ -850,6 +864,7 @@ impl PillApp {
         );
         self.update_results();
         self.peek.games_changed(&self.content.all_games);
+        crate::profiles::keeper::update(&self.data_dir, &self.profiles, &self.content.all_games);
         self.refresh_admin_marks();
     }
 
@@ -1080,9 +1095,20 @@ impl PillApp {
                 win.note_foreground();
             }
         }
+        // The page of a game is still open only when the panel opens over
+        // that game again.
+        if let Some(setup) = &self.setup {
+            use crate::peek::{games, window};
+            let front = self.win.as_ref().map_or(0, Win::previous_foreground);
+            let matches: Vec<_> = self.content.all_games.iter().map(games::GameMatch::of).collect();
+            let program = window::program_of(window::process_id(front));
+            if games::game_for(&matches, &program).is_none_or(|game| game.id != setup.game) {
+                self.leave_setup(self.time);
+            }
+        }
         if back_to_peek {
             let front = self.win.as_ref().map_or(0, Win::previous_foreground);
-            self.peek.refresh(front, &self.content.all_games);
+            self.peek.refresh(front, &self.content.all_games, &self.profiles);
         }
     }
 
@@ -1166,6 +1192,9 @@ impl PillApp {
         }
         self.shell.close();
         self.put_page_away();
+        // The page of a game stays for the next opening, with its notes
+        // saved.
+        self.rest_setup(self.time);
         self.admin_confirm.cancel();
         self.drop_admin_prompt();
         self.moving_pin = false;
@@ -1249,6 +1278,9 @@ impl PillApp {
     /// The focused game or app on Home, the Library or Apps, with a key
     /// naming it and the place it is shown in.
     fn focused_item(&self) -> Option<(String, ItemRef<'_>)> {
+        if self.setup.is_some() {
+            return self.setup_admin_item();
+        }
         let c = &self.content;
         let searching = self.browse.screen == Screen::Home && !self.query.is_empty();
         let item = match self.browse.screen {
@@ -2510,6 +2542,13 @@ impl PillApp {
         if self.browse.power_open() {
             return self.act_in_power_menu(nav, now);
         }
+        if self.setup.is_some() {
+            return self.setup_act(nav, now);
+        }
+        let on_home = self.browse.screen == Screen::Home;
+        if (nav == Nav::Setup || (nav == Nav::Search && on_home)) && self.setup_offered() {
+            return self.open_setup(ctx, now);
+        }
         if matches!(nav, Nav::Admin | Nav::AlwaysAdmin)
             && matches!(self.browse.screen, Screen::Home | Screen::Library | Screen::Apps)
         {
@@ -2686,11 +2725,12 @@ impl PillApp {
         }
         if screen == Screen::Peek && self.browse.screen != Screen::Peek {
             let front = self.win.as_ref().map_or(0, Win::previous_foreground);
-            self.peek.refresh(front, &self.content.all_games);
+            self.peek.refresh(front, &self.content.all_games, &self.profiles);
         }
         if screen != Screen::Peek {
             self.put_page_away();
         }
+        self.leave_setup(self.time);
         if screen != self.browse.screen {
             self.springs.reset(widgets::key("tab-fade", 0), 0.0);
         }
@@ -2791,7 +2831,8 @@ impl PillApp {
         } else if !pad.is_empty() {
             self.opened_by_hover = false;
         }
-        if self.opened_by_hover && self.shell.phase() == Phase::Open {
+        // Notes being typed keep it open too.
+        if self.opened_by_hover && !self.writing_notes() && self.shell.phase() == Phase::Open {
             if pointer_on {
                 self.left_since = None;
             } else {
@@ -2834,6 +2875,9 @@ impl PillApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, now: f64) {
+        if !self.browse.power_open() && self.type_notes(ctx, now) {
+            return;
+        }
         let mut actions: Vec<Nav> = Vec::new();
         let mut typed = String::new();
         let mut erase = false;
@@ -2841,7 +2885,8 @@ impl PillApp {
         let mut pin_steps: Vec<isize> = Vec::new();
         let mut pasted: Option<String> = None;
         let mut paste_chord = false;
-        let arranging = self.browse.screen == Screen::Home
+        let searching = self.browse.screen == Screen::Home && self.setup.is_none();
+        let arranging = searching
             && self.query.is_empty()
             && !self.browse.power_open()
             && self.home.zone == Zone::Apps;
@@ -2888,6 +2933,7 @@ impl PillApp {
                 (Key::F3, Nav::Move),
                 (Key::F4, Nav::Cover),
                 (Key::F5, Nav::Search),
+                (Key::F6, Nav::Setup),
             ] {
                 let arrow = matches!(nav, Nav::Left | Nav::Right | Nav::Up | Nav::Down);
                 if i.key_pressed(key) && !(nav == Nav::Cover && own_cover) && !(arrow && alt_moves)
@@ -2927,7 +2973,7 @@ impl PillApp {
         // field takes typing: Home's search, or a Peek field being edited.
         let field_limit = if self.browse.power_open() {
             None
-        } else if self.browse.screen == Screen::Home {
+        } else if searching {
             Some(SEARCH_LIMIT)
         } else if self.browse.screen == Screen::Peek {
             self.peek.field_limit()
@@ -2945,7 +2991,7 @@ impl PillApp {
                 typed.push_str(&clean_paste(&text, limit));
             }
         }
-        if own_cover && self.browse.screen == Screen::Library {
+        if own_cover && self.browse.screen == Screen::Library && self.setup.is_none() {
             self.opened_by_hover = false;
             self.library_own_cover(ctx, now);
         }
@@ -2959,7 +3005,7 @@ impl PillApp {
         }
         // Typing on Home goes into the search field, unless the Power menu
         // is open over it.
-        if self.browse.screen == Screen::Home
+        if searching
             && !self.browse.power_open()
             && (!typed.is_empty() || erase)
         {
@@ -3060,6 +3106,10 @@ impl PillApp {
             }
             return;
         }
+        if self.setup.is_some() && !matches!(target, Some(Target::Tab(_))) {
+            let touched = moved || clicked || menu_click;
+            return self.setup_pointer(target, pos, touched, clicked, menu_click, scroll, now);
+        }
         if self.drag_pin(ctx, pos, now) {
             return;
         }
@@ -3089,6 +3139,11 @@ impl PillApp {
             Some(Target::Filter) => {
                 if clicked {
                     self.next_library_filter(now);
+                }
+            }
+            Some(Target::Setup) => {
+                if clicked {
+                    self.open_setup(ctx, now);
                 }
             }
             Some(Target::Game(index)) if touched => {
@@ -3123,7 +3178,7 @@ impl PillApp {
         {
             let after = self.peek.click(index, &self.data_dir);
             self.peek_after(after, now);
-        } else if target.is_some_and(|target| !matches!(target, Target::Tab(_) | Target::Filter)) {
+        } else if target.is_some_and(|target| !matches!(target, Target::Tab(_) | Target::Filter | Target::Setup)) {
             if clicked {
                 self.act(Nav::Accept, ctx, now);
             } else if menu_click {
@@ -3260,7 +3315,13 @@ impl PillApp {
             };
             return (parts.join("   \u{b7}   "), false);
         }
+        let setup = key("Y", "F6", "Setup");
         let parts: Vec<String> = match self.browse.screen {
+            _ if self.setup.is_some() => self
+                .setup_hints()
+                .into_iter()
+                .map(|(on_pad, on_keys, does)| key(on_pad, on_keys, does))
+                .collect(),
             Screen::Home if self.command_waits(now) => confirm,
             Screen::Home
                 if !self.query.is_empty()
@@ -3287,6 +3348,9 @@ impl PillApp {
                     close,
                 ]
             }
+            Screen::Home if self.home.zone == Zone::Games => {
+                vec![key("A", "Enter", "Open"), setup, as_admin, pin, hide, close]
+            }
             Screen::Home => vec![key("A", "Enter", "Open"), as_admin, pin, hide, close],
             Screen::Library => {
                 let from_apps = matches!(
@@ -3303,7 +3367,7 @@ impl PillApp {
                 } else {
                     "F4  Cover   \u{b7}   Shift+F4  Own picture".to_owned()
                 };
-                if from_apps {
+                let mut parts = if from_apps {
                     vec![
                         key("A", "Enter", "Play"),
                         as_admin,
@@ -3313,7 +3377,13 @@ impl PillApp {
                     ]
                 } else {
                     vec![key("A", "Enter", "Play"), as_admin, pin, hide, cover]
+                };
+                // A controller opens it from Home; all its buttons have
+                // another use here.
+                if !pad && self.setup_offered() {
+                    parts.insert(1, setup);
                 }
+                parts
             }
             Screen::Apps => vec![
                 key("A", "Enter", "Open"),
@@ -3532,8 +3602,8 @@ impl PillApp {
             card,
             &theme,
             alpha,
-            &self.query,
-            self.browse.screen == Screen::Home,
+            if self.setup.is_some() { "" } else { &self.query },
+            self.browse.screen == Screen::Home && self.setup.is_none(),
             stats_text.as_deref(),
             &clock.date_text(),
         );
@@ -3552,6 +3622,7 @@ impl PillApp {
             accent: tint,
         };
         match self.browse.screen {
+            _ if self.setup.is_some() => self.draw_setup(&frame),
             Screen::Home => shell::home(
                 &frame,
                 &shell::HomeView {
@@ -3573,6 +3644,7 @@ impl PillApp {
                     moving: self.moving_pin,
                     drag: self.pin_drag,
                     admin: &self.admin_marks,
+                    profiles: &self.profiles,
                 },
                 &mut self.images,
                 &mut self.springs,
@@ -3683,7 +3755,8 @@ impl PillApp {
         );
         // The footer runs under the screen's own area: beside the rail, and
         // on Home (unless searching) beside the pane.
-        let beside_pane = self.browse.screen == Screen::Home && self.query.is_empty();
+        let beside_pane =
+            self.browse.screen == Screen::Home && self.query.is_empty() && self.setup.is_none();
         let strip = Rect::from_min_max(
             Pos2::new(
                 card.left() + crate::ui::theme::size::RAIL,
@@ -3697,7 +3770,7 @@ impl PillApp {
         // On Home the pane names what is in focus; an app's name is said
         // here as well, since its tile is only an icon.
         let title = match (self.browse.screen, self.home.zone) {
-            (Screen::Home, Zone::Apps) if self.query.is_empty() => {
+            (Screen::Home, Zone::Apps) if beside_pane => {
                 self.content.apps.get(self.home.app).map(|app| app.name.clone())
             }
             _ => None,
@@ -3737,6 +3810,9 @@ impl PillApp {
 
     /// The name of whatever has the focus, for the control hook's report.
     fn focused_name(&self) -> String {
+        if let Some(setup) = self.setup_focused_name().filter(|_| !self.browse.power_open()) {
+            return setup;
+        }
         let c = &self.content;
         if let Some(power) = &self.browse.power {
             return PowerEntry::ALL
@@ -3879,6 +3955,9 @@ impl PillApp {
                             "Backspace" => Some(Key::Backspace),
                             "V" => Some(Key::V),
                             "Insert" => Some(Key::Insert),
+                            "Home" => Some(Key::Home),
+                            "End" => Some(Key::End),
+                            "F6" => Some(Key::F6),
                             _ => None,
                         };
                         // Pressed and let go again, so the next press of the
@@ -4075,6 +4154,7 @@ impl PillApp {
                             "Move" => Some(Nav::Move),
                             "Cover" => Some(Nav::Cover),
                             "Search" => Some(Nav::Search),
+                            "Setup" => Some(Nav::Setup),
                             "Next" => Some(Nav::Next),
                             "Prev" => Some(Nav::Prev),
                             "Admin" => Some(Nav::Admin),
@@ -4244,6 +4324,7 @@ impl eframe::App for PillApp {
     }
 
     fn on_exit(&mut self) {
+        crate::profiles::keeper::on_exit();
         crate::peek::on_exit();
         fullscreen::on_exit();
         crate::tray::remove();
@@ -4256,6 +4337,7 @@ impl eframe::App for PillApp {
         self.frames += 1;
         crate::quiet::count(crate::quiet::Source::Frame);
         let now = ctx.input(|i| i.time);
+        self.time = now;
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         let window = ui.max_rect();
 
@@ -4311,6 +4393,7 @@ impl eframe::App for PillApp {
         }
         self.take_optimize_news(now);
         self.take_command_news(now);
+        self.take_setup_news(now);
         if let Some(message) = self.peek.take_message() {
             self.say(message, now);
         }

@@ -13,6 +13,8 @@ pub enum Target {
     App(usize),
     /// A tile or row on another tab, or a search result, by position.
     Item(usize),
+    /// The row of Home's pane that opens the focused game's own page.
+    Setup,
     /// The Library's filter, which a click moves on to the next.
     Filter,
     /// The Power button at the foot of the rail, which opens or closes the

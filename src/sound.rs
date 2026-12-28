@@ -1,13 +1,24 @@
-//! The volume of the default sound output, through Windows' Core Audio.
-//! Every call opens the output, does one thing and lets it go again, so
-//! nothing is held or watched. It may take a few milliseconds: call it from
-//! a thread of its own.
+//! The volume of the default sound output, which output that is, and the
+//! volume of single apps, through Windows' Core Audio. Every call opens
+//! what it needs, does one thing and lets it go again, so nothing is held
+//! or watched. It may take a few milliseconds: call it from a thread of its
+//! own.
 
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender};
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+use windows::Win32::Media::Audio::{
+    DEVICE_STATE_ACTIVE, ERole, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eCommunications, eConsole,
+    eMultimedia, eRender,
 };
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize, STGM_READ,
+};
+use windows::core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR};
+
+use crate::profiles::Output;
+use crate::profiles::undo::{AppVolume, ROLES};
 
 /// What to do to the volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,20 +95,223 @@ fn read(output: &IAudioEndpointVolume) -> windows::core::Result<Level> {
 fn with_output<T>(
     work: impl FnOnce(&IAudioEndpointVolume) -> windows::core::Result<T>,
 ) -> Result<T, String> {
+    // SAFETY: calls on live interfaces with plain values.
+    with_devices(|devices| unsafe {
+        let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+        let output: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+        work(&output)
+    })
+    .map_err(|error| format!("The volume could not be changed: {error}"))
+}
+
+/// The uses Windows keeps a default output for, in the order the rest of
+/// Tiddy numbers them.
+const USES: [ERole; ROLES] = [eConsole, eMultimedia, eCommunications];
+
+/// The property that holds an output's name, as "Headset (USB Audio)".
+const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 14,
+};
+
+/// The outputs that are plugged in and on, by name.
+pub fn outputs() -> Result<Vec<Output>, String> {
+    let mut outputs = with_devices(|devices| {
+        let mut outputs = Vec::new();
+        for device in active(devices)? {
+            // SAFETY: calls on a live interface; the name is copied before
+            // the value holding it is let go.
+            let name = unsafe {
+                device
+                    .OpenPropertyStore(STGM_READ)
+                    .and_then(|store| store.GetValue(&FRIENDLY_NAME))
+            };
+            outputs.push(Output {
+                id: identifier(&device)?,
+                name: name.map(|name| name.to_string()).unwrap_or_default(),
+            });
+        }
+        Ok(outputs)
+    })?;
+    for output in &mut outputs {
+        if output.name.is_empty() {
+            output.name = "Unnamed output".to_owned();
+        }
+    }
+    outputs.sort_by_key(|output| output.name.to_lowercase());
+    Ok(outputs)
+}
+
+/// The default output's identifier for each use.
+pub fn defaults() -> Result<[String; ROLES], String> {
+    with_devices(|devices| {
+        let mut ids: [String; ROLES] = Default::default();
+        for (id, role) in ids.iter_mut().zip(USES) {
+            // SAFETY: a call on a live interface with plain values.
+            *id = identifier(&unsafe { devices.GetDefaultAudioEndpoint(eRender, role) }?)?;
+        }
+        Ok(ids)
+    })
+}
+
+/// Makes `output` the default for one use, and checks that Windows took it.
+///
+/// Windows has no documented call for this. This is the one its own sound
+/// settings use, which every program that switches outputs relies on; it
+/// has been the same since Windows 7. Nothing else is called through it.
+pub fn set_default(role: usize, output: &str) -> Result<(), String> {
+    const POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+    const I_POLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+    /// `SetDefaultEndpoint` comes after the three calls every interface has
+    /// and ten others.
+    const SET_DEFAULT_ENDPOINT: usize = 13;
+    type SetDefaultEndpoint =
+        unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR, ERole) -> HRESULT;
+
+    let use_ = *USES.get(role).ok_or("There is no such use of an output")?;
+    let id = HSTRING::from(output);
+    with_devices(|_| {
+        // SAFETY: the interface is asked for by its own identifier, so its
+        // table of calls has the layout above, and it is let go once. The
+        // identifier string outlives the call.
+        unsafe {
+            let config: IUnknown = CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL)?;
+            let mut raw = std::ptr::null_mut();
+            config.query(&I_POLICY_CONFIG, &mut raw).ok()?;
+            let policy = IUnknown::from_raw(raw);
+            let calls = *raw.cast::<*const usize>();
+            let call: SetDefaultEndpoint =
+                std::mem::transmute::<usize, SetDefaultEndpoint>(*calls.add(SET_DEFAULT_ENDPOINT));
+            call(policy.as_raw(), PCWSTR(id.as_ptr()), use_).ok()
+        }
+    })
+    .map_err(|error| format!("The sound output could not be changed: {error}"))?;
+    if defaults()?[role] == output {
+        Ok(())
+    } else {
+        Err("Windows did not change the sound output".to_owned())
+    }
+}
+
+/// The volume of every app that has sound open, on every output that is on.
+pub fn volumes() -> Result<Vec<AppVolume>, String> {
+    let mut volumes = Vec::new();
+    each_session(|device, session, control, volume| {
+        // SAFETY: calls on live interfaces that only return values.
+        let (system, process, level) = unsafe {
+            (
+                control.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK,
+                control.GetProcessId(),
+                volume.GetMasterVolume(),
+            )
+        };
+        // Sound that ended while it was looked at gives no answer.
+        let (false, Ok(process), Ok(level)) = (system, process, level) else {
+            return Ok(());
+        };
+        let program = crate::peek::window::program_of(process);
+        if !program.is_empty() {
+            volumes.push(AppVolume {
+                device: device.to_owned(),
+                session: session.to_owned(),
+                program: crate::peek::window::file_name(&program),
+                volume: level,
+            });
+        }
+        Ok(())
+    })?;
+    Ok(volumes)
+}
+
+/// Sets the volume, from 0 to 1, of the app that has `session` open on
+/// `device`.
+pub fn set_volume(device: &str, session: &str, level: f32) -> Result<(), String> {
+    each_session(|on, open, _, volume| {
+        if on == device && open == session {
+            // SAFETY: a call on a live interface with a plain value and no
+            // event context.
+            unsafe { volume.SetMasterVolume(level.clamp(0.0, 1.0), std::ptr::null())? };
+        }
+        Ok(())
+    })
+}
+
+/// Calls `work` for every app's sound with the output's identifier, the
+/// identifier Windows keeps its volume under, and the two interfaces.
+fn each_session(
+    mut work: impl FnMut(&str, &str, &IAudioSessionControl2, &ISimpleAudioVolume) -> windows::core::Result<()>,
+) -> Result<(), String> {
+    with_devices(|devices| {
+        for device in active(devices)? {
+            let id = identifier(&device)?;
+            // SAFETY: calls on live interfaces with plain values.
+            unsafe {
+                // An output that does not answer must not hide the others.
+                let sessions = device
+                    .Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
+                    .and_then(|manager| manager.GetSessionEnumerator());
+                let Ok(sessions) = sessions else { continue };
+                for index in 0..sessions.GetCount()? {
+                    // One that ends while it is looked at is passed over.
+                    let one = || {
+                        let control: IAudioSessionControl2 = sessions.GetSession(index)?.cast()?;
+                        let session = taken(control.GetSessionIdentifier()?);
+                        let volume: ISimpleAudioVolume = control.cast()?;
+                        windows::core::Result::Ok((session, control, volume))
+                    };
+                    if let Ok((session, control, volume)) = one() {
+                        work(&id, &session, &control, &volume)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The outputs that are plugged in and on.
+fn active(devices: &IMMDeviceEnumerator) -> windows::core::Result<Vec<IMMDevice>> {
+    // SAFETY: calls on live interfaces with plain values.
+    unsafe {
+        let all = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        (0..all.GetCount()?).map(|index| all.Item(index)).collect()
+    }
+}
+
+fn identifier(device: &IMMDevice) -> windows::core::Result<String> {
+    // SAFETY: a call on a live interface that returns a string to keep.
+    unsafe { device.GetId() }.map(taken)
+}
+
+/// Copies a string Windows made for the caller, and frees it.
+fn taken(text: PWSTR) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    // SAFETY: Windows returned a null-terminated string that is the
+    // caller's to free, once.
+    unsafe {
+        let copy = String::from_utf16_lossy(text.as_wide());
+        CoTaskMemFree(Some(text.as_ptr().cast()));
+        copy
+    }
+}
+
+fn with_devices<T>(
+    work: impl FnOnce(&IMMDeviceEnumerator) -> windows::core::Result<T>,
+) -> Result<T, String> {
     // SAFETY: COM is started for this thread and, if that worked, ended after
     // every interface made here has been let go.
     unsafe {
         let started = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let result = (|| {
             let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
-            let output: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
-            work(&output)
+            work(&devices)
         })();
         if started {
             CoUninitialize();
         }
-        result.map_err(|error| format!("The volume could not be changed: {}", error.message()))
+        result.map_err(|error| error.message())
     }
 }
 
@@ -114,6 +328,34 @@ mod tests {
         assert_eq!(at(5, false).after(Change::By(-10)), at(0, false));
         assert_eq!(at(50, false).after(Change::Mute), at(50, true));
         assert_eq!(at(50, true).after(Change::Mute), at(50, false));
+    }
+
+    /// Reads this PC's outputs and apps; changes nothing.
+    #[test]
+    #[ignore = "needs a PC with a sound output"]
+    fn this_pcs_outputs_and_apps_can_be_read() {
+        let outputs = outputs().unwrap();
+        let defaults = defaults().unwrap();
+        let volumes = volumes().unwrap();
+        println!("{outputs:#?}\n{defaults:#?}\n{volumes:#?}");
+        assert!(outputs.iter().all(|output| !output.name.is_empty()));
+        assert!(defaults.iter().all(|id| outputs.iter().any(|output| output.id == *id)));
+        assert!(volumes.iter().all(|app| (0.0..=1.0).contains(&app.volume)));
+    }
+
+    /// Switches this PC's output for calls to another for a moment and back.
+    #[test]
+    #[ignore = "changes the sound output of the PC it runs on"]
+    fn the_output_of_this_pc_can_be_switched_and_put_back() {
+        let before = defaults().unwrap();
+        let Some(other) = outputs().unwrap().into_iter().find(|output| output.id != before[2]) else {
+            return;
+        };
+        let switched = set_default(2, &other.id);
+        let back = set_default(2, &before[2]);
+        switched.unwrap();
+        back.unwrap();
+        assert_eq!(defaults().unwrap(), before);
     }
 
     /// Changes this PC's volume by one percent for a moment and puts it back.

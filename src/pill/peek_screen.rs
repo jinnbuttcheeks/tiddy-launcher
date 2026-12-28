@@ -121,6 +121,8 @@ pub struct PeekUi {
     pub text: String,
     /// The game in front when the panel opened: its Library id and name.
     pub game: Option<(String, String)>,
+    /// The game whose own choice of reference was last put first.
+    chosen_for: Option<String>,
     /// Whether Brave is installed, as last checked.
     pub installed: bool,
     /// The game, not Tiddy or the page, has the keyboard while the page is
@@ -355,7 +357,7 @@ impl PeekUi {
     /// Reads which game is in front and whether Brave is installed, and
     /// chooses the reference to show. Called when the tab is shown, not on
     /// every frame.
-    pub fn refresh(&mut self, front: isize, all_games: &[Game]) {
+    pub fn refresh(&mut self, front: isize, all_games: &[Game], profiles: &crate::profiles::Profiles) {
         let matches: Vec<GameMatch> = all_games.iter().map(GameMatch::of).collect();
         let program = window::program_of(window::process_id(front));
         self.game = games::game_for(&matches, &program).and_then(|found| {
@@ -365,6 +367,7 @@ impl PeekUi {
                 .map(|game| (game.id.clone(), game.name.clone()))
         });
         self.installed = brave::program().is_some();
+        self.choose_for_game(profiles);
         self.choose_current();
         self.focus = self
             .entries()
@@ -392,6 +395,25 @@ impl PeekUi {
         if let Some(index) = self.entries().iter().position(|entry| *entry == Entry::Reference(id)) {
             self.click(index, Path::new(""));
         }
+    }
+
+    /// Shows the reference the owner chose for the game in front, once each
+    /// time another game comes to the front, so that a page chosen by hand
+    /// during the game stays.
+    fn choose_for_game(&mut self, profiles: &crate::profiles::Profiles) {
+        let game = self.game_id().map(str::to_owned);
+        if game == self.chosen_for {
+            return;
+        }
+        let chosen = game
+            .as_deref()
+            .and_then(|game| profiles.get(game))
+            .and_then(|profile| profile.reference)
+            .filter(|id| self.shown().contains(id));
+        if chosen.is_some() {
+            self.current = chosen;
+        }
+        self.chosen_for = game;
     }
 
     /// Keeps the reference shown if it is still listed; otherwise the one
@@ -1395,6 +1417,23 @@ mod tests {
         // Type is offered only while the game keeps the keyboard.
         ui.offer_typing = true;
         assert_eq!(&ui.entries()[2..], [Entry::Add, Entry::Type, Entry::Pin]);
+    }
+
+    #[test]
+    fn a_games_own_choice_is_shown_first_once() {
+        let mut ui = with_references();
+        let shown = ui.shown();
+        let game = ui.game_id().unwrap().to_owned();
+        let last = *shown.last().unwrap();
+        let mut profiles = crate::profiles::Profiles::default();
+        profiles.change(&game, |profile| profile.reference = Some(last));
+        ui.current = Some(shown[0]);
+        ui.choose_for_game(&profiles);
+        assert_eq!(ui.current, Some(last));
+        // Another page chosen during the game stays.
+        ui.current = Some(shown[0]);
+        ui.choose_for_game(&profiles);
+        assert_eq!(ui.current, Some(shown[0]));
     }
 
     #[test]
