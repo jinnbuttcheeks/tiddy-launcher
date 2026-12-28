@@ -263,7 +263,7 @@ impl PillApp {
             Part::Admin,
             "Start as administrator",
             if through_steam {
-                "Steam starts this game with its own rights"
+                "Steam decides that for its games"
             } else {
                 "Uses the list you already approved"
             },

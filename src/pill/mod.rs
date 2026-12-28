@@ -442,6 +442,9 @@ pub struct PillApp {
     /// Test hook: the pointer taken as on the closed pill, or as off it,
     /// whatever the real pointer does. It never opens the panel.
     peek_forced: Option<bool>,
+    /// Test hook: the real pointer is not there for this copy, so that
+    /// someone using the PC does not take part in the test.
+    pointer_ignored: bool,
     /// When the pointer came to rest on the closed pill.
     hover_since: Option<f64>,
     /// False from a close until the pointer has left the pill, so that a
@@ -639,6 +642,7 @@ impl PillApp {
             last_pointer: None,
             hovering: false,
             peek_forced: None,
+            pointer_ignored: false,
             hover_since: None,
             dwell_armed: true,
             opened_by_hover: false,
@@ -1234,6 +1238,9 @@ impl PillApp {
     /// process itself, nothing more is needed; the pill is already there
     /// when the game ends.
     fn start_game(&mut self, game: &Game, now: f64) {
+        if self.launch.control.is_some() {
+            return self.say(format!("A test copy does not start {}", game.name), now);
+        }
         // While Tiddy has administrator rights it passes them on only to
         // programs the owner has allowed, asked once per program.
         if let Some(exe) = launch::needs_approval(game) {
@@ -1261,6 +1268,9 @@ impl PillApp {
 
     /// Opens `app` and closes the panel.
     fn open_app(&mut self, app: &App, now: f64) {
+        if self.launch.control.is_some() {
+            return self.say(format!("A test copy does not open {}", app.name), now);
+        }
         let result = if app.id == FILES_ID {
             launch::open_as_user(app.shortcut.as_os_str())
                 .map_err(|_| format!("Files could not be opened: {}", app.shortcut.display()))
@@ -3900,9 +3910,10 @@ impl PillApp {
     /// (the Power menu over the screen that is showing), `tray
     /// click|open|settings|quit` (as if the notification area's icon was
     /// clicked or its menu used), `wakes` (how often each recurring source
-    /// has run, to `wakes.txt`) and `quit` (close this copy). A copy run
-    /// through this hook never carries out Sleep, Restart, Shut down or Sign
-    /// out.
+    /// has run, to `wakes.txt`), `pointer off|on` (whether the real pointer
+    /// counts) and `quit` (close this copy). A copy run through this hook
+    /// never starts a game or an app, and never carries out Sleep, Restart,
+    /// Shut down or Sign out.
     fn run_control(&mut self, ctx: &egui::Context, progress: f32) {
         let Some(dir) = self.launch.control.clone() else {
             return;
@@ -4046,6 +4057,9 @@ impl PillApp {
                             _ => None,
                         };
                     }
+                    // `pointer off` has this copy take no notice of the
+                    // real pointer, and `pointer on` has it do so again.
+                    "pointer" => self.pointer_ignored = rest == "off",
                     // Tiddy Peek: `reference on|off` (in memory only, like
                     // `look`), `reference add <address> [name]` (to every
                     // game's list), `reference select <n>` (a click on the
@@ -4303,6 +4317,18 @@ impl eframe::App for PillApp {
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if self.pointer_ignored {
+            raw_input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::MouseMoved(_)
+                        | egui::Event::PointerButton { .. }
+                        | egui::Event::MouseWheel { .. }
+                )
+            });
+            raw_input.events.push(egui::Event::PointerGone);
+        }
         // A key from the test hook holds its modifiers down for one frame.
         if std::mem::take(&mut self.control_modifiers) {
             let none = egui::Modifiers::NONE;
