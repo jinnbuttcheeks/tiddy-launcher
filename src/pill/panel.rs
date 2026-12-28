@@ -459,56 +459,89 @@ pub fn footer(
         Stroke::new(1.0, line.gamma_multiply(alpha)),
     );
     let y = strip.center().y;
+    let (words, hints) = match message {
+        Some(message) => (Some(message), ""),
+        None => (title, hints),
+    };
+    let layout = |text: &str, size: f32, weight: Weight, ink: Color32| {
+        painter.layout_no_wrap(text.to_owned(), w::font(size, weight), ink.gamma_multiply(alpha))
+    };
+
+    // Each hint as its key and its action, laid out but not yet drawn, so
+    // that only what fits beside the words is.
+    let laid: Vec<_> = hints
+        .split("\u{b7}")
+        .map(str::trim)
+        .filter(|hint| !hint.is_empty())
+        .map(|hint| {
+            let (key, action) = hint.split_once("  ").unwrap_or(("", hint));
+            let key = (!key.is_empty()).then(|| layout(key, 11.5, Weight::Semibold, INK));
+            (key, layout(action.trim(), 12.5, Weight::Regular, MUTED))
+        })
+        .collect();
+    let widths: Vec<f32> = laid
+        .iter()
+        .map(|(key, action)| {
+            action.size().x + key.as_ref().map_or(0.0, |key| key.size().x + 2.0 * KEY_PAD + 7.0)
+        })
+        .collect();
+    let room = strip.width() - 2.0 * edge;
+    let said = words.map_or(0.0, |words| layout(words, 14.0, Weight::Semibold, INK).size().x + HINT_GAP);
+    let shown = hints_that_fit(&widths, room - said.min(room * 0.45));
 
     let mut right = strip.right() - edge;
-    if message.is_none() {
-        // Drawn from the right, last hint first.
-        for hint in hints.rsplit("\u{b7}").map(str::trim).filter(|hint| !hint.is_empty()) {
-            let (key, action) = hint.split_once("  ").unwrap_or(("", hint));
-            let action = w::text(
-                painter,
-                Pos2::new(right, y),
-                Align2::RIGHT_CENTER,
-                action.trim(),
-                w::font(12.5, Weight::Regular),
-                MUTED.gamma_multiply(alpha),
+    for ((key, action), _) in laid.into_iter().zip(shown).rev().filter(|(_, shown)| *shown) {
+        let left = right - action.size().x;
+        painter.galley(Pos2::new(left, y - action.size().y / 2.0), action, MUTED);
+        right = left;
+        if let Some(key) = key {
+            let at = Pos2::new(right - 7.0 - KEY_PAD - key.size().x, y - key.size().y / 2.0);
+            let cap = Rect::from_min_size(at, key.size()).expand2(Vec2::new(KEY_PAD, 3.0));
+            painter.galley(at, key, INK);
+            painter.rect_stroke(
+                cap,
+                6.0,
+                Stroke::new(1.0, MUTED.gamma_multiply(alpha * 0.55)),
+                StrokeKind::Inside,
             );
-            right = action.left() - 7.0;
-            if !key.is_empty() {
-                let cap = w::text(
-                    painter,
-                    Pos2::new(right - 6.0, y),
-                    Align2::RIGHT_CENTER,
-                    key,
-                    w::font(11.5, Weight::Semibold),
-                    INK.gamma_multiply(alpha),
-                )
-                .expand2(Vec2::new(6.0, 3.0));
-                painter.rect_stroke(
-                    cap,
-                    6.0,
-                    Stroke::new(1.0, MUTED.gamma_multiply(alpha * 0.55)),
-                    StrokeKind::Inside,
-                );
-                right = cap.left();
-            }
-            right -= 16.0;
+            right = cap.left();
         }
+        right -= HINT_GAP;
     }
 
-    let (words, ink) = match (message, title) {
-        (Some(message), _) => (message, INK),
-        (None, Some(title)) => (title, INK),
-        (None, None) => return,
-    };
+    let Some(words) = words else { return };
     w::text_elided(
         painter,
         Pos2::new(strip.left() + edge, y),
         (right - strip.left() - edge).max(60.0),
         words,
         w::font(14.0, Weight::Semibold),
-        ink.gamma_multiply(alpha),
+        INK.gamma_multiply(alpha),
     );
+}
+
+/// The space between two hints of the footer, and between them and the
+/// words on the left.
+const HINT_GAP: f32 = 16.0;
+
+/// The space left and right of a key's name inside its cap.
+const KEY_PAD: f32 = 6.0;
+
+/// Which of the hints, `widths` wide, are shown in `room`. The first (what
+/// the item does) and the last (how to leave) matter most, so those between
+/// go first, the later ones before the earlier.
+fn hints_that_fit(widths: &[f32], room: f32) -> Vec<bool> {
+    let mut shown = vec![true; widths.len()];
+    let mut needed = widths.iter().sum::<f32>() + HINT_GAP * widths.len().saturating_sub(1) as f32;
+    let between = (1..widths.len().saturating_sub(1)).rev();
+    for index in between.chain([0]) {
+        if needed <= room || widths.len() < 2 {
+            break;
+        }
+        shown[index] = false;
+        needed -= widths[index] + HINT_GAP;
+    }
+    shown
 }
 
 /// How many search results are shown.
@@ -1227,6 +1260,20 @@ pub fn optimize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn footer_hints_give_way_to_the_words_beside_them() {
+        let widths = [60.0, 90.0, 50.0, 50.0, 90.0, 60.0];
+        // All of them need 480.
+        assert_eq!(hints_that_fit(&widths, 480.0), [true; 6]);
+        // The later ones between the first and the last go first.
+        assert_eq!(hints_that_fit(&widths, 400.0), [true, true, true, true, false, true]);
+        assert_eq!(hints_that_fit(&widths, 200.0), [true, false, false, false, false, true]);
+        // What is shown always fits, down to the last hint alone.
+        assert_eq!(hints_that_fit(&widths, 100.0), [false, false, false, false, false, true]);
+        assert_eq!(hints_that_fit(&[], 100.0), Vec::<bool>::new());
+        assert_eq!(hints_that_fit(&[60.0], 10.0), [true]);
+    }
 
     #[test]
     fn initials_take_the_first_letters_of_two_words() {
