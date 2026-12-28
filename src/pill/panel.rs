@@ -927,25 +927,13 @@ pub fn power_menu_row(menu: Rect, index: usize) -> Rect {
     )
 }
 
-/// The Power menu, open beside the rail's Power button over whatever screen
-/// is showing: Sleep, Restart, Shut down, Sign out and Close Tiddy, with a
-/// second press asked for anything that ends the session. It is a popup of
-/// the look's own material: a solid pane with a hairline edge in a solid
-/// look; in a glass look a dense sheet of the same glass, which hides the
-/// panel beneath it, with the capsule's light and a shadow outside it.
-#[allow(clippy::too_many_arguments)]
-pub fn power_menu(
-    painter: &Painter,
-    button: Rect,
-    theme: &crate::ui::theme::Theme,
-    accent: Color32,
-    alpha: f32,
-    state: &PowerState,
-    hits: &mut Vec<Hit>,
-) {
-    use crate::ui::theme::{Glass, radius, type_size};
+/// The ground of a popup menu, of the look's own material: a solid pane
+/// with a hairline edge in a solid look; in a glass look a dense sheet of
+/// the same glass, which hides the panel beneath it, with the capsule's
+/// light and a shadow outside it.
+pub fn popup(painter: &Painter, menu: Rect, theme: &crate::ui::theme::Theme, alpha: f32) {
+    use crate::ui::theme::{Glass, radius};
     let c = |colour: Color32| colour.gamma_multiply(alpha);
-    let menu = power_menu_rect(button);
     let corners = eframe::egui::CornerRadius::same(radius::MENU as u8);
     // The shadow lies only outside the menu, so a glass menu stays clear.
     let shadow = Glass {
@@ -969,34 +957,70 @@ pub fn power_menu(
             );
         }
     }
+}
+
+/// A row of a popup menu. `asking` is a row that waits for its second press.
+#[allow(clippy::too_many_arguments)]
+pub fn popup_row(
+    painter: &Painter,
+    row: Rect,
+    title: &str,
+    focused: bool,
+    asking: bool,
+    theme: &crate::ui::theme::Theme,
+    accent: Color32,
+    alpha: f32,
+) {
+    use crate::ui::theme::{radius, type_size};
+    let c = |colour: Color32| colour.gamma_multiply(alpha);
+    if focused {
+        painter.rect_filled(row, radius::ROW, c(theme.selected));
+        painter.rect_stroke(
+            row,
+            radius::ROW,
+            Stroke::new(1.0, c(accent).gamma_multiply(0.42)),
+            StrokeKind::Inside,
+        );
+    }
+    let strong = focused || asking;
+    w::text_elided(
+        painter,
+        Pos2::new(row.left() + 14.0, row.center().y),
+        row.width() - 28.0,
+        title,
+        w::font(
+            type_size::BODY,
+            if strong { Weight::Semibold } else { Weight::Regular },
+        ),
+        c(if strong { theme.ink } else { theme.mid }),
+    );
+}
+
+/// The Power menu, open beside the rail's Power button over whatever screen
+/// is showing: Sleep, Restart, Shut down, Sign out and Close Tiddy, with a
+/// second press asked for anything that ends the session.
+#[allow(clippy::too_many_arguments)]
+pub fn power_menu(
+    painter: &Painter,
+    button: Rect,
+    theme: &crate::ui::theme::Theme,
+    accent: Color32,
+    alpha: f32,
+    state: &PowerState,
+    hits: &mut Vec<Hit>,
+) {
+    let menu = power_menu_rect(button);
+    popup(painter, menu, theme, alpha);
     hits.push(Hit {
         rect: menu,
         target: Target::PowerMenu,
     });
     for (index, entry) in PowerEntry::ALL.iter().enumerate() {
         let row = power_menu_row(menu, index);
-        let focused = index == state.focus;
-        if focused {
-            painter.rect_filled(row, radius::ROW, c(theme.selected));
-            painter.rect_stroke(
-                row,
-                radius::ROW,
-                Stroke::new(1.0, c(accent).gamma_multiply(0.42)),
-                StrokeKind::Inside,
-            );
-        }
         let confirming = state.confirming == Some(index);
-        w::text_elided(
-            painter,
-            Pos2::new(row.left() + 14.0, row.center().y),
-            row.width() - 28.0,
-            if confirming { entry.confirm_text() } else { entry.title() },
-            w::font(
-                type_size::BODY,
-                if focused || confirming { Weight::Semibold } else { Weight::Regular },
-            ),
-            c(if focused || confirming { theme.ink } else { theme.mid }),
-        );
+        let title = if confirming { entry.confirm_text() } else { entry.title() };
+        let focused = index == state.focus;
+        popup_row(painter, row, title, focused, confirming, theme, accent, alpha);
         hits.push(Hit {
             rect: row,
             target: Target::PowerItem(index),

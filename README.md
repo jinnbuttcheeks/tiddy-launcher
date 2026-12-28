@@ -132,7 +132,8 @@ Tiddy uses these when they are there and works the same without them.
 | A game's setup and notes | `F6`, or click **Setup and notes** on Home | Y on Home |
 | Power menu | Click the Power button, or `Tab` one stop past Settings | Bumpers, one stop past Settings |
 | Search | Type on Home | |
-| Pin to Home, or unpin | `Del`, right-click | Menu |
+| Everything you can do with a game or an app, in a menu | Right-click, `Shift+F10` | |
+| Pin to Home, or unpin | `Del` | Menu |
 | Arrange the pins on Home | `Alt` and an arrow key, or drag a pin | Left stick click, then the D-pad |
 | Hide, or show again | `F2`, middle-click | X |
 | Move between Apps and Library | `F3` | Left stick click |
@@ -151,6 +152,18 @@ The footer of the panel always shows the keys for the tab you are on, and
 switches to controller buttons when you pick up a controller.
 
 Both global hotkeys can be changed in `%LOCALAPPDATA%\Tiddy\settings.json`.
+
+## The right-click menu
+
+Right-click a game or an app, on Home, in the Library, in Apps or in the
+search results, and pick from the list: play or open it, pin it to Home or
+take it off, move it on Home, open its setup and notes, run it as
+administrator, change its cover, move it between Apps and Library, or open
+the folder it is in. Only what works for that item is listed.
+
+**Remove from Tiddy** takes it out of Tiddy and nothing else: nothing is
+uninstalled or deleted. It waits, dimmed, at the end of the Library or Apps;
+right-click it there and choose **Show again** to bring it back.
 
 ## Choosing what is on Home
 

@@ -8,6 +8,7 @@ pub mod geometry;
 pub mod glass;
 pub mod ghost;
 pub mod hit;
+mod item_menu;
 pub mod panel;
 pub mod peek_screen;
 mod quick;
@@ -453,6 +454,8 @@ pub struct PillApp {
     pointer_ignored: bool,
     /// The Sound tab, while it is on screen.
     sound: Option<sound_tab::SoundTab>,
+    /// The menu of a game or an app, while it is open.
+    item_menu: Option<item_menu::ItemMenu>,
     /// The player on this PC, while the pill or the panel is in use.
     music: Option<song::Music>,
     /// Test hook: made-up songs are playing. A test copy never asks
@@ -664,6 +667,7 @@ impl PillApp {
             peek_forced: None,
             pointer_ignored: false,
             sound: None,
+            item_menu: None,
             music: None,
             made_up_songs: false,
             pointer_leaves: false,
@@ -1224,6 +1228,7 @@ impl PillApp {
         // The page of a game stays for the next opening, with its notes
         // saved.
         self.rest_setup(self.time);
+        self.item_menu = None;
         self.admin_confirm.cancel();
         self.drop_admin_prompt();
         self.moving_pin = false;
@@ -1509,6 +1514,7 @@ impl PillApp {
     /// finished, and takes in a new set of items marked as starting with
     /// administrator rights.
     fn follow_admin(&mut self, now: f64) {
+        self.follow_item_menu();
         if self.admin_confirm.is_armed() {
             let focused = self.focused_item().map(|(key, _)| key);
             if self.admin_confirm.follow(focused.as_deref(), now) {
@@ -1705,6 +1711,11 @@ impl PillApp {
         else {
             return;
         };
+        let game = game.clone();
+        self.change_cover(&game, ctx, now);
+    }
+
+    fn change_cover(&mut self, game: &Game, ctx: &egui::Context, now: f64) {
         if game.id.starts_with("steam:") {
             return self.say("Steam games keep Steam's own cover", now);
         }
@@ -1732,6 +1743,11 @@ impl PillApp {
         else {
             return;
         };
+        let game = game.clone();
+        self.choose_cover(&game, ctx, now);
+    }
+
+    fn choose_cover(&mut self, game: &Game, ctx: &egui::Context, now: f64) {
         if game.id.starts_with("steam:") {
             return self.say("Steam games keep Steam's own cover", now);
         }
@@ -1779,13 +1795,18 @@ impl PillApp {
         else {
             return;
         };
+        let game = game.clone();
+        self.move_to_apps(&game, now);
+        self.start_loading(ctx);
+    }
+
+    fn move_to_apps(&mut self, game: &Game, now: f64) {
         let Some(app_id) = game.id.strip_prefix("app:") else {
             return self.say("Only games that came from Apps can go back there".to_owned(), now);
         };
         crate::apps::set_game(&self.data_dir, app_id, false);
         usage::set_game_pin(&self.data_dir, &game.id, false);
         self.say(format!("Moved {} to Apps", game.name), now);
-        self.start_loading(ctx);
     }
 
     /// Move on the Apps tab: the app is a game, so it goes to the Library.
@@ -1801,11 +1822,15 @@ impl PillApp {
         let Some(app) = app else {
             return;
         };
+        self.move_to_library(&app, now);
+        self.start_loading(ctx);
+    }
+
+    fn move_to_library(&mut self, app: &App, now: f64) {
         crate::apps::set_game(&self.data_dir, &app.id, true);
         crate::apps::set_hidden(&self.data_dir, &app.id, false);
         usage::set_pin(&self.data_dir, &app.id, false);
         self.say(format!("Moved {} to Library", app.name), now);
-        self.start_loading(ctx);
     }
 
     /// Hides the focused Home game from the library.
@@ -2578,6 +2603,9 @@ impl PillApp {
         if let Some(press) = song::press_of(nav) {
             return self.press_song(press);
         }
+        if self.item_menu.is_some() {
+            return self.act_in_item_menu(nav, ctx, now);
+        }
         if matches!(nav, Nav::Next | Nav::Prev) {
             self.moving_pin = false;
             return match self.browse.bumper(nav == Nav::Next) {
@@ -2778,6 +2806,7 @@ impl PillApp {
             self.put_page_away();
         }
         self.leave_setup(self.time);
+        self.close_item_menu();
         if screen != self.browse.screen {
             self.springs.reset(widgets::key("tab-fade", 0), 0.0);
         }
@@ -2924,21 +2953,36 @@ impl PillApp {
         }
     }
 
+    /// The middle of the focused game or app, as it was last drawn.
+    fn focused_hit(&self) -> Option<Pos2> {
+        let focused = match self.browse.screen {
+            Screen::Home if !self.query.is_empty() => Target::Item(self.result_focus),
+            Screen::Home if self.home.zone == Zone::Games => Target::Game(self.home.game),
+            Screen::Home => Target::App(self.home.app),
+            Screen::Library => Target::Item(self.browse.library.focus),
+            Screen::Apps => Target::Item(self.browse.apps.focus),
+            _ => return None,
+        };
+        let hit = self.hits.iter().find(|hit| hit.target == focused)?;
+        Some(hit.rect.center())
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context, now: f64) {
-        if !self.browse.power_open() && self.type_notes(ctx, now) {
+        if !self.menu_open() && self.type_notes(ctx, now) {
             return;
         }
         let mut actions: Vec<Nav> = Vec::new();
         let mut typed = String::new();
         let mut erase = false;
         let mut own_cover = false;
+        let mut menu_key = false;
         let mut pin_steps: Vec<isize> = Vec::new();
         let mut pasted: Option<String> = None;
         let mut paste_chord = false;
         let searching = self.browse.screen == Screen::Home && self.setup.is_none();
         let arranging = searching
             && self.query.is_empty()
-            && !self.browse.power_open()
+            && !self.menu_open()
             && self.home.zone == Zone::Apps;
         self.enter_repeats = false;
         let music = self.song().is_some();
@@ -3008,6 +3052,8 @@ impl PillApp {
                     actions.push(nav);
                 }
             }
+            // The keyboard's own way to ask for an item's menu.
+            menu_key = i.modifiers.shift && i.key_pressed(Key::F10);
             if i.key_pressed(Key::Tab) {
                 actions.push(if i.modifiers.shift {
                     Nav::Prev
@@ -3038,7 +3084,7 @@ impl PillApp {
         });
         // The clipboard is read only for the paste keys, and only while a
         // field takes typing: Home's search, or a Peek field being edited.
-        let field_limit = if self.browse.power_open() {
+        let field_limit = if self.menu_open() {
             None
         } else if searching {
             Some(SEARCH_LIMIT)
@@ -3058,7 +3104,7 @@ impl PillApp {
                 typed.push_str(&clean_paste(&text, limit));
             }
         }
-        if own_cover && self.browse.screen == Screen::Library && self.setup.is_none() {
+        if own_cover && self.browse.screen == Screen::Library && !self.menu_open() && self.setup.is_none() {
             self.opened_by_hover = false;
             self.library_own_cover(ctx, now);
         }
@@ -3073,7 +3119,7 @@ impl PillApp {
         // Typing on Home goes into the search field, unless the Power menu
         // is open over it.
         if searching
-            && !self.browse.power_open()
+            && !self.menu_open()
             && (!typed.is_empty() || erase)
         {
             self.moving_pin = false;
@@ -3094,11 +3140,18 @@ impl PillApp {
         // While Peek's field is open, typing goes into it and only Enter
         // and Esc act.
         if self.browse.screen == Screen::Peek
-            && !self.browse.power_open()
+            && !self.menu_open()
             && self.peek.editing.is_some()
         {
             self.peek.type_text(&typed, erase);
             actions.retain(|nav| matches!(nav, Nav::Accept | Nav::Back | Nav::Next | Nav::Prev));
+        }
+        if menu_key && !self.menu_open() {
+            self.pad_last = false;
+            self.opened_by_hover = false;
+            // Beside the item, where it was last drawn.
+            let at = self.focused_hit().unwrap_or_else(|| ctx.content_rect().center());
+            self.open_item_menu(at);
         }
         for action in actions {
             self.pad_last = false;
@@ -3110,7 +3163,7 @@ impl PillApp {
                 matches!(event, egui::Event::Key { key: Key::M, pressed: true, repeat: false, .. })
             })
         });
-        if mute && self.browse.screen == Screen::Sound && !self.browse.power_open() {
+        if mute && self.browse.screen == Screen::Sound && !self.menu_open() {
             self.pad_last = false;
             self.opened_by_hover = false;
             self.sound_mute(now);
@@ -3156,6 +3209,7 @@ impl PillApp {
         let pos = pos.filter(|pos| window.contains(*pos));
         let target = pos.and_then(|pos| hit::target_at(&self.hits, pos));
         if clicked && target == Some(Target::Power) {
+            self.close_item_menu();
             if self.browse.power_open() {
                 self.browse.close_power();
             } else {
@@ -3183,6 +3237,16 @@ impl PillApp {
                 _ => {}
             }
             return;
+        }
+        if self.item_menu.is_some() {
+            let touched = moved || clicked;
+            let again = self.item_menu_pointer(ctx, target, touched, clicked, menu_click, now);
+            if !again {
+                if hide_click {
+                    self.close_item_menu();
+                }
+                return;
+            }
         }
         // The player's buttons are there on every tab. What is being
         // dragged keeps the pointer until it is let go.
@@ -3280,7 +3344,15 @@ impl PillApp {
             if clicked {
                 self.act(Nav::Accept, ctx, now);
             } else if menu_click {
-                self.act(Nav::Menu, ctx, now);
+                let item = matches!(target, Some(Target::Game(_) | Target::App(_) | Target::Item(_)));
+                match (self.browse.screen, pos) {
+                    (Screen::Home | Screen::Library | Screen::Apps, Some(at)) => {
+                        if item {
+                            self.open_item_menu(at);
+                        }
+                    }
+                    _ => self.act(Nav::Menu, ctx, now),
+                }
             } else if hide_click {
                 self.act(Nav::Hide, ctx, now);
             }
@@ -3407,6 +3479,14 @@ impl PillApp {
         let confirm = vec![key("A", "Enter", "Confirm"), key("B", "Esc", "Cancel")];
         if let Some(power) = &self.browse.power {
             let parts = if power.confirming.is_some() {
+                confirm
+            } else {
+                vec![key("A", "Enter", "Choose"), key("B", "Esc", "Close menu")]
+            };
+            return (parts.join("   \u{b7}   "), false);
+        }
+        if let Some(menu) = &self.item_menu {
+            let parts = if menu.asks() {
                 confirm
             } else {
                 vec![key("A", "Enter", "Choose"), key("B", "Esc", "Close menu")]
@@ -3921,6 +4001,7 @@ impl PillApp {
                 &mut self.hits,
             );
         }
+        self.draw_item_menu(ui.painter(), &theme, tint, card, alpha);
         if is_message {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
@@ -3930,6 +4011,9 @@ impl PillApp {
 
     /// The name of whatever has the focus, for the control hook's report.
     fn focused_name(&self) -> String {
+        if let Some(row) = self.item_menu_focused() {
+            return row;
+        }
         if let Some(setup) = self.setup_focused_name().filter(|_| !self.browse.power_open()) {
             return setup;
         }
@@ -4083,6 +4167,7 @@ impl PillApp {
                             "F6" => Some(Key::F6),
                             "M" => Some(Key::M),
                             "Space" => Some(Key::Space),
+                            "F10" => Some(Key::F10),
                             _ => None,
                         };
                         // Pressed and let go again, so the next press of the
@@ -4106,7 +4191,7 @@ impl PillApp {
                         ctx.request_repaint();
                     }
                     "text" => self.control_events.push(egui::Event::Text(rest.to_owned())),
-                    // `mouse move|down|up <x> <y>`, in points within the window: a
+                    // `mouse move|down|up|right <x> <y>`, in points within the window: a
                     // pointer of the test's own. The real one is not moved.
                     "mouse" => {
                         let mut words = rest.split(' ');
@@ -4115,6 +4200,16 @@ impl PillApp {
                         if let (Some(x), Some(y)) = (place(), place()) {
                             let pos = Pos2::new(x, y);
                             self.control_events.push(egui::Event::PointerMoved(pos));
+                            if does == "right" {
+                                for pressed in [true, false] {
+                                    self.control_events.push(egui::Event::PointerButton {
+                                        pos,
+                                        button: egui::PointerButton::Secondary,
+                                        pressed,
+                                        modifiers: egui::Modifiers::NONE,
+                                    });
+                                }
+                            }
                             if matches!(does, "down" | "up") {
                                 self.control_events.push(egui::Event::PointerButton {
                                     pos,

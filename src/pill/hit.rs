@@ -24,8 +24,10 @@ pub enum Target {
     Power,
     /// A row of the open Power menu, by position.
     PowerItem(usize),
-    /// The open Power menu's own ground, between and round its rows. It
-    /// keeps a click there from counting as a click outside the menu.
+    /// A row of the open menu of a game or an app, by position.
+    MenuItem(usize),
+    /// An open menu's own ground, between and round its rows. It keeps a
+    /// click there from counting as a click outside the menu.
     PowerMenu,
 }
 
