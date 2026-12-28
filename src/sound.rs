@@ -343,6 +343,79 @@ mod tests {
         assert!(volumes.iter().all(|app| (0.0..=1.0).contains(&app.volume)));
     }
 
+    /// Chooses the output for calls that is chosen already, which changes
+    /// nothing, and one that does not exist, which Windows must refuse.
+    #[test]
+    #[ignore = "needs a PC with a sound output"]
+    fn windows_answers_the_call_that_chooses_an_output() {
+        let before = defaults().unwrap();
+        set_default(2, &before[2]).unwrap();
+        assert!(set_default(2, "no such output").is_err());
+        assert_eq!(defaults().unwrap(), before);
+    }
+
+    /// Opens sound for this test program alone, without playing any, and
+    /// has it turned down and put back as a game's profile would.
+    #[test]
+    #[ignore = "needs a PC with a sound output"]
+    fn an_apps_own_volume_can_be_turned_down_and_put_back() {
+        use crate::profiles::Quieter;
+        use crate::profiles::undo::{Sound, Undo};
+        use windows::Win32::Media::Audio::{AUDCLNT_SHAREMODE_SHARED, IAudioClient};
+
+        struct Real;
+        impl Sound for Real {
+            fn outputs(&mut self) -> Result<Vec<Output>, String> {
+                outputs()
+            }
+            fn defaults(&mut self) -> Result<[String; ROLES], String> {
+                defaults()
+            }
+            fn set_default(&mut self, _: usize, _: &str) -> Result<(), String> {
+                Err("not in this test".to_owned())
+            }
+            fn volumes(&mut self) -> Result<Vec<AppVolume>, String> {
+                volumes()
+            }
+            fn set_volume(&mut self, device: &str, session: &str, level: f32) -> Result<(), String> {
+                set_volume(device, session, level)
+            }
+        }
+
+        let program = std::env::current_exe().unwrap();
+        let program = crate::peek::window::file_name(&program.to_string_lossy());
+        let own = || -> Vec<f32> {
+            let open = volumes().unwrap().into_iter();
+            open.filter(|app| app.program == program).map(|app| app.volume).collect()
+        };
+        with_devices(|devices| {
+            // SAFETY: calls on live interfaces; the format is the one
+            // Windows returned, and is freed after its last use.
+            let _client = unsafe {
+                let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+                let format = client.GetMixFormat()?;
+                let opened = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 10_000_000, 0, format, None);
+                CoTaskMemFree(Some(format.cast()));
+                opened?;
+                client
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let before = own();
+            assert_eq!(before.len(), 1);
+            let mut undo = Undo::default();
+            let quieter = Quieter { program: program.clone(), percent: 45 };
+            assert!(undo.turn_down(&mut Real, dir.path(), &quieter).unwrap());
+            let during = own();
+            // As after a crash: from the file alone.
+            Undo::load(dir.path()).put_back(&mut Real, dir.path()).unwrap();
+            assert!((during[0] - 0.45).abs() < 0.01);
+            assert_eq!(own(), before);
+            Ok(())
+        })
+        .unwrap();
+    }
+
     /// Switches this PC's output for calls to another for a moment and back.
     #[test]
     #[ignore = "changes the sound output of the PC it runs on"]

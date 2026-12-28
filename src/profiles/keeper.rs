@@ -351,6 +351,11 @@ impl<P: Pc> Keeper<P> {
     }
 
     fn ended(&mut self, process: u32, now: Instant) {
+        // Other programs can keep an ended process known to Windows, so it
+        // would still pass for the game: it must not count as in front.
+        if self.front == process {
+            self.front = 0;
+        }
         if let Some(playing) = &mut self.playing
             && playing.running.remove(&process)
             && playing.running.is_empty()
@@ -533,6 +538,26 @@ mod tests {
     fn untouched(keeper: &Keeper<FakePc>) -> bool {
         let before = FakeSound::default();
         keeper.pc.sound.defaults == before.defaults && keeper.pc.sound.volumes == before.volumes
+    }
+
+    #[test]
+    fn windows_says_when_a_real_process_ends() {
+        let (inbox, messages) = channel();
+        *INBOX.lock().unwrap() = Some(inbox);
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(ThisPc.program_of(child.id()).to_lowercase().ends_with("cmd.exe"));
+        assert!(ThisPc.watch(child.id()));
+        assert!(messages.recv_timeout(Duration::from_millis(100)).is_err());
+        child.kill().unwrap();
+        let ended = messages.recv_timeout(Duration::from_secs(5));
+        assert!(matches!(ended, Ok(Message::Ended(process)) if process == child.id()));
+        child.wait().unwrap();
+        *INBOX.lock().unwrap() = None;
     }
 
     #[test]
