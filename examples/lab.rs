@@ -5,7 +5,7 @@
 //! `cargo run --release --example lab -- --check docs/budgets.txt` also
 //! compares the medians with the budgets in that file and fails if one is
 //! over. It opens no window, and reads only files it made itself in a
-//! temporary folder. It is an example, so none of it is in the program.
+//! temporary folder; with `--this-pc` it reads this PC's own games and apps too. It is an example, so none of it is in the program.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::HashSet;
@@ -174,20 +174,13 @@ fn search_lines(lab: &mut Lab) {
     for (games, apps) in [(10, 100), (100, 500), (500, 1000), (1000, 5000)] {
         let games: Vec<Game> = (0..games).map(|index| game(index, None)).collect();
         let apps: Vec<App> = (0..apps).map(app).collect();
-        let entries: Vec<search::Entry<'_>> = games
-            .iter()
-            .map(|game| search::Entry {
-                name: &game.name,
-                is_game: true,
-            })
-            .chain(apps.iter().map(|app| search::Entry {
-                name: &app.name,
-                is_game: false,
-            }))
-            .collect();
+        let index = search::Index::new(
+            games.iter().map(|game| game.name.as_str()),
+            apps.iter().map(|app| app.name.as_str()),
+        );
         for query in ["s", "zom", "command 19", "zzzz"] {
             let name = format!("search {}+{} '{query}'", games.len(), apps.len());
-            lab.time(&name, 400, || search::rank(query, &entries));
+            lab.time(&name, 400, || index.find(query, panel::MAX_RESULTS));
         }
     }
 }
@@ -199,10 +192,7 @@ fn library_lines(lab: &mut Lab, scratch: &Path) {
         let data = scratch.join(format!("data-{count}"));
         std::fs::create_dir_all(&data).expect("the folder is made");
         lab.time(&format!("read {count} Steam games"), 7, || {
-            (
-                tiddy::library::all_games(&data, Some(&root)),
-                tiddy::library::hidden_games(&data, Some(&root)),
-            )
+            tiddy::library::split(&data, tiddy::library::read_steam(Some(&root)))
         });
     }
     for count in [500, 5000] {
@@ -231,6 +221,23 @@ fn library_lines(lab: &mut Lab, scratch: &Path) {
     let games: Vec<Game> = (0..1000).map(|index| game(index, None)).collect();
     lab.time("sort 1000 games by last played", 50, || {
         tiddy::content::recent_first(games.clone(), &Default::default())
+    });
+}
+
+/// Times reading the games and apps of this PC, whatever they are: the first
+/// read, one after a change, and a look that finds nothing changed.
+fn this_pc_lines(lab: &mut Lab, scratch: &Path) {
+    let data = scratch.join("this-pc");
+    std::fs::create_dir_all(&data).expect("the folder is made");
+    let settings = tiddy::settings::Settings::default();
+    let first = tiddy::content::load(&data, &settings);
+    println!("this PC: {} games, {} apps", first.all_games.len(), first.all_apps.len());
+    lab.time("this PC, first read", 7, || tiddy::content::load(&data, &settings));
+    let mut reader = tiddy::content::Reader::default();
+    reader.load(&data, &settings);
+    lab.time("this PC, read again", 50, || reader.load(&data, &settings));
+    lab.time("this PC, nothing changed", 50, || {
+        assert!(reader.load_if_changed(&data, &settings).is_none());
     });
 }
 
@@ -348,6 +355,9 @@ fn main() {
     };
     search_lines(&mut lab);
     library_lines(&mut lab, scratch.path());
+    if args.iter().any(|arg| arg == "--this-pc") {
+        this_pc_lines(&mut lab, scratch.path());
+    }
     drawing_lines(&mut lab);
     picture_lines(&mut lab, scratch.path());
 

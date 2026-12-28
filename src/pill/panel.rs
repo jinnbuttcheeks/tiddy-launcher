@@ -713,11 +713,8 @@ pub fn library(
     );
     let painter = frame.ui.painter().with_clip_rect(grid.view.expand(6.0));
 
-    for index in 0..len {
+    for index in grid.showing(len, scroll, 8.0) {
         let cell = grid.rect(index, scroll);
-        if cell.bottom() < grid.view.top() - 8.0 || cell.top() > grid.view.bottom() + 8.0 {
-            continue;
-        }
         let Some(item) = library_item(games, hidden, index) else {
             continue;
         };
@@ -805,11 +802,8 @@ pub fn apps(
     );
     let painter = frame.ui.painter().with_clip_rect(grid.view.expand(6.0));
 
-    for index in 0..apps.len() + hidden.len() + 1 {
+    for index in grid.showing(apps.len() + hidden.len() + 1, scroll, 8.0) {
         let cell = grid.rect(index, scroll);
-        if cell.bottom() < grid.view.top() - 8.0 || cell.top() > grid.view.bottom() + 8.0 {
-            continue;
-        }
         let focused = index == state.focus;
         let f = springs.value(
             w::key("apps", index),

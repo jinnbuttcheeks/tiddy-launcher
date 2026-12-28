@@ -77,10 +77,12 @@ pub fn windows_now() -> HashSet<isize> {
         .collect()
 }
 
-/// Describes the Chromium windows now on the desktop, for [`pick_new`].
-pub fn candidates() -> Vec<Candidate> {
+/// Describes the Chromium windows now on the desktop that were not there
+/// `before`, for [`pick_new`].
+pub fn candidates(before: &HashSet<isize>) -> Vec<Candidate> {
     window::top_level()
         .into_iter()
+        .filter(|window| !before.contains(window))
         .filter(|window| window::class_name(*window) == CHROMIUM_CLASS)
         .map(|window| Candidate {
             window,

@@ -14,8 +14,9 @@ pub mod shell;
 pub mod state;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{self, Align2, Key, Pos2, Rect, Vec2};
@@ -389,7 +390,10 @@ pub struct PillApp {
     /// The start-up read of the library is waiting for the full-screen
     /// game in front to leave.
     load_when_game_leaves: bool,
-    loading: Option<Receiver<Content>>,
+    /// A read under way. It brings `None` when nothing had changed.
+    loading: Option<Receiver<Option<Content>>>,
+    /// What earlier reads found, so that a later one is quick.
+    reader: Arc<Mutex<content::Reader>>,
     /// A search for missing covers that is under way. It sends once when
     /// it has downloaded something, and the library is then read again.
     artwork: Option<Receiver<()>>,
@@ -411,6 +415,8 @@ pub struct PillApp {
     /// What has been typed into the search field.
     query: String,
     results: Vec<Found>,
+    /// The names to search, made when the library was read.
+    search_index: search::Index,
     result_focus: usize,
     /// Clickable areas from the last frame drawn.
     hits: Vec<Hit>,
@@ -585,6 +591,7 @@ impl PillApp {
             loaded: false,
             load_when_game_leaves: false,
             loading: None,
+            reader: Arc::default(),
             artwork: None,
             artwork_asked: Vec::new(),
             cover_change: None,
@@ -595,6 +602,7 @@ impl PillApp {
             home: HomeFocus::default(),
             query: String::new(),
             results: Vec::new(),
+            search_index: search::Index::default(),
             result_focus: 0,
             hits: Vec::new(),
             last_pointer: None,
@@ -727,15 +735,42 @@ impl PillApp {
             self.reload = true;
             return;
         }
+        self.read_library(ctx, move |reader, data_dir, settings| {
+            if unasked {
+                crate::quiet::background_work();
+            }
+            Some(reader.load(data_dir, settings))
+        });
+    }
+
+    /// Looks, on a background thread, whether anything the panel shows has
+    /// changed since it was last read, and reads it again if so.
+    fn load_if_changed(&mut self, ctx: &egui::Context) {
+        if !self.loaded || self.loading.is_some() {
+            return self.start_loading(ctx);
+        }
+        self.read_library(ctx, |reader, data_dir, settings| {
+            reader.load_if_changed(data_dir, settings)
+        });
+    }
+
+    fn read_library(
+        &mut self,
+        ctx: &egui::Context,
+        read: impl FnOnce(&mut content::Reader, &Path, &Settings) -> Option<Content> + Send + 'static,
+    ) {
         let (tx, rx) = channel();
+        let reader = Arc::clone(&self.reader);
         let data_dir = self.data_dir.clone();
         let settings = self.settings.clone();
         let ctx = ctx.clone();
         crate::quiet::spawn("tiddy-library", move || {
-            if unasked {
-                crate::quiet::background_work();
-            }
-            let _ = tx.send(content::load(&data_dir, &settings));
+            // Only one read runs at a time, so this never waits.
+            let found = reader
+                .lock()
+                .ok()
+                .and_then(|mut reader| read(&mut reader, &data_dir, &settings));
+            let _ = tx.send(found);
             ctx.request_repaint();
         });
         self.loading = Some(rx);
@@ -764,10 +799,18 @@ impl PillApp {
     /// Takes in a finished read, keeping the Home focus on the same items
     /// where they still exist.
     fn finish_loading(&mut self) {
-        let Some(loaded) = self.loading.as_ref().and_then(|rx| rx.try_recv().ok()) else {
-            return;
+        use std::sync::mpsc::TryRecvError;
+
+        let loaded = match self.loading.as_ref().map(Receiver::try_recv) {
+            Some(Ok(loaded)) => loaded,
+            Some(Err(TryRecvError::Disconnected)) => None,
+            Some(Err(TryRecvError::Empty)) | None => return,
         };
         self.loading = None;
+        // Nothing has changed: what is shown stays as it is.
+        let Some(loaded) = loaded else {
+            return;
+        };
         let game = self.content.games.get(self.home.game).map(|g| g.id.clone());
         let app = self.content.apps.get(self.home.app).map(|a| a.id.clone());
         self.content = loaded;
@@ -782,6 +825,10 @@ impl PillApp {
         if self.content.games.is_empty() && !self.content.apps.is_empty() {
             self.home.zone = Zone::Apps;
         }
+        self.search_index = search::Index::new(
+            self.content.all_games.iter().map(|game| game.name.as_str()),
+            self.content.all_apps.iter().map(|app| app.name.as_str()),
+        );
         self.update_results();
         self.peek.games_changed(&self.content.all_games);
         self.refresh_admin_marks();
@@ -1000,7 +1047,7 @@ impl PillApp {
         self.browse.go(if back_to_peek { Screen::Peek } else { Screen::Home });
         self.query.clear();
         self.update_results();
-        self.start_loading(ctx);
+        self.load_if_changed(ctx);
         self.forget_at = None;
         if let Some(win) = &self.win {
             // Whether a game is in front decides whether the panel may have
@@ -1427,19 +1474,11 @@ impl PillApp {
 
     /// Recomputes the search results for the current query.
     fn update_results(&mut self) {
-        let games = self.content.all_games.iter().map(|game| search::Entry {
-            name: &game.name,
-            is_game: true,
-        });
-        let apps = self.content.all_apps.iter().map(|app| search::Entry {
-            name: &app.name,
-            is_game: false,
-        });
-        let entries: Vec<search::Entry<'_>> = games.chain(apps).collect();
         let game_count = self.content.all_games.len();
-        self.results = search::rank(&self.query, &entries)
+        self.results = self
+            .search_index
+            .find(&self.query, panel::MAX_RESULTS)
             .into_iter()
-            .take(panel::MAX_RESULTS)
             .map(|index| {
                 if index < game_count {
                     Found::Game(index)

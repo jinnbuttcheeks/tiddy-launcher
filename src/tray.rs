@@ -139,7 +139,7 @@ pub fn is_shown() -> bool {
 fn icon() -> HICON {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW,
+        GetSystemMetrics, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LoadIconW, LoadImageW,
         SM_CXSMICON, SM_CYSMICON,
     };
     // SAFETY: the resource is asked for by number, as MAKEINTRESOURCE does,
@@ -152,7 +152,8 @@ fn icon() -> HICON {
             IMAGE_ICON,
             GetSystemMetrics(SM_CXSMICON),
             GetSystemMetrics(SM_CYSMICON),
-            LR_DEFAULTCOLOR,
+            // Shared: Windows keeps one copy however often this is asked.
+            LR_DEFAULTCOLOR | LR_SHARED,
         );
         match own {
             Ok(handle) if !handle.is_invalid() => HICON(handle.0),

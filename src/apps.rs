@@ -39,12 +39,29 @@ pub fn taskbar_dir() -> Option<PathBuf> {
 /// Finds every app shortcut under `dirs`, sorted by name without regard to case.
 /// When two shortcuts share a name, the one from the later folder wins.
 pub fn scan(dirs: &[PathBuf]) -> Vec<App> {
-    let mut by_name: Vec<(String, App)> = Vec::new();
-    for dir in dirs {
-        let mut shortcuts = Vec::new();
-        collect_shortcuts(dir, 0, &mut shortcuts);
-        shortcuts.sort();
-        for shortcut in shortcuts {
+    from_shortcuts(&list_shortcuts(dirs))
+}
+
+/// A shortcut file and when it was last changed.
+pub type Shortcut = (PathBuf, Option<std::time::SystemTime>);
+
+/// The shortcut files under each of `dirs`, in path order.
+pub fn list_shortcuts(dirs: &[PathBuf]) -> Vec<Vec<Shortcut>> {
+    dirs.iter()
+        .map(|dir| {
+            let mut shortcuts = Vec::new();
+            collect_shortcuts(dir, 0, &mut shortcuts);
+            shortcuts.sort();
+            shortcuts
+        })
+        .collect()
+}
+
+/// The apps that the shortcuts [`list_shortcuts`] found stand for.
+pub fn from_shortcuts(listed: &[Vec<Shortcut>]) -> Vec<App> {
+    let mut by_name: std::collections::HashMap<String, App> = std::collections::HashMap::new();
+    for shortcuts in listed {
+        for (shortcut, _) in shortcuts {
             let Some(name) = shortcut.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -59,12 +76,10 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<App> {
                 pinned: false,
                 launches: 0,
             };
-            match by_name.iter_mut().find(|(existing, _)| *existing == key) {
-                Some(entry) => entry.1 = app,
-                None => by_name.push((key, app)),
-            }
+            by_name.insert(key, app);
         }
     }
+    let mut by_name: Vec<(String, App)> = by_name.into_iter().collect();
     by_name.sort_by(|a, b| a.0.cmp(&b.0));
     by_name.into_iter().map(|(_, app)| app).collect()
 }
@@ -128,6 +143,14 @@ pub fn packaged() -> Vec<App> {
     packaged_from(found)
 }
 
+/// When a packaged app was last added to or removed from this PC: Windows
+/// gives each one a folder of its own in `%LOCALAPPDATA%\\Packages`.
+pub fn packages_changed() -> Option<std::time::SystemTime> {
+    use windows::Win32::UI::Shell::FOLDERID_LocalAppData;
+    let packages = known_folder(&FOLDERID_LocalAppData)?.join("Packages");
+    std::fs::metadata(packages).and_then(|meta| meta.modified()).ok()
+}
+
 /// Turns (name, id) pairs from Windows' Applications folder into apps,
 /// keeping only the packaged ones: their ids have the form `Package!App`.
 /// Everything else in that folder is a shortcut [`scan`] already finds.
@@ -154,13 +177,14 @@ pub fn packaged_from(listed: Vec<(String, String)>) -> Vec<App> {
 /// Adds the apps in `more` whose names are not already in `apps`, and puts
 /// the whole list back in name order.
 pub fn merge(apps: &mut Vec<App>, more: Vec<App>) {
+    let mut names: std::collections::HashSet<String> =
+        apps.iter().map(|app| app.name.to_lowercase()).collect();
     for app in more {
-        let key = app.name.to_lowercase();
-        if !apps.iter().any(|have| have.name.to_lowercase() == key) {
+        if names.insert(app.name.to_lowercase()) {
             apps.push(app);
         }
     }
-    apps.sort_by_key(|app| app.name.to_lowercase());
+    apps.sort_by_cached_key(|app| app.name.to_lowercase());
 }
 
 const CHOICES_FILE: &str = "apps.json";
@@ -250,8 +274,14 @@ pub fn set_game(dir: &Path, id: &str, is_game: bool) {
 }
 
 /// True when an app is really a game: the owner said so, or it looks like
-/// one and the owner has not said otherwise.
-pub fn is_game(app: &App, choices: &Choices, game_folders: &[PathBuf]) -> bool {
+/// one and the owner has not said otherwise. `target` says where a shortcut
+/// points; it is only asked when that matters.
+pub fn is_game(
+    app: &App,
+    choices: &Choices,
+    game_folders: &[PathBuf],
+    target: impl FnOnce(&Path) -> Option<PathBuf>,
+) -> bool {
     if choices.games.contains(&app.id) {
         return true;
     }
@@ -263,7 +293,7 @@ pub fn is_game(app: &App, choices: &Choices, game_folders: &[PathBuf]) -> bool {
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
     let target = if is_shortcut && !game_folders.is_empty() {
-        link_target(&app.shortcut)
+        target(&app.shortcut)
     } else {
         None
     };
@@ -271,7 +301,7 @@ pub fn is_game(app: &App, choices: &Choices, game_folders: &[PathBuf]) -> bool {
 }
 
 /// Where a shortcut points, read on whatever thread asks.
-fn link_target(shortcut: &Path) -> Option<PathBuf> {
+pub fn link_target(shortcut: &Path) -> Option<PathBuf> {
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     // SAFETY: initialising COM on a thread more than once is allowed.
     unsafe {
@@ -336,13 +366,19 @@ pub fn as_game(app: &App) -> Game {
 /// How many folders deep the Start menu is searched.
 const MAX_DEPTH: usize = 4;
 
-fn collect_shortcuts(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn collect_shortcuts(dir: &Path, depth: usize, out: &mut Vec<Shortcut>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        // What an entry is comes with the listing, except for a link, which
+        // is looked through.
+        let is_folder = match entry.file_type() {
+            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+            _ => path.is_dir(),
+        };
+        if is_folder {
             if depth < MAX_DEPTH {
                 collect_shortcuts(&path, depth + 1, out);
             }
@@ -350,20 +386,27 @@ fn collect_shortcuts(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
         {
-            out.push(path);
+            let changed = entry.metadata().and_then(|meta| meta.modified()).ok();
+            out.push((path, changed));
         }
     }
 }
 
 /// The owner's Desktop folder, wherever Windows keeps it (it may be inside OneDrive).
 pub fn desktop_dir() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::FOLDERID_Desktop;
+    known_folder(&FOLDERID_Desktop)
+}
+
+/// Where Windows keeps one of its standard folders.
+fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{FOLDERID_Desktop, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
     // SAFETY: the returned string is owned by the caller and freed below
     // after being copied.
     unsafe {
-        let raw = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None).ok()?;
+        let raw = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
         let path = raw.to_string().ok().map(PathBuf::from);
         CoTaskMemFree(Some(raw.as_ptr().cast()));
         path
@@ -381,7 +424,7 @@ pub fn seed_pins(apps: &[App], folders: &[PathBuf]) -> Vec<String> {
         collect_shortcuts(folder, MAX_DEPTH, &mut shortcuts);
         let names: Vec<String> = shortcuts
             .iter()
-            .filter_map(|path| path.file_stem().and_then(|s| s.to_str()))
+            .filter_map(|(path, _)| path.file_stem().and_then(|s| s.to_str()))
             .map(str::to_lowercase)
             .collect();
         for app in apps {
@@ -405,9 +448,13 @@ pub fn icon_png(source: &Path, cache_dir: &Path) -> Option<PathBuf> {
     }
     let rgba = shell_icon(source)?;
     std::fs::create_dir_all(cache_dir).ok()?;
+    // Written under another name first: a file cut short by Tiddy being
+    // ended would otherwise be taken for the icon from then on.
+    let unfinished = out.with_extension(format!("{}.tmp", std::process::id()));
     image::RgbaImage::from_raw(ICON_PX as u32, ICON_PX as u32, rgba)?
-        .save(&out)
+        .save_with_format(&unfinished, image::ImageFormat::Png)
         .ok()?;
+    std::fs::rename(&unfinished, &out).ok()?;
     Some(out)
 }
 
@@ -674,8 +721,8 @@ mod tests {
         set_game(dir.path(), "b", true);
         set_game(dir.path(), "a", false);
         let saved = choices(dir.path());
-        assert!(is_game(&plain, &saved, &[]));
-        assert!(!is_game(&in_games, &saved, &[]));
+        assert!(is_game(&plain, &saved, &[], |_| None));
+        assert!(!is_game(&in_games, &saved, &[], |_| None));
         set_game(dir.path(), "a", true);
         assert_eq!(choices(dir.path()).not_games, Vec::<String>::new());
         assert_eq!(as_game(&plain).id, "app:b");

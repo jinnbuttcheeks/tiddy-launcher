@@ -621,7 +621,7 @@ impl State {
         }
         let mut found = Found::None;
         while started.elapsed() < LAUNCH_WAIT {
-            found = brave::pick_new(&before, &brave::candidates());
+            found = brave::pick_new(&before, &brave::candidates(&before));
             if found != Found::None {
                 break;
             }

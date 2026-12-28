@@ -60,6 +60,21 @@ impl Grid {
         )
     }
 
+    /// The tiles, out of `len`, in the rows that show when the grid is
+    /// scrolled down by `scroll`, with `margin` more above and below.
+    pub fn showing(&self, len: usize, scroll: f32, margin: f32) -> std::ops::Range<usize> {
+        let row = self.tile.y + self.gap.y;
+        // The rows whose foot is below the top edge, and whose head is above
+        // the bottom one.
+        let first = ((scroll - margin - self.tile.y) / row).ceil().max(0.0) as usize;
+        let last = ((scroll + self.view.height() + margin) / row).floor();
+        if last < 0.0 {
+            return 0..0;
+        }
+        let end = ((last as usize + 1) * self.cols).min(len);
+        (first * self.cols).min(end)..end
+    }
+
     /// The scroll that keeps tile `index` fully in view, moving as little as
     /// possible from `current`. `margin` is extra room kept above and below.
     pub fn scroll_to_show(&self, index: usize, current: f32, margin: f32) -> f32 {
@@ -88,6 +103,25 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn showing_gives_exactly_the_tiles_that_touch_the_view() {
+        let view = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(300.0, 250.0));
+        let grid = Grid::fit(view, Vec2::new(90.0, 60.0), Vec2::new(10.0, 12.0));
+        for len in [0, 1, 7, 200] {
+            for step in 0..400 {
+                let scroll = step as f32 * 3.7;
+                let touching: Vec<usize> = (0..len)
+                    .filter(|&index| {
+                        let cell = grid.rect(index, scroll);
+                        cell.bottom() >= view.top() - 8.0 && cell.top() <= view.bottom() + 8.0
+                    })
+                    .collect();
+                let showing: Vec<usize> = grid.showing(len, scroll, 8.0).collect();
+                assert_eq!(showing, touching, "{len} tiles scrolled by {scroll}");
+            }
+        }
+    }
 
     #[test]
     fn step_moves_within_a_full_grid() {

@@ -96,14 +96,56 @@ fn game_from_manual(entry: &ManualGame) -> Game {
     }
 }
 
+/// What Steam has: its own games, and the ones the owner added to it.
+#[derive(Debug, Clone, Default)]
+pub struct SteamGames {
+    pub games: Vec<Game>,
+    pub shortcuts: Vec<(steam::Shortcut, Game)>,
+}
+
+/// Reads Steam's games. Slow with a large library: every game has a file of
+/// its own and a folder of pictures.
+pub fn read_steam(steam_root: Option<&Path>) -> SteamGames {
+    SteamGames {
+        games: steam_root.map(steam::scan).unwrap_or_default(),
+        shortcuts: steam_root.map(steam::shortcut_games).unwrap_or_default(),
+    }
+}
+
+/// The library as the owner sees it. Both lists are sorted by name without
+/// regard to case.
+#[derive(Debug, Clone, Default)]
+pub struct Library {
+    pub shown: Vec<Game>,
+    pub hidden: Vec<Game>,
+    /// Ids of everything the owner hid, from any source.
+    pub hidden_ids: Vec<String>,
+}
+
+/// Puts Steam's games together with the hand-added ones, and splits off
+/// what the owner hid.
+pub fn split(dir: &Path, steam: SteamGames) -> Library {
+    let (games, hidden_ids) = everything(dir, steam);
+    let (hidden, shown) = games
+        .into_iter()
+        .partition(|game| hidden_ids.contains(&game.id));
+    Library {
+        shown,
+        hidden,
+        hidden_ids,
+    }
+}
+
 /// Every game from every source, with the list of hidden ids.
-fn everything(dir: &Path, steam_root: Option<&Path>) -> (Vec<Game>, Vec<String>) {
+fn everything(dir: &Path, steam: SteamGames) -> (Vec<Game>, Vec<String>) {
     let file: LibraryFile = store::load(dir, FILE);
-    let mut games: Vec<Game> = steam_root.map(steam::scan).unwrap_or_default();
+    let SteamGames {
+        mut games,
+        shortcuts,
+    } = steam;
     // Games the owner added to Steam as non-Steam games start through
     // Steam, so its controller support applies. A hand-added game that is
     // the same program (or has the same name) gives way to that entry.
-    let shortcuts = steam_root.map(steam::shortcut_games).unwrap_or_default();
     let same_path = |a: &Path, b: &Path| {
         a.to_string_lossy().replace('/', "\\").to_lowercase()
             == b.to_string_lossy().replace('/', "\\").to_lowercase()
@@ -124,13 +166,17 @@ fn everything(dir: &Path, steam_root: Option<&Path>) -> (Vec<Game>, Vec<String>)
             games.push(game);
         }
     }
-    games.sort_by_key(|game| game.name.to_lowercase());
+    games.sort_by_cached_key(|game| game.name.to_lowercase());
     (games, file.hidden)
 }
 
-/// The ids of every hidden game.
-pub fn hidden_ids(dir: &Path) -> Vec<String> {
-    store::load::<LibraryFile>(dir, FILE).hidden
+/// The programs of the games added by hand.
+pub fn manual_programs(dir: &Path) -> Vec<PathBuf> {
+    store::load::<LibraryFile>(dir, FILE)
+        .manual
+        .into_iter()
+        .map(|game| game.exe)
+        .collect()
 }
 
 /// Removes a hand-added game. Returns false if there was no such game.
@@ -158,20 +204,6 @@ pub fn set_hidden(dir: &Path, id: &str, hidden: bool) {
         _ => return,
     }
     let _ = store::save(dir, FILE, &file);
-}
-
-/// Every game that is not hidden, sorted by name without regard to case.
-pub fn all_games(dir: &Path, steam_root: Option<&Path>) -> Vec<Game> {
-    let (mut games, hidden) = everything(dir, steam_root);
-    games.retain(|game| !hidden.contains(&game.id));
-    games
-}
-
-/// Every hidden game, sorted by name without regard to case.
-pub fn hidden_games(dir: &Path, steam_root: Option<&Path>) -> Vec<Game> {
-    let (mut games, hidden) = everything(dir, steam_root);
-    games.retain(|game| hidden.contains(&game.id));
-    games
 }
 
 /// Up to `n` games ordered by when they were last played, most recent first.
@@ -226,6 +258,14 @@ mod tests {
             .unwrap();
         }
         dir
+    }
+
+    fn all_games(dir: &Path, steam_root: Option<&Path>) -> Vec<Game> {
+        split(dir, read_steam(steam_root)).shown
+    }
+
+    fn hidden_games(dir: &Path, steam_root: Option<&Path>) -> Vec<Game> {
+        split(dir, read_steam(steam_root)).hidden
     }
 
     fn names(games: &[Game]) -> Vec<&str> {

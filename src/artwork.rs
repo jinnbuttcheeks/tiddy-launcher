@@ -297,41 +297,47 @@ fn save_cover(data_dir: &Path, id: &str, appid: u32) -> Option<String> {
     Some(name)
 }
 
-/// Sets, in the record, the shop item a game's cover comes from, and
-/// downloads it; `None` records that the game has no cover. The picture
-/// it had before is deleted.
-fn set_cover(
-    data_dir: &Path,
-    record: &mut Record,
-    id: &str,
-    appid: Option<u32>,
-) -> Result<(), String> {
-    let new = match appid {
-        Some(appid) => Some((
-            appid,
-            save_cover(data_dir, id, appid).ok_or("That cover could not be downloaded.")?,
-        )),
-        None => None,
-    };
+/// Changes the record on disk. One change at a time, each starting from what
+/// is there now, so that a slow lookup never writes over a choice the owner
+/// made while it ran. Nothing in `change` may wait for the network.
+fn edit<T>(data_dir: &Path, change: impl FnOnce(&mut Record) -> T) -> Result<T, String> {
+    static EDITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = EDITING.lock();
+    let before: Record = crate::store::load(data_dir, RECORD);
+    let mut record = before.clone();
+    record.update();
+    let result = change(&mut record);
+    if record != before {
+        crate::store::save(data_dir, RECORD, &record).map_err(|error| error.to_string())?;
+    }
+    Ok(result)
+}
+
+/// Downloads the cover of a shop item for a game. Slow.
+fn fetch_cover(data_dir: &Path, id: &str, appid: u32) -> Result<(u32, String), String> {
+    save_cover(data_dir, id, appid)
+        .map(|name| (appid, name))
+        .ok_or_else(|| "That cover could not be downloaded.".to_owned())
+}
+
+/// Records a downloaded cover for a game, or that it has none, and removes
+/// the picture it had.
+fn set_cover(data_dir: &Path, record: &mut Record, id: &str, new: Option<(u32, String)>) {
     let old = record.covers.remove(id);
     record.chosen.remove(id);
     record.none.remove(id);
+    if let Some(old) = old.filter(|old| new.as_ref().is_none_or(|(_, name)| name != old)) {
+        let _ = std::fs::remove_file(data_dir.join(FOLDER).join(old));
+    }
     match new {
         Some((appid, name)) => {
-            if let Some(old) = old.filter(|old| *old != name) {
-                let _ = std::fs::remove_file(data_dir.join(FOLDER).join(old));
-            }
             record.covers.insert(id.to_owned(), name);
             record.chosen.insert(id.to_owned(), appid);
         }
         None => {
-            if let Some(old) = old {
-                let _ = std::fs::remove_file(data_dir.join(FOLDER).join(old));
-            }
             record.none.insert(id.to_owned());
         }
     }
-    Ok(())
 }
 
 /// Gives every game without a cover the one found for it earlier.
@@ -354,15 +360,14 @@ pub fn apply(data_dir: &Path, games: &mut [Game]) {
 /// up before. Returns whether any cover was downloaded. Slow: it talks to
 /// the network, so call it off the drawing thread.
 pub fn fetch_missing(data_dir: &Path, games: &[Game]) -> bool {
-    let mut record: Record = crate::store::load(data_dir, RECORD);
-    let before = record.clone();
-    record.update();
-    let wanted: Vec<&Game> = games
-        .iter()
-        .filter(|game| game.cover.is_none() && !record.knows(&game.id))
-        .collect();
+    let Ok(record) = edit(data_dir, |record| record.clone()) else {
+        return false;
+    };
     let mut downloaded = false;
-    for game in wanted {
+    for game in games {
+        if game.cover.is_some() || record.knows(&game.id) {
+            continue;
+        }
         let results = match record.candidates.get(&game.id) {
             Some(kept) => kept.clone(),
             // No answer at all means no network: try again another time.
@@ -371,20 +376,28 @@ pub fn fetch_missing(data_dir: &Path, games: &[Game]) -> bool {
                 None => continue,
             },
         };
-        record.candidates.insert(game.id.clone(), results.clone());
-        match best(&game.name, &results) {
-            Some(pick) => {
-                if set_cover(data_dir, &mut record, &game.id, Some(pick.appid)).is_ok() {
-                    downloaded = true;
+        // `None`: nothing was found. A cover that was found but did not
+        // arrive is tried again another time.
+        let cover = best(&game.name, &results).map(|pick| fetch_cover(data_dir, &game.id, pick.appid));
+        let added = edit(data_dir, |record| {
+            if record.knows(&game.id) {
+                // The owner chose one meanwhile.
+                return false;
+            }
+            record.candidates.insert(game.id.clone(), results);
+            match cover {
+                Some(Ok(cover)) => {
+                    set_cover(data_dir, record, &game.id, Some(cover));
+                    true
+                }
+                Some(Err(_)) => false,
+                None => {
+                    set_cover(data_dir, record, &game.id, None);
+                    false
                 }
             }
-            None => {
-                record.none.insert(game.id.clone());
-            }
-        }
-    }
-    if record != before {
-        let _ = crate::store::save(data_dir, RECORD, &record);
+        });
+        downloaded |= added == Ok(true);
     }
     downloaded
 }
@@ -419,11 +432,14 @@ pub fn change(data_dir: &Path, id: &str, title: &str) -> Result<String, String> 
     if candidates.is_empty() {
         return Err(format!("No covers were found for {title}."));
     }
-    record.candidates.insert(id.to_owned(), candidates.clone());
-    let current = record.chosen.get(id).copied();
-    let next = after(&candidates, current);
-    set_cover(data_dir, &mut record, id, next.map(|candidate| candidate.appid))?;
-    crate::store::save(data_dir, RECORD, &record).map_err(|error| error.to_string())?;
+    let next = after(&candidates, record.chosen.get(id).copied());
+    let cover = next
+        .map(|candidate| fetch_cover(data_dir, id, candidate.appid))
+        .transpose()?;
+    edit(data_dir, |record| {
+        record.candidates.insert(id.to_owned(), candidates.clone());
+        set_cover(data_dir, record, id, cover);
+    })?;
     Ok(match next {
         Some(candidate) => {
             let place = candidates.iter().position(|c| c == candidate).unwrap_or(0) + 1;
@@ -436,10 +452,10 @@ pub fn change(data_dir: &Path, id: &str, title: &str) -> Result<String, String> 
 /// Records the owner's answer for a game: the shop item to take the cover
 /// from, or `None` for "this game has no cover there".
 pub fn choose(data_dir: &Path, id: &str, appid: Option<u32>) -> Result<(), String> {
-    let mut record: Record = crate::store::load(data_dir, RECORD);
-    record.update();
-    set_cover(data_dir, &mut record, id, appid)?;
-    crate::store::save(data_dir, RECORD, &record).map_err(|error| error.to_string())
+    let cover = appid
+        .map(|appid| fetch_cover(data_dir, id, appid))
+        .transpose()?;
+    edit(data_dir, |record| set_cover(data_dir, record, id, cover))
 }
 
 /// Makes a picture file of the owner's own the cover of a game. The file
@@ -450,8 +466,6 @@ pub fn set_own(data_dir: &Path, id: &str, picture: &Path) -> Result<(), String> 
     if !is_picture(&bytes) {
         return Err("That file is not a JPEG or PNG picture.".to_owned());
     }
-    let mut record: Record = crate::store::load(data_dir, RECORD);
-    record.update();
     let folder = data_dir.join(FOLDER);
     std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
     // Named by its contents, so a different picture is a different file
@@ -461,14 +475,15 @@ pub fn set_own(data_dir: &Path, id: &str, picture: &Path) -> Result<(), String> 
         .fold(0_u32, |sum, byte| sum.wrapping_mul(31).wrapping_add(u32::from(*byte)));
     let name = file_name(id, 0).replace("-0.jpg", &format!("-own-{sum:08x}.jpg"));
     std::fs::write(folder.join(&name), &bytes).map_err(|error| error.to_string())?;
-    if let Some(old) = record.covers.insert(id.to_owned(), name.clone())
-        && old != name
-    {
-        let _ = std::fs::remove_file(folder.join(old));
-    }
-    record.chosen.remove(id);
-    record.none.remove(id);
-    crate::store::save(data_dir, RECORD, &record).map_err(|error| error.to_string())
+    edit(data_dir, |record| {
+        if let Some(old) = record.covers.insert(id.to_owned(), name.clone())
+            && old != name
+        {
+            let _ = std::fs::remove_file(folder.join(old));
+        }
+        record.chosen.remove(id);
+        record.none.remove(id);
+    })
 }
 
 /// The record, for showing the owner what is still undecided.

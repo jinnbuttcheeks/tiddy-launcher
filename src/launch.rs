@@ -315,7 +315,11 @@ pub fn start(command: &LaunchCommand) -> Result<Option<std::process::Child>, Str
                 // The game needs administrator rights and Tiddy has none:
                 // let Windows ask the owner for them.
                 Err(error) if error.raw_os_error() == Some(NEEDS_ADMIN) => {
-                    let arguments = (!args.is_empty()).then(|| args.join(" "));
+                    let arguments = (!args.is_empty()).then(|| {
+                        let quoted: Vec<String> =
+                            args.iter().map(|arg| crate::as_user::quote(arg)).collect();
+                        quoted.join(" ")
+                    });
                     shell_execute(exe.as_os_str(), arguments.as_deref(), true).map(|()| None)
                 }
                 Err(error) => Err(format!("{} could not start: {error}", exe.display())),
@@ -423,7 +427,8 @@ pub fn needs_approval(game: &Game) -> Option<PathBuf> {
         LaunchSpec::Open { target } => program_behind(target)?,
         LaunchSpec::SteamApp { .. } | LaunchSpec::SteamShortcut { .. } => return None,
     };
-    (crate::steam::needs_admin(&exe) && !is_listed(&allowed_list(), &exe)).then_some(exe)
+    // The list first: finding out what a program needs means reading it.
+    (!is_listed(&allowed_list(), &exe) && crate::steam::needs_admin(&exe)).then_some(exe)
 }
 
 /// Records that the owner allows `exe` to start with administrator rights.

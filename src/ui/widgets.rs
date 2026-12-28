@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
     self, Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, TextureHandle, Vec2,
 };
@@ -155,27 +156,11 @@ pub fn text_elided(
     font: FontId,
     color: Color32,
 ) {
-    let mut shown = content.to_owned();
-    loop {
-        let galley = painter.layout_no_wrap(shown.clone(), font.clone(), color);
-        if galley.size().x <= max_width || shown.chars().count() <= 2 {
-            let pos = Pos2::new(left_center.x, left_center.y - galley.size().y / 2.0);
-            painter.galley(pos, galley, color);
-            return;
-        }
-        let keep = shown
-            .trim_end_matches('…')
-            .chars()
-            .count()
-            .saturating_sub(1);
-        shown = shown
-            .chars()
-            .take(keep)
-            .collect::<String>()
-            .trim_end()
-            .to_owned()
-            + "…";
-    }
+    let mut job = LayoutJob::simple_singleline(content.to_owned(), font, color);
+    job.wrap = TextWrapping::truncate_at_width(max_width);
+    let galley = painter.layout_job(job);
+    let pos = Pos2::new(left_center.x, left_center.y - galley.size().y / 2.0);
+    painter.galley(pos, galley, color);
 }
 
 /// The part of a texture to show so it fills `rect` without distortion.

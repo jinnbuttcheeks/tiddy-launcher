@@ -142,18 +142,18 @@ pub fn home_apps(apps: &[App], usage: &Usage, n: usize) -> Vec<App> {
         .filter_map(|pin| apps.iter().find(|app| &app.id == pin))
         .map(with_usage)
         .collect();
-    let mut rest: Vec<App> = apps
-        .iter()
-        .map(with_usage)
-        .filter(|app| !app.pinned && app.launches > 0)
-        .collect();
-    rest.sort_by(|a, b| {
-        b.launches
-            .cmp(&a.launches)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
     if home.is_empty() {
-        home = rest;
+        home = apps
+            .iter()
+            .filter(|app| {
+                usage.app_launches.get(&app.id).is_some_and(|&n| n > 0)
+                    && !usage.pins.contains(&app.id)
+            })
+            .map(with_usage)
+            .collect();
+        home.sort_by_cached_key(|app| {
+            (std::cmp::Reverse(app.launches), app.name.to_lowercase())
+        });
     }
     home.truncate(n);
     home

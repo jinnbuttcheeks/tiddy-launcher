@@ -242,14 +242,14 @@ fn refresh_guards() {
         HIDDEN.load(Ordering::Relaxed),
         FULL_SCREEN.load(Ordering::Relaxed),
     );
-    let Ok(guards) = GUARDS.lock() else {
-        return;
-    };
-    for guard in guards.iter() {
+    // The list is let go of before the windows are touched: showing one waits
+    // for the thread that owns it, which may itself be waiting for the list.
+    let guards = GUARDS.lock().map(|guards| guards.clone()).unwrap_or_default();
+    for guard in guards {
         // SAFETY: the handles are Tiddy's own windows.
         unsafe {
             let _ = ShowWindow(
-                HWND(*guard as *mut _),
+                HWND(guard as *mut _),
                 if show { SW_SHOWNOACTIVATE } else { SW_HIDE },
             );
         }

@@ -179,17 +179,21 @@ pub fn art(cache: &Path, appid: u32) -> Art {
     // app, either directly or one hashed folder down.
     let mut found: HashMap<String, PathBuf> = HashMap::new();
     let app_dir = cache.join(appid.to_string());
-    let mut folders = vec![app_dir.clone()];
-    folders.extend(read_dir(&app_dir).into_iter().filter(|path| path.is_dir()));
-    for folder in folders {
-        for path in read_dir(&folder) {
-            if !path.is_file() {
-                continue;
-            }
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+    // Whether an entry is a folder comes with the listing; asking Windows
+    // about each file by its path is what made this slow.
+    let mut keep = |entries: Vec<(PathBuf, bool)>| -> Vec<PathBuf> {
+        let mut folders = Vec::new();
+        for (path, is_folder) in entries {
+            if is_folder {
+                folders.push(path);
+            } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 found.entry(name.to_ascii_lowercase()).or_insert(path);
             }
         }
+        folders
+    };
+    for folder in keep(list_dir(&app_dir)) {
+        keep(list_dir(&folder));
     }
     // The oldest layout is flat: `<appid>_<name>` beside the app folders.
     let flat = |name: &str| {
@@ -215,14 +219,45 @@ pub fn art(cache: &Path, appid: u32) -> Art {
 
 /// The entries of a folder, sorted so results do not depend on disk order.
 fn read_dir(dir: &Path) -> Vec<PathBuf> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+    list_dir(dir).into_iter().map(|(path, _)| path).collect()
+}
+
+/// The entries of a folder and whether each is a folder itself, sorted by
+/// path. A link is looked through, to see what it leads to.
+fn list_dir(dir: &Path) -> Vec<(PathBuf, bool)> {
+    let mut entries: Vec<(PathBuf, bool)> = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-        .map(|entry| entry.path())
+        .map(|entry| {
+            let path = entry.path();
+            let is_folder = match entry.file_type() {
+                Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+                _ => path.is_dir(),
+            };
+            (path, is_folder)
+        })
         .collect();
     entries.sort();
     entries
+}
+
+/// Mixes into `stamp` everything [`scan`] and [`shortcut_games`] read from,
+/// by name, size and time of last change. Costs a few folder listings.
+pub fn add_to_stamp(steam_root: &Path, stamp: &mut crate::store::Stamp) {
+    stamp.file(&steam_root.join("steamapps").join("libraryfolders.vdf"));
+    for library in library_dirs(steam_root) {
+        stamp.folder(&library.join("steamapps"), |name| {
+            name.starts_with("appmanifest_")
+        });
+    }
+    // A game's folder of pictures counts as changed when one is added.
+    stamp.folder(&steam_root.join("appcache").join("librarycache"), |_| true);
+    for account in read_dir(&steam_root.join("userdata")) {
+        let config = account.join("config");
+        stamp.file(&config.join("shortcuts.vdf"));
+        stamp.file(&config.join("grid"));
+    }
 }
 
 /// The library folders Steam knows about, including its own. Folders that no
@@ -256,6 +291,7 @@ pub fn library_dirs(steam_root: &Path) -> Vec<PathBuf> {
 pub fn scan(steam_root: &Path) -> Vec<Game> {
     let cache = steam_root.join("appcache").join("librarycache");
     let mut games = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for library in library_dirs(steam_root) {
         let apps = library.join("steamapps");
         for path in read_dir(&apps) {
@@ -273,7 +309,7 @@ pub fn scan(steam_root: &Path) -> Vec<Game> {
             else {
                 continue;
             };
-            if !games.iter().any(|g: &Game| g.id == game.id) {
+            if seen.insert(game.id.clone()) {
                 games.push(game);
             }
         }

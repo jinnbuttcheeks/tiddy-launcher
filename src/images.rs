@@ -7,11 +7,18 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
 
 const WORKERS: usize = 4;
+
+/// The size icons are kept at, in pixels.
+const ICON: u32 = 256;
+
+/// How many bytes of textures are kept. Well over what one screen of the
+/// panel shows; past it, the pictures not drawn for longest go first.
+const KEEP: usize = 96 * 1024 * 1024;
 
 /// What a worker should load.
 enum Job {
@@ -21,19 +28,89 @@ enum Job {
     Icon(PathBuf, PathBuf),
 }
 
-type Done = (PathBuf, Option<(ColorImage, [u8; 3])>);
+/// The jobs waiting for a worker.
+#[derive(Default)]
+struct Queue {
+    jobs: Mutex<Waiting>,
+    added: Condvar,
+}
 
-enum Slot {
+#[derive(Default)]
+struct Waiting {
+    jobs: Vec<Job>,
+    /// No more will come.
+    closed: bool,
+}
+
+impl Queue {
+    fn add(&self, job: Job) {
+        if let Ok(mut waiting) = self.jobs.lock() {
+            waiting.jobs.push(job);
+            self.added.notify_one();
+        }
+    }
+
+    /// The job added last: after a quick scroll that is a picture on the
+    /// screen now, and not one that went past. Waits for one, and gives
+    /// `None` once the queue is closed.
+    fn take(&self) -> Option<Job> {
+        let mut waiting = self.jobs.lock().ok()?;
+        loop {
+            if waiting.closed {
+                return None;
+            }
+            if let Some(job) = waiting.jobs.pop() {
+                return Some(job);
+            }
+            waiting = self.added.wait(waiting).ok()?;
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut waiting) = self.jobs.lock() {
+            waiting.closed = true;
+            self.added.notify_all();
+        }
+    }
+}
+
+struct Done {
+    path: PathBuf,
+    size: u32,
+    /// The picture and its colour, unless it could not be read.
+    image: Option<(ColorImage, [u8; 3])>,
+}
+
+enum State {
     Pending,
     /// The texture and the picture's average colour.
     Ready(TextureHandle, [u8; 3]),
     Failed,
 }
 
+/// One picture at one size.
+struct Slot {
+    /// The most pixels asked for on its longer side.
+    size: u32,
+    state: State,
+    /// The frame it was last asked for in.
+    used: u64,
+}
+
+impl Slot {
+    fn bytes(&self) -> usize {
+        match &self.state {
+            State::Ready(texture, _) => texture.byte_size(),
+            _ => 0,
+        }
+    }
+}
+
 /// Decodes images off the interface thread and keeps their textures.
 pub struct Images {
-    slots: HashMap<PathBuf, Slot>,
-    jobs: Option<Sender<Job>>,
+    /// Nearly always one size of each picture.
+    slots: HashMap<PathBuf, Vec<Slot>>,
+    queue: Option<Arc<Queue>>,
     done_tx: Sender<Done>,
     done_rx: Receiver<Done>,
 }
@@ -43,30 +120,27 @@ impl Default for Images {
         let (done_tx, done_rx) = channel();
         Self {
             slots: HashMap::new(),
-            jobs: None,
+            queue: None,
             done_tx,
             done_rx,
         }
     }
 }
 
+impl Drop for Images {
+    fn drop(&mut self) {
+        if let Some(queue) = &self.queue {
+            queue.close();
+        }
+    }
+}
+
 impl Images {
     /// Returns the texture for `path`, scaled so its longer side is at most
-    /// `max_px`. Returns `None` until the image has been decoded.
+    /// `max_px`. Returns `None` until the image has been decoded; if it is
+    /// there at a smaller size, that stands in meanwhile.
     pub fn get(&mut self, ctx: &Context, path: &Path, max_px: u32) -> Option<TextureHandle> {
-        self.collect(ctx);
-        match self.slots.get(path) {
-            Some(Slot::Ready(texture, _)) => Some(texture.clone()),
-            Some(Slot::Pending | Slot::Failed) => None,
-            None => {
-                self.slots.insert(path.to_owned(), Slot::Pending);
-                let jobs = self
-                    .jobs
-                    .get_or_insert_with(|| spawn_workers(ctx, &self.done_tx));
-                let _ = jobs.send(Job::File(path.to_owned(), max_px));
-                None
-            }
-        }
+        self.find(ctx, path, max_px, || Job::File(path.to_owned(), max_px))
     }
 
     /// Returns the icon for `source`, a shortcut or program. A `.png` source
@@ -81,36 +155,71 @@ impl Images {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
         {
-            return self.get(ctx, source, 256);
+            return self.get(ctx, source, ICON);
         }
+        self.find(ctx, source, ICON, || {
+            Job::Icon(source.to_owned(), cache_dir.to_owned())
+        })
+    }
+
+    fn find(
+        &mut self,
+        ctx: &Context,
+        path: &Path,
+        size: u32,
+        job: impl FnOnce() -> Job,
+    ) -> Option<TextureHandle> {
         self.collect(ctx);
-        match self.slots.get(source) {
-            Some(Slot::Ready(texture, _)) => Some(texture.clone()),
-            Some(Slot::Pending | Slot::Failed) => None,
-            None => {
-                self.slots.insert(source.to_owned(), Slot::Pending);
-                let jobs = self
-                    .jobs
-                    .get_or_insert_with(|| spawn_workers(ctx, &self.done_tx));
-                let _ = jobs.send(Job::Icon(source.to_owned(), cache_dir.to_owned()));
-                None
+        let frame = ctx.cumulative_frame_nr();
+        if let Some(slots) = self.slots.get_mut(path) {
+            let mut stand_in = None;
+            for slot in slots {
+                let texture = match &slot.state {
+                    State::Ready(texture, _) => Some(texture.clone()),
+                    State::Pending | State::Failed => None,
+                };
+                if slot.size >= size {
+                    slot.used = frame;
+                    return texture.or(stand_in);
+                }
+                if texture.is_some() {
+                    slot.used = frame;
+                    stand_in = texture;
+                }
             }
+            self.ask(ctx, path, size, frame, job());
+            return stand_in;
         }
+        self.ask(ctx, path, size, frame, job());
+        None
+    }
+
+    fn ask(&mut self, ctx: &Context, path: &Path, size: u32, frame: u64, job: Job) {
+        let slots = self.slots.entry(path.to_owned()).or_default();
+        slots.push(Slot {
+            size,
+            state: State::Pending,
+            used: frame,
+        });
+        slots.sort_by_key(|slot| slot.size);
+        self.queue
+            .get_or_insert_with(|| spawn_workers(ctx, &self.done_tx))
+            .add(job);
     }
 
     /// The average colour of the picture at `path`, once it has been decoded.
     pub fn average(&self, path: &Path) -> Option<[u8; 3]> {
-        match self.slots.get(path) {
-            Some(Slot::Ready(_, average)) => Some(*average),
+        self.slots.get(path)?.iter().rev().find_map(|slot| match slot.state {
+            State::Ready(_, average) => Some(average),
             _ => None,
-        }
+        })
     }
 
     /// Lets go of every decoded picture, which frees the graphics memory
     /// they hold. They are decoded again when next drawn. Pictures still
     /// being decoded are kept, so their results have somewhere to go.
     pub fn forget(&mut self) {
-        self.slots.retain(|_, slot| matches!(slot, Slot::Pending));
+        self.keep(|slot| matches!(slot.state, State::Pending));
     }
 
     /// True when no image is still being decoded.
@@ -118,57 +227,113 @@ impl Images {
         !self
             .slots
             .values()
-            .any(|slot| matches!(slot, Slot::Pending))
+            .flatten()
+            .any(|slot| matches!(slot.state, State::Pending))
+    }
+
+    /// How many bytes of textures are held.
+    pub fn bytes(&self) -> usize {
+        self.slots.values().flatten().map(Slot::bytes).sum()
+    }
+
+    fn keep(&mut self, wanted: impl Fn(&Slot) -> bool) {
+        self.slots.retain(|_, slots| {
+            slots.retain(|slot| wanted(slot));
+            !slots.is_empty()
+        });
     }
 
     fn collect(&mut self, ctx: &Context) {
-        while let Ok((path, image)) = self.done_rx.try_recv() {
-            let slot = match image {
-                Some((image, average)) => Slot::Ready(
+        let mut added = false;
+        while let Ok(Done { path, size, image }) = self.done_rx.try_recv() {
+            let Some(slot) = self
+                .slots
+                .get_mut(&path)
+                .and_then(|slots| slots.iter_mut().find(|slot| slot.size == size))
+            else {
+                continue;
+            };
+            slot.state = match image {
+                Some((image, average)) => State::Ready(
                     ctx.load_texture(path.to_string_lossy(), image, TextureOptions::LINEAR),
                     average,
                 ),
-                None => Slot::Failed,
+                None => State::Failed,
             };
-            self.slots.insert(path, slot);
+            added = true;
+        }
+        if added {
+            self.make_room(ctx.cumulative_frame_nr());
+        }
+    }
+
+    /// Lets go of the pictures not drawn for longest while more than
+    /// [`KEEP`] bytes are held. What this frame or the one before drew stays.
+    fn make_room(&mut self, frame: u64) {
+        let mut held = self.bytes();
+        if held <= KEEP {
+            return;
+        }
+        let mut old: Vec<(u64, usize)> = self
+            .slots
+            .values()
+            .flatten()
+            .filter(|slot| slot.used + 1 < frame && slot.bytes() > 0)
+            .map(|slot| (slot.used, slot.bytes()))
+            .collect();
+        old.sort_unstable();
+        let mut before = None;
+        for (used, bytes) in old {
+            if held <= KEEP {
+                break;
+            }
+            held -= bytes;
+            before = Some(used);
+        }
+        if let Some(before) = before {
+            self.keep(|slot| slot.used > before || !matches!(slot.state, State::Ready(..)));
         }
     }
 }
 
-fn spawn_workers(ctx: &Context, done: &Sender<Done>) -> Sender<Job> {
-    let (tx, rx) = channel::<Job>();
-    let rx = Arc::new(Mutex::new(rx));
+fn spawn_workers(ctx: &Context, done: &Sender<Done>) -> Arc<Queue> {
+    let queue = Arc::new(Queue::default());
     for _ in 0..WORKERS {
-        let rx = Arc::clone(&rx);
+        let queue = Arc::clone(&queue);
         let done = done.clone();
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            loop {
-                let job = rx.lock().ok().and_then(|rx| rx.recv().ok());
-                let Some(job) = job else { break };
-                let (path, image) = match job {
-                    Job::File(path, max_px) => {
-                        let image = decode(&path, max_px);
-                        (path, image)
+        crate::quiet::spawn("tiddy-pictures", move || {
+            while let Some(job) = queue.take() {
+                let (path, size, image) = match job {
+                    Job::File(path, size) => {
+                        let image = decode(&path, size);
+                        (path, size, image)
                     }
                     Job::Icon(source, cache_dir) => {
                         let image = crate::apps::icon_png(&source, &cache_dir)
-                            .and_then(|png| decode(&png, 256));
-                        (source, image)
+                            .and_then(|png| decode(&png, ICON));
+                        (source, ICON, image)
                     }
                 };
-                if done.send((path, image)).is_err() {
+                if done.send(Done { path, size, image }).is_err() {
                     break;
                 }
                 ctx.request_repaint();
             }
         });
     }
-    tx
+    queue
 }
 
 fn decode(path: &Path, max_px: u32) -> Option<(ColorImage, [u8; 3])> {
-    let image = image::open(path).ok()?;
+    // The kind of picture is told from its contents: one the owner chose may
+    // be a PNG whatever its name says.
+    let image = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
     let image = if image.width().max(image.height()) > max_px {
         image.resize(max_px, max_px, image::imageops::FilterType::Triangle)
     } else {
@@ -238,7 +403,78 @@ pub fn vivid_colour(rgba: &[u8]) -> [u8; 3] {
 
 #[cfg(test)]
 mod tests {
-    use super::{average_colour, vivid_colour};
+    use super::*;
+
+    /// Asks for `path` until it is there or has failed.
+    fn wait_for(images: &mut Images, ctx: &Context, path: &Path, size: u32) -> Option<TextureHandle> {
+        for _ in 0..2000 {
+            let texture = images.get(ctx, path, size);
+            if images.idle() {
+                return images.get(ctx, path, size).or(texture);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        None
+    }
+
+    #[test]
+    fn a_png_is_shown_whatever_its_name_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("own.jpg");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([9, 200, 9, 255]))
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        let ctx = Context::default();
+        assert!(wait_for(&mut Images::default(), &ctx, &path, 64).is_some());
+    }
+
+    #[test]
+    fn a_larger_size_replaces_a_smaller_one_and_serves_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cover.png");
+        image::RgbaImage::new(400, 200).save(&path).unwrap();
+        let (ctx, mut images) = (Context::default(), Images::default());
+        assert_eq!(wait_for(&mut images, &ctx, &path, 100).unwrap().resolution(), [100, 50]);
+        // The small one stands in until the large one is ready.
+        assert_eq!(images.get(&ctx, &path, 300).unwrap().resolution(), [100, 50]);
+        assert_eq!(wait_for(&mut images, &ctx, &path, 300).unwrap().resolution(), [300, 150]);
+        images.forget();
+        assert_eq!(images.bytes(), 0);
+    }
+
+    #[test]
+    fn what_is_held_stays_bounded_and_the_oldest_goes_first() {
+        let (ctx, mut images) = (Context::default(), Images::default());
+        let side = 1024;
+        let each = side * side * 4;
+        let count = KEEP / each + 10;
+        for index in 0..count {
+            let texture = ctx.load_texture(
+                "t",
+                ColorImage::filled([side, side], eframe::egui::Color32::RED),
+                TextureOptions::LINEAR,
+            );
+            images.slots.insert(
+                PathBuf::from(index.to_string()),
+                vec![Slot {
+                    size: 1024,
+                    state: State::Ready(texture, [0; 3]),
+                    used: index as u64,
+                }],
+            );
+        }
+        images.make_room(count as u64 + 5);
+        assert!(images.bytes() <= KEEP && images.bytes() > KEEP / 2);
+        assert!(!images.slots.contains_key(Path::new("0")));
+        assert!(images.slots.contains_key(Path::new(&(count - 1).to_string())));
+        // What was just drawn is never taken, however much there is.
+        for slot in images.slots.values_mut().flatten() {
+            slot.used = 500;
+        }
+        let held = images.bytes();
+        images.make_room(500);
+        assert_eq!(images.bytes(), held);
+    }
 
     #[test]
     fn a_small_patch_of_colour_outweighs_a_field_of_grey() {
