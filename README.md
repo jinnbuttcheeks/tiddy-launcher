@@ -57,6 +57,7 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 <td width="50%" valign="top">
 
 ### Tune
+- **Sound**: choose the headset or speakers, and set the volume of the PC, each app and the microphone
 - **Optimize**: switch off background services and sign-in tasks you do not use, each one undoable
 - **Desktop**: arrange icons into groups, keep them tidy, hide the taskbar
 - **Power**: a menu beside the Power button for sleep, restart, shut down, sign out and closing Tiddy
@@ -135,6 +136,9 @@ Tiddy uses these when they are there and works the same without them.
 | Hide, or show again | `F2`, middle-click | X |
 | Move between Apps and Library | `F3` | Left stick click |
 | Change the Library's filter | `F5`, click the filter | Y |
+| Change a volume on Sound | Left and right arrow keys, drag the slider | D-pad |
+| Mute on Sound | `M`, click the speaker | A |
+| Move between volumes and outputs on Sound | `F5` | Y |
 | Next cover for a game | `F4` | Right stick click |
 | Use your own picture as a cover | `Shift+F4` | |
 | Scroll a list | Mouse wheel | |
@@ -187,6 +191,18 @@ use, and checks afterwards that it worked.
 
 Notes and setups are kept in `%LOCALAPPDATA%\Tiddy\profiles.json`, on this
 PC only.
+
+## Sound
+
+The **Sound** tab lists the outputs on the left and the volumes on the
+right: the whole PC, each app that has sound open, and the microphone.
+Pick an output and press `Enter` to use it for everything, calls included.
+Changing the volume of something muted turns it back on.
+
+A change made elsewhere, such as with the volume keys, shows at once.
+Windows tells Tiddy about it, so nothing is checked on a timer, and Tiddy
+listens only while the tab is on screen. It reads names and levels, never
+the sound itself.
 
 ## Running something as administrator
 

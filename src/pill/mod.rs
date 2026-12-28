@@ -4035,6 +4035,25 @@ impl PillApp {
                         }
                     }
                     "text" => self.control_events.push(egui::Event::Text(rest.to_owned())),
+                    // `mouse move|down|up <x> <y>`, in points within the window: a
+                    // pointer of the test's own. The real one is not moved.
+                    "mouse" => {
+                        let mut words = rest.split(' ');
+                        let does = words.next().unwrap_or_default();
+                        let mut place = || words.next().and_then(|word| word.parse().ok());
+                        if let (Some(x), Some(y)) = (place(), place()) {
+                            let pos = Pos2::new(x, y);
+                            self.control_events.push(egui::Event::PointerMoved(pos));
+                            if matches!(does, "down" | "up") {
+                                self.control_events.push(egui::Event::PointerButton {
+                                    pos,
+                                    button: egui::PointerButton::Primary,
+                                    pressed: does == "down",
+                                    modifiers: egui::Modifiers::NONE,
+                                });
+                            }
+                        }
+                    }
                     "look" => {
                         use crate::ui::theme::Look;
                         if let Some(look) = match rest {

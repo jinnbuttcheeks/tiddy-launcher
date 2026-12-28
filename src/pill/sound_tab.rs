@@ -68,11 +68,16 @@ pub(super) struct SoundTab {
 impl SoundTab {
     fn outputs(&self) -> impl Iterator<Item = &crate::profiles::Output> {
         let outputs = self.mix.as_ref().map_or(&[][..], |mix| &mix.outputs);
-        self.order.iter().filter_map(|id| outputs.iter().find(|output| output.id == *id))
+        self.order
+            .iter()
+            .filter_map(|id| outputs.iter().find(|output| output.id == *id))
     }
 
     fn lines(&self) -> impl Iterator<Item = &Line> {
-        self.mix.iter().flat_map(|mix| &mix.lines).map(|(line, _)| line)
+        self.mix
+            .iter()
+            .flat_map(|mix| &mix.lines)
+            .map(|(line, _)| line)
     }
 
     /// The level to show for `line`.
@@ -83,7 +88,13 @@ impl SoundTab {
         {
             return *level;
         }
-        self.mix.as_ref().and_then(|mix| mix.level(line)).unwrap_or(Level { percent: 0, muted: false })
+        self.mix
+            .as_ref()
+            .and_then(|mix| mix.level(line))
+            .unwrap_or(Level {
+                percent: 0,
+                muted: false,
+            })
     }
 
     /// Sets `line`, unless it is set so already.
@@ -115,7 +126,11 @@ impl SoundTab {
         };
         if !there {
             let first = self.lines().next().cloned().map(Spot::Line);
-            let first = first.or_else(|| self.outputs().next().map(|output| Spot::Output(output.id.clone())));
+            let first = first.or_else(|| {
+                self.outputs()
+                    .next()
+                    .map(|output| Spot::Output(output.id.clone()))
+            });
             self.focus = first.unwrap_or(Spot::Line(Line::Everything));
         }
         if let Some(line) = &self.dragging
@@ -127,7 +142,8 @@ impl SoundTab {
 
     /// Moves the focus `step` rows within its list.
     fn walk(&mut self, step: isize) {
-        let place = |at: usize, len: usize| at.saturating_add_signed(step).min(len.saturating_sub(1));
+        let place =
+            |at: usize, len: usize| at.saturating_add_signed(step).min(len.saturating_sub(1));
         match &self.focus {
             Spot::Output(id) => {
                 let ids: Vec<String> = self.outputs().map(|output| output.id.clone()).collect();
@@ -152,9 +168,18 @@ impl SoundTab {
         let to = match self.focus {
             Spot::Output(_) => self.lines().next().cloned().map(Spot::Line),
             Spot::Line(_) => {
-                let used = self.mix.as_ref().map(|mix| mix.in_use[1].clone()).unwrap_or_default();
-                let id = self.outputs().map(|output| &output.id).find(|id| **id == used);
-                id.or_else(|| self.outputs().map(|output| &output.id).next()).cloned().map(Spot::Output)
+                let used = self
+                    .mix
+                    .as_ref()
+                    .map(|mix| mix.in_use[1].clone())
+                    .unwrap_or_default();
+                let id = self
+                    .outputs()
+                    .map(|output| &output.id)
+                    .find(|id| **id == used);
+                id.or_else(|| self.outputs().map(|output| &output.id).next())
+                    .cloned()
+                    .map(Spot::Output)
             }
         };
         if let Some(to) = to {
@@ -174,7 +199,9 @@ fn stepped(percent: u8, up: bool) -> u8 {
 
 /// The percentage at `x` on a slider.
 fn percent_at(track: Rect, x: f32) -> u8 {
-    ((x - track.left()) / track.width() * 100.0).round().clamp(0.0, 100.0) as u8
+    ((x - track.left()) / track.width() * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8
 }
 
 /// The first row to show so that `focus` is among the `ROOM` shown, moving
@@ -197,13 +224,22 @@ fn name_parts(name: &str) -> (&str, &str) {
         if rest.len() == text.len() {
             return text;
         }
-        rest.trim_start().strip_prefix("- ").map_or(text, str::trim_start)
+        rest.trim_start()
+            .strip_prefix("- ")
+            .map_or(text, str::trim_start)
     }
-    let Some((kind, device)) = name.strip_suffix(')').and_then(|name| name.split_once(" (")) else {
+    let Some((kind, device)) = name
+        .strip_suffix(')')
+        .and_then(|name| name.split_once(" ("))
+    else {
         return (name, "");
     };
     let shown = plain(kind);
-    if shown.len() < kind.len() { (shown, plain(device)) } else { (plain(device), kind) }
+    if shown.len() < kind.len() {
+        (shown, plain(device))
+    } else {
+        (plain(device), kind)
+    }
 }
 
 fn title(line: &Line) -> String {
@@ -263,7 +299,9 @@ impl PillApp {
 
     /// Whether a slider is being dragged, which keeps the panel open.
     pub(super) fn dragging_volume(&self) -> bool {
-        self.sound.as_ref().is_some_and(|tab| tab.dragging.is_some())
+        self.sound
+            .as_ref()
+            .is_some_and(|tab| tab.dragging.is_some())
     }
 
     /// One step or action on the tab.
@@ -280,16 +318,26 @@ impl PillApp {
             (Nav::Search, _) | (Nav::Right, Spot::Output(_)) => tab.cross(),
             (Nav::Left | Nav::Right, Spot::Line(line)) => {
                 let percent = stepped(tab.level(&line, now).percent, nav == Nav::Right);
-                tab.set(line, Level { percent, muted: false }, now);
+                tab.set(
+                    line,
+                    Level {
+                        percent,
+                        muted: false,
+                    },
+                    now,
+                );
             }
             (Nav::Accept, Spot::Line(line)) => {
                 let to = tab.level(&line, now).after(Change::Mute);
                 tab.set(line, to, now);
             }
-            (Nav::Accept, Spot::Output(id)) => {
-                if tab.mix.as_ref().is_some_and(|mix| mix.in_use.iter().any(|used| *used != id)) {
-                    tab.mixer.use_output(id);
-                }
+            (Nav::Accept, Spot::Output(id))
+                if tab
+                    .mix
+                    .as_ref()
+                    .is_some_and(|mix| mix.in_use.iter().any(|used| *used != id)) =>
+            {
+                tab.mixer.use_output(id);
             }
             _ => {}
         }
@@ -297,7 +345,11 @@ impl PillApp {
 
     /// M: the focused volume off or on.
     pub(super) fn sound_mute(&mut self, now: f64) {
-        if self.sound.as_ref().is_some_and(|tab| matches!(tab.focus, Spot::Line(_))) {
+        if self
+            .sound
+            .as_ref()
+            .is_some_and(|tab| matches!(tab.focus, Spot::Line(_)))
+        {
             self.sound_act(Nav::Accept, now);
         }
     }
@@ -314,7 +366,11 @@ impl PillApp {
         let Some(tab) = &mut self.sound else { return };
         // Not only within the window: a slider follows the pointer past it.
         let (pos, pressed, down) = ctx.input(|i| {
-            (i.pointer.latest_pos(), i.pointer.primary_pressed(), i.pointer.primary_down())
+            (
+                i.pointer.latest_pos(),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+            )
         });
         let Some(pos) = pos else {
             tab.dragging = None;
@@ -322,14 +378,24 @@ impl PillApp {
         };
         if pressed && target.is_some() {
             let reach = Vec2::new(10.0, 20.0);
-            let on = tab.tracks.iter().find(|(_, track)| track.expand2(reach).contains(pos));
+            let on = tab
+                .tracks
+                .iter()
+                .find(|(_, track)| track.expand2(reach).contains(pos));
             tab.dragging = on.map(|(line, _)| line.clone());
         }
         if let Some(line) = tab.dragging.clone() {
             if let Some((_, track)) = tab.tracks.iter().find(|(known, _)| *known == line) {
                 let percent = percent_at(*track, pos.x);
                 tab.focus = Spot::Line(line.clone());
-                tab.set(line, Level { percent, muted: false }, now);
+                tab.set(
+                    line,
+                    Level {
+                        percent,
+                        muted: false,
+                    },
+                    now,
+                );
             }
             if !down {
                 tab.dragging = None;
@@ -341,7 +407,9 @@ impl PillApp {
         };
         let outputs = tab.outputs().count();
         let spot = if index < outputs {
-            tab.outputs().nth(index).map(|output| Spot::Output(output.id.clone()))
+            tab.outputs()
+                .nth(index)
+                .map(|output| Spot::Output(output.id.clone()))
         } else {
             tab.lines().nth(index - outputs).cloned().map(Spot::Line)
         };
@@ -365,7 +433,11 @@ impl PillApp {
         let close = ("B", "Esc", "Close");
         match self.sound.as_ref().map(|tab| &tab.focus) {
             Some(Spot::Output(_)) => {
-                vec![("A", "Enter", "Use this output"), ("Y", "\u{2192}", "Volumes"), close]
+                vec![
+                    ("A", "Enter", "Use this output"),
+                    ("Y", "\u{2192}", "Volumes"),
+                    close,
+                ]
             }
             Some(Spot::Line(_)) => vec![
                 ("D-pad", "\u{2190} \u{2192}", "Volume"),
@@ -383,8 +455,16 @@ impl PillApp {
         let mix = tab.mix.as_ref()?;
         Some(match &tab.focus {
             Spot::Output(id) => {
-                let name = mix.outputs.iter().find(|output| output.id == *id).map(|output| &output.name);
-                let used = if mix.in_use[1] == *id { " (in use)" } else { "" };
+                let name = mix
+                    .outputs
+                    .iter()
+                    .find(|output| output.id == *id)
+                    .map(|output| &output.name);
+                let used = if mix.in_use[1] == *id {
+                    " (in use)"
+                } else {
+                    ""
+                };
                 format!("Output {}{used}", name.map_or("", String::as_str))
             }
             Spot::Line(line) => {
@@ -427,24 +507,48 @@ impl PillApp {
             first_shown(tab.first[1], at_line, mix.lines.len()),
         ];
         let label = |x: f32, text: &str, len: usize| {
-            let text = if len > ROOM { format!("{text} \u{b7} {len}, more below or above") } else { text.to_owned() };
+            let text = if len > ROOM {
+                format!("{text} \u{b7} {len}, more below or above")
+            } else {
+                text.to_owned()
+            };
             let at = Pos2::new(x, area.top() + 38.0);
-            w::text(&painter, at, Align2::LEFT_CENTER, &text, small(), frame.c(theme.mid));
+            w::text(
+                &painter,
+                at,
+                Align2::LEFT_CENTER,
+                &text,
+                small(),
+                frame.c(theme.mid),
+            );
         };
         label(left.left(), "Comes out of", outputs.len());
         label(right.left(), "Volume", mix.lines.len());
 
         let mut ground = |index: usize, rect: Rect, focused: bool| {
-            let f = self
-                .springs
-                .value(w::key("sound", index), if focused { 1.0 } else { 0.0 }, frame.dt);
-            painter.rect_filled(rect, radius::ROW, frame.c(lerp_color(theme.raised, theme.selected, f)));
+            let f = self.springs.value(
+                w::key("sound", index),
+                if focused { 1.0 } else { 0.0 },
+                frame.dt,
+            );
+            painter.rect_filled(
+                rect,
+                radius::ROW,
+                frame.c(lerp_color(theme.raised, theme.selected, f)),
+            );
             row_edge(&painter, frame, rect, f);
-            self.hits.push(Hit { rect, target: Target::Item(index) });
+            self.hits.push(Hit {
+                rect,
+                target: Target::Item(index),
+            });
         };
 
-        for (row, (index, output)) in
-            outputs.iter().enumerate().skip(tab.first[0]).take(ROOM).enumerate()
+        for (row, (index, output)) in outputs
+            .iter()
+            .enumerate()
+            .skip(tab.first[0])
+            .take(ROOM)
+            .enumerate()
         {
             let rect = Rect::from_min_size(
                 Pos2::new(left.left(), area.top() + TOP + row as f32 * ROW_STEP),
@@ -462,8 +566,11 @@ impl PillApp {
             let (name, note) = name_parts(&output.name);
             let words = Pos2::new(rect.left() + 14.0, rect.center().y);
             let room = rect.width() - 28.0 - if state.is_empty() { 0.0 } else { 66.0 };
-            let (name_at, note_at) =
-                if note.is_empty() { (0.0, 0.0) } else { (-9.0, 10.0) };
+            let (name_at, note_at) = if note.is_empty() {
+                (0.0, 0.0)
+            } else {
+                (-9.0, 10.0)
+            };
             w::text_elided(
                 &painter,
                 words + Vec2::new(0.0, name_at),
@@ -472,7 +579,14 @@ impl PillApp {
                 w::font(type_size::BODY, Weight::Semibold),
                 frame.c(theme.ink),
             );
-            w::text_elided(&painter, words + Vec2::new(0.0, note_at), room, note, small(), frame.c(theme.mid));
+            w::text_elided(
+                &painter,
+                words + Vec2::new(0.0, note_at),
+                room,
+                note,
+                small(),
+                frame.c(theme.mid),
+            );
             w::text(
                 &painter,
                 Pos2::new(rect.right() - 14.0, rect.center().y),
@@ -488,7 +602,8 @@ impl PillApp {
             if *line == Line::Microphone && index > tab.first[1] {
                 y += MICROPHONE_GAP;
             }
-            let rect = Rect::from_min_size(Pos2::new(right.left(), y), Vec2::new(right.width(), ROW));
+            let rect =
+                Rect::from_min_size(Pos2::new(right.left(), y), Vec2::new(right.width(), ROW));
             y += ROW_STEP;
             ground(outputs.len() + index, rect, at_line == Some(index));
             let level = tab.level(line, now);
@@ -509,11 +624,19 @@ impl PillApp {
             let x = track.left() + track.width() * f32::from(level.percent.min(100)) / 100.0;
             painter.rect_filled(track, 2.0, frame.c(theme.line));
             let filled = Rect::from_min_max(track.min, Pos2::new(x, track.bottom()));
-            painter.rect_filled(filled, 2.0, frame.c(if level.muted { theme.low } else { frame.accent }));
+            painter.rect_filled(
+                filled,
+                2.0,
+                frame.c(if level.muted { theme.low } else { frame.accent }),
+            );
             if !level.muted {
                 painter.circle_filled(Pos2::new(x, middle), 7.0, frame.c(theme.ink));
             }
-            let said = if level.muted { "Muted".to_owned() } else { format!("{}%", level.percent) };
+            let said = if level.muted {
+                "Muted".to_owned()
+            } else {
+                format!("{}%", level.percent)
+            };
             w::text(
                 &painter,
                 Pos2::new(rect.right() - 48.0, middle),
@@ -530,7 +653,10 @@ impl PillApp {
             };
             icons::draw(&painter, icon, speaker, 18.0, frame.c(ink));
             tab.tracks.push((line.clone(), track));
-            tab.speakers.push((line.clone(), Rect::from_center_size(speaker, Vec2::new(44.0, ROW))));
+            tab.speakers.push((
+                line.clone(),
+                Rect::from_center_size(speaker, Vec2::new(44.0, ROW)),
+            ));
         }
         let foot = if outputs.is_empty() {
             "This PC has no sound output that is on."
@@ -582,12 +708,18 @@ mod tests {
 
     #[test]
     fn an_output_is_named_by_what_tells_it_apart() {
-        assert_eq!(name_parts("Speakers (MOONDROP Rays)"), ("MOONDROP Rays", "Speakers"));
+        assert_eq!(
+            name_parts("Speakers (MOONDROP Rays)"),
+            ("MOONDROP Rays", "Speakers")
+        );
         assert_eq!(
             name_parts("2 - ASUS VG249Q1A (2- AMD High Definition Audio Device)"),
             ("ASUS VG249Q1A", "AMD High Definition Audio Device")
         );
-        assert_eq!(name_parts("Speakers (2- USB Audio)"), ("USB Audio", "Speakers"));
+        assert_eq!(
+            name_parts("Speakers (2- USB Audio)"),
+            ("USB Audio", "Speakers")
+        );
         assert_eq!(name_parts("Unnamed output"), ("Unnamed output", ""));
         assert_eq!(name_parts("3D Sound (Card)"), ("Card", "3D Sound"));
     }
@@ -597,7 +729,11 @@ mod tests {
         let panel = Rect::from_min_size(Pos2::ZERO, super::super::geometry::PANEL);
         let area = super::super::panel::content_area(panel);
         let bottom = TOP + (ROOM - 1) as f32 * ROW_STEP + ROW + MICROPHONE_GAP;
-        assert!(bottom <= area.height() - 18.0, "{bottom} of {}", area.height());
+        assert!(
+            bottom <= area.height() - 18.0,
+            "{bottom} of {}",
+            area.height()
+        );
         assert!(area.width() - OUTPUTS_WIDTH - GAP - TRACK_LEFT - TRACK_RIGHT > 150.0);
     }
 }

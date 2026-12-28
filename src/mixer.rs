@@ -57,7 +57,11 @@ impl Mix {
         lines.extend(sound::level().ok().map(|level| (Line::Everything, level)));
         let programs = sound::programs().unwrap_or_default().into_iter();
         lines.extend(programs.map(|(program, level)| (Line::App(program), level)));
-        lines.extend(sound::microphone().ok().map(|level| (Line::Microphone, level)));
+        lines.extend(
+            sound::microphone()
+                .ok()
+                .map(|level| (Line::Microphone, level)),
+        );
         Self {
             outputs: sound::outputs().unwrap_or_default(),
             in_use: sound::defaults().unwrap_or_default(),
@@ -66,7 +70,10 @@ impl Mix {
     }
 
     pub fn level(&self, line: &Line) -> Option<Level> {
-        self.lines.iter().find(|(known, _)| known == line).map(|(_, level)| *level)
+        self.lines
+            .iter()
+            .find(|(known, _)| known == line)
+            .map(|(_, level)| *level)
     }
 
     /// What `order` would leave, for a test copy, which changes nothing.
@@ -286,7 +293,12 @@ impl IMMNotificationClient_Impl for Bell_Impl {
     fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> {
         self.ring(Order::Listen)
     }
-    fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> windows::core::Result<()> {
+    fn OnDefaultDeviceChanged(
+        &self,
+        _: EDataFlow,
+        _: ERole,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
         self.ring(Order::Listen)
     }
     fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> {
@@ -338,7 +350,9 @@ impl Ear {
                 }
                 // Asking for the sessions is also what has Windows start to
                 // tell of new ones.
-                let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
+                let Ok(sessions) = manager.GetSessionEnumerator() else {
+                    continue;
+                };
                 for index in 0..sessions.GetCount().unwrap_or(0) {
                     let call: IAudioSessionEvents = Bell(bell.clone()).into();
                     if let Ok(session) = sessions.GetSession(index)
@@ -348,7 +362,10 @@ impl Ear {
                     }
                 }
             }
-            if devices.RegisterEndpointNotificationCallback(&client).is_ok() {
+            if devices
+                .RegisterEndpointNotificationCallback(&client)
+                .is_ok()
+            {
                 ear.devices = Some((devices, client));
             }
         }
@@ -381,7 +398,10 @@ mod tests {
     use super::*;
 
     fn at(percent: u8) -> Level {
-        Level { percent, muted: false }
+        Level {
+            percent,
+            muted: false,
+        }
     }
 
     #[test]
@@ -411,7 +431,13 @@ mod tests {
             lines: vec![(Line::Everything, at(50)), (Line::Microphone, at(70))],
             ..Mix::default()
         };
-        mix.pretend(&Order::Set(Line::Microphone, Level { percent: 70, muted: true }));
+        mix.pretend(&Order::Set(
+            Line::Microphone,
+            Level {
+                percent: 70,
+                muted: true,
+            },
+        ));
         mix.pretend(&Order::Set(Line::App("gone.exe".to_owned()), at(5)));
         mix.pretend(&Order::Use("b".to_owned()));
         assert_eq!(mix.level(&Line::Everything), Some(at(50)));
@@ -425,7 +451,9 @@ mod tests {
     #[test]
     #[ignore = "needs a PC with a sound output"]
     fn a_change_made_elsewhere_is_heard_and_the_thread_ends() {
-        use windows::Win32::Media::Audio::{AUDCLNT_SHAREMODE_SHARED, IAudioClient, ISimpleAudioVolume};
+        use windows::Win32::Media::Audio::{
+            AUDCLNT_SHAREMODE_SHARED, IAudioClient, ISimpleAudioVolume,
+        };
         use windows::Win32::System::Com::CoTaskMemFree;
         use windows::core::Interface;
 
@@ -446,10 +474,13 @@ mod tests {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
             let devices: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
-            let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia).unwrap();
+            let device = devices
+                .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                .unwrap();
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None).unwrap();
             let format = client.GetMixFormat().unwrap();
-            let opened = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 10_000_000, 0, format, None);
+            let opened =
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 10_000_000, 0, format, None);
             CoTaskMemFree(Some(format.cast()));
             opened.unwrap();
             assert!(heard(), "a program that opened sound was not heard");
