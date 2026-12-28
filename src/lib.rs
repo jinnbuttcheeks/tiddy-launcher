@@ -19,6 +19,7 @@ pub mod model;
 pub mod monitors;
 pub mod pad;
 pub mod peek;
+pub mod perf;
 pub mod pill;
 pub mod power;
 pub mod quiet;

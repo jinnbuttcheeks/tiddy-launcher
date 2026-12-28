@@ -2,6 +2,7 @@
 //! compact panel.
 
 pub mod backdrop;
+mod bench;
 pub mod fullscreen;
 pub mod geometry;
 pub mod glass;
@@ -483,6 +484,8 @@ pub struct PillApp {
     /// The test hook held a modifier down last frame; it is let go now.
     control_modifiers: bool,
     snapshots: (Sender<String>, Receiver<String>),
+    /// A timing run asked for through the test hook.
+    bench: Option<bench::Bench>,
 }
 
 impl PillApp {
@@ -626,6 +629,7 @@ impl PillApp {
             control_events: Vec::new(),
             control_modifiers: false,
             snapshots: channel(),
+            bench: None,
         };
         app.place_tray_icon();
         let mut app = app;
@@ -3895,6 +3899,13 @@ impl PillApp {
                     // Closes this copy the way Quit does, taking its icon
                     // out of the notification area.
                     "quit" => quit(),
+                    // Times the panel from inside: `bench open 200`, `bench
+                    // tabs 300` or `bench type 600`; the result goes to
+                    // `bench.txt`.
+                    "bench" => {
+                        self.bench = bench::Bench::parse(rest);
+                        ctx.request_repaint();
+                    }
                     // How often each recurring source has run since start,
                     // and how long this copy has been running.
                     "wakes" => {
@@ -4195,7 +4206,8 @@ impl eframe::App for PillApp {
         taskbar::restore_on_exit();
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let began = self.bench.is_some().then(std::time::Instant::now);
         let ctx = ui.ctx().clone();
         self.frames += 1;
         crate::quiet::count(crate::quiet::Source::Frame);
@@ -4312,6 +4324,9 @@ impl eframe::App for PillApp {
         }
         // At rest the sliver shows no clock, so nothing is scheduled: the
         // pill draws again only when something it shows changes.
+        if let Some(began) = began {
+            self.step_bench(&ctx, began, frame.info().cpu_usage);
+        }
         self.run_control(&ctx, progress);
     }
 }
