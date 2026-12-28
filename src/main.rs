@@ -370,6 +370,7 @@ fn main() -> eframe::Result {
         control: value_of("--control").map(PathBuf::from),
         control_quiet: has("--control-quiet"),
         control_ghosts: has("--control-ghosts"),
+        control_second: has("--control-second"),
         display,
         welcome,
     };

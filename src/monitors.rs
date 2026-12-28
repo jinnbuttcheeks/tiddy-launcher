@@ -46,6 +46,12 @@ impl Monitor {
     }
 }
 
+/// A display other than the primary one, if there is one. The primary
+/// display's corner is always the desktop's origin.
+pub fn second() -> Option<Monitor> {
+    all().into_iter().find(|monitor| (monitor.left, monitor.top) != (0, 0))
+}
+
 /// Every display that is part of the desktop.
 pub fn all() -> Vec<Monitor> {
     use windows::Win32::Foundation::{LPARAM, RECT};

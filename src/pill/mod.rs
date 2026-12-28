@@ -95,6 +95,9 @@ pub struct PillLaunch {
     /// pointer to them, as the installed Tiddy does. A test copy leaves
     /// them out unless asked.
     pub control_ghosts: bool,
+    /// Test hook: start on a display other than the primary one, out of
+    /// the way of whoever is using the PC.
+    pub control_second: bool,
     /// The primary display, in points.
     pub display: [f32; 2],
     /// Tiddy has just been set up on this PC: open the panel once and say so.
@@ -445,6 +448,10 @@ pub struct PillApp {
     /// Test hook: the real pointer is not there for this copy, so that
     /// someone using the PC does not take part in the test.
     pointer_ignored: bool,
+    /// Test hook: egui has yet to be told that the pointer is not there.
+    pointer_leaves: bool,
+    /// Test hook: how many pointer events have reached the window.
+    pointer_events: u64,
     /// When the pointer came to rest on the closed pill.
     hover_since: Option<f64>,
     /// False from a close until the pointer has left the pill, so that a
@@ -554,6 +561,9 @@ impl PillApp {
             fullscreen::watch(win.clone());
         }
         let monitor_shared = ghost::Current::default();
+        let monitor = (launch.control.is_some() && launch.control_second)
+            .then(crate::monitors::second)
+            .flatten();
         let (move_tx, monitor_moves) = channel();
         if let Some(win) = &win
             && (launch.control.is_none() || launch.control_ghosts)
@@ -598,7 +608,7 @@ impl PillApp {
             backdrop_tried: false,
             blur_key: None,
             settle: 0,
-            monitor: None,
+            monitor,
             monitor_shared,
             monitor_moves,
             had_focus: false,
@@ -643,6 +653,8 @@ impl PillApp {
             hovering: false,
             peek_forced: None,
             pointer_ignored: false,
+            pointer_leaves: false,
+            pointer_events: 0,
             hover_since: None,
             dwell_armed: true,
             opened_by_hover: false,
@@ -4059,7 +4071,10 @@ impl PillApp {
                     }
                     // `pointer off` has this copy take no notice of the
                     // real pointer, and `pointer on` has it do so again.
-                    "pointer" => self.pointer_ignored = rest == "off",
+                    "pointer" => {
+                        self.pointer_ignored = rest == "off";
+                        self.pointer_leaves = self.pointer_ignored;
+                    }
                     // Tiddy Peek: `reference on|off` (in memory only, like
                     // `look`), `reference add <address> [name]` (to every
                     // game's list), `reference select <n>` (a click on the
@@ -4204,6 +4219,8 @@ impl PillApp {
                 }
             }
         }
+        // What asked for this frame, and what is still moving in it.
+        let woke: Vec<String> = ctx.repaint_causes().iter().map(ToString::to_string).collect();
         let c = &self.content;
         let state = format!(
             "look={:?}\nglass={:?}\nblur={}\ntaskbar_visible={}\nguards_showing={}\ndesktop={}\nframe={}\nphase={:?}\nprogress={progress:.2}\nfocused_window={}\nin_front={}\nhidden={}\nloaded={}\nsettled={}\nscreen={:?}\npower_menu={}\ntray={}\nfocused={}\nquery={}\nresults={}\ntoast={}\ncounts={} home games, {} home apps, {} games, {} hidden, {} apps\n",
@@ -4261,7 +4278,13 @@ impl PillApp {
             window.is_some_and(Win::is_topmost),
             window.is_some_and(Win::is_visible),
         );
-        let state = format!("{state}{}", self.peek.report());
+        let state = format!(
+            "{state}pointer_events={}\nsprings_moving={}\nwoke={}\n{}",
+            self.pointer_events,
+            self.springs.moving(),
+            woke.join(" | "),
+            self.peek.report()
+        );
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("state.txt"), state);
         if !self.launch.control_quiet {
@@ -4317,6 +4340,12 @@ impl eframe::App for PillApp {
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if self.launch.control.is_some() {
+            let of_pointer = |event: &&egui::Event| {
+                matches!(event, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_))
+            };
+            self.pointer_events += raw_input.events.iter().filter(of_pointer).count() as u64;
+        }
         if self.pointer_ignored {
             raw_input.events.retain(|event| {
                 !matches!(
@@ -4327,7 +4356,11 @@ impl eframe::App for PillApp {
                         | egui::Event::MouseWheel { .. }
                 )
             });
-            raw_input.events.push(egui::Event::PointerGone);
+            // Told once: egui draws another frame after every frame that got
+            // an event, so telling it each time would draw for ever.
+            if std::mem::take(&mut self.pointer_leaves) {
+                raw_input.events.push(egui::Event::PointerGone);
+            }
         }
         // A key from the test hook holds its modifiers down for one frame.
         if std::mem::take(&mut self.control_modifiers) {
