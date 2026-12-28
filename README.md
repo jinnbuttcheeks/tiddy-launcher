@@ -303,10 +303,12 @@ glass comes from Windows itself.
 
 ## Covers
 
-Games without a cover get one looked up by title, once. If the one found
-is wrong, focus the game in **Library** and press `F4` (right stick click
-on a controller) to step through the other covers found for it, or
-`Shift+F4` to choose a picture file of your own.
+Games without a cover get one from the internet by themselves, once, with no
+account or key: a game from the Microsoft Store gets its own cover from
+there, and any other is looked up by title in Steam's shop and the Microsoft
+Store. If the one found is wrong, right-click the game and choose **Try
+another cover** (`F4` in the Library, right stick click on a controller) to
+step through the others, or **Use my own picture** (`Shift+F4`).
 
 ## Tidying the desktop
 
@@ -357,8 +359,9 @@ idle as a running program gets.
 - **Optimize never touches** Defender, the firewall, networking, audio,
   graphics or controller drivers. Every change is recorded and can be put
   back from the same screen.
-- **Only your game titles leave the PC**, and only to Steam's public shop
-  search, to find covers. Downloads are HTTPS only.
+- **Only your game titles leave the PC**, and only to the public searches of
+  Steam's shop and the Microsoft Store, to find covers. A Store app is looked
+  up by the Store's own name for it. Downloads are HTTPS only.
 - **MSI Afterburner is read, not changed.** Tiddy adds one file to
   RivaTuner's profile folder so the overlay does not draw on Tiddy itself.
 - **Running as administrator is off by default.** It is for games that

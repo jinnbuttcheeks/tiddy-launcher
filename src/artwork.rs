@@ -1,10 +1,13 @@
 //! Cover pictures for games that have none, found by title.
 //!
-//! Games that did not come from Steam have no cover. Their titles are
-//! looked up in Steam's public shop search and the best result's library
-//! cover is downloaded: the one whose name is the game's own, or else the
-//! first. The other results are kept, so the owner can step through them
-//! when the pick is wrong. Only the game's title is sent.
+//! Games that did not come from Steam have no cover. An app from the
+//! Microsoft Store is looked up there by what Windows calls it, so it gets
+//! its own cover. Every other title is looked up in the public searches of
+//! Steam's shop and the Microsoft Store: the result named like the game
+//! gives the cover, or else the first. The other results are kept, so the
+//! owner can step through them when the pick is wrong. Only results that
+//! have a portrait cover count. Only the game's title, or the Store's name
+//! for the app, is sent.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -17,14 +20,19 @@ use crate::model::Game;
 const RECORD: &str = "artwork.json";
 /// The folder, inside the data folder, that holds the pictures.
 const FOLDER: &str = "artwork";
-/// How many candidates are kept for the owner to choose from.
+/// How many results are taken from each shop.
 const CANDIDATES: usize = 5;
 
-/// A game in Steam's shop that might be the one meant.
+/// A game in a shop that might be the one meant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candidate {
+    /// Its number in Steam's shop. A result of the Microsoft Store has one
+    /// made from its picture's address, above any number Steam gives out.
     pub appid: u32,
     pub name: String,
+    /// The address of its cover.
+    #[serde(default)]
+    pub picture: String,
 }
 
 /// What is known about covers looked up so far, by game id.
@@ -47,8 +55,9 @@ pub struct Record {
 }
 
 /// The current rules: 2 picks the first result when none is exact, and
-/// searches again with fewer words when a title finds nothing.
-const RULES: u32 = 2;
+/// searches again with fewer words when a title finds nothing. 3 asks the
+/// Microsoft Store too and keeps only results that have a cover.
+const RULES: u32 = 3;
 
 impl Record {
     fn knows(&self, id: &str) -> bool {
@@ -56,24 +65,30 @@ impl Record {
     }
 
     /// Brings a record made under older rules up to date: games that found
-    /// nothing are looked up again, and kept candidates are picked from.
+    /// nothing are looked up again.
     fn update(&mut self) {
         if self.version >= RULES {
             return;
         }
-        self.none.clear();
-        let unsure = std::mem::take(&mut self.unsure);
-        self.candidates.extend(unsure);
+        if self.version < 2 {
+            self.none.clear();
+        } else {
+            // Without results nothing was found; with them, "no cover" was
+            // the owner's choice.
+            let candidates = &self.candidates;
+            self.none.retain(|id| candidates.get(id).is_some_and(|found| !found.is_empty()));
+        }
+        self.unsure.clear();
+        // They may have no cover, and do not say where it is.
+        self.candidates.clear();
+        // Steam does not have these apps: what was found is another game.
+        let found: Vec<String> = self.chosen.keys().filter(|id| store_family(id).is_some()).cloned().collect();
+        for id in found {
+            self.covers.remove(&id);
+            self.chosen.remove(&id);
+        }
         self.version = RULES;
     }
-}
-
-/// The outcome of comparing a title with the shop's results.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Decision {
-    Sure(Candidate),
-    Unsure(Vec<Candidate>),
-    Nothing,
 }
 
 /// A title as words to search for: `MortalShell2` becomes `Mortal Shell 2`.
@@ -130,28 +145,16 @@ pub fn searches(title: &str) -> Vec<String> {
         .collect()
 }
 
-/// The result to take the cover from: the one named like the game when
-/// exactly one is, else the first.
-pub fn best(title: &str, results: &[Candidate]) -> Option<Candidate> {
-    match decide(title, results) {
-        Decision::Sure(found) => Some(found),
-        _ => results.first().cloned(),
-    }
-}
-
-/// Picks the result that is the game, if exactly one is.
-pub fn decide(title: &str, results: &[Candidate]) -> Decision {
+/// The results in the order to offer them: those named like the game first.
+/// The first of all is the cover a game is given.
+pub fn ranked(title: &str, mut results: Vec<Candidate>) -> Vec<Candidate> {
     let wanted = key(title);
-    let mut same = results.iter().filter(|result| key(&result.name) == wanted);
-    match (same.next(), same.next()) {
-        (Some(only), None) => Decision::Sure(only.clone()),
-        _ if results.is_empty() => Decision::Nothing,
-        _ => Decision::Unsure(results.iter().take(CANDIDATES).cloned().collect()),
-    }
+    results.sort_by_key(|result| key(&result.name) != wanted);
+    results
 }
 
-/// Reads the games out of the shop's search answer.
-pub fn parse_search(answer: &str) -> Vec<Candidate> {
+/// Reads the games' numbers and names out of Steam's search answer.
+pub fn parse_search(answer: &str) -> Vec<(u32, String)> {
     let Ok(answer) = serde_json::from_str::<serde_json::Value>(answer) else {
         return Vec::new();
     };
@@ -161,10 +164,10 @@ pub fn parse_search(answer: &str) -> Vec<Candidate> {
         .flatten()
         .filter(|item| item["type"] == "app")
         .filter_map(|item| {
-            Some(Candidate {
-                appid: u32::try_from(item["id"].as_u64()?).ok()?,
-                name: item["name"].as_str()?.to_owned(),
-            })
+            Some((
+                u32::try_from(item["id"].as_u64()?).ok()?,
+                item["name"].as_str()?.to_owned(),
+            ))
         })
         .collect()
 }
@@ -172,16 +175,102 @@ pub fn parse_search(answer: &str) -> Vec<Candidate> {
 /// Where Steam serves a shop item's pictures from.
 const PICTURES: &str = "https://shared.cloudflare.steamstatic.com/store_item_assets/";
 
-/// Reads the address of a game's portrait cover out of the shop's answer
-/// about that game.
-pub fn parse_cover_address(answer: &str) -> Option<String> {
-    let answer = serde_json::from_str::<serde_json::Value>(answer).ok()?;
-    let assets = &answer["response"]["store_items"][0]["assets"];
-    let format = assets["asset_url_format"].as_str()?;
-    let file = assets["library_capsule_2x"]
-        .as_str()
-        .or_else(|| assets["library_capsule"].as_str())?;
-    Some(format!("{PICTURES}{}", format.replace("${FILENAME}", file)))
+/// Where the Microsoft Store serves its pictures from.
+const STORE_PICTURES: &str = "https://store-images.s-microsoft.com/image/";
+
+/// Reads the address of each game's portrait cover out of Steam's answer
+/// about those games. A game without one, as add-ons are, is left out.
+pub fn parse_covers(answer: &str) -> BTreeMap<u32, String> {
+    let Ok(answer) = serde_json::from_str::<serde_json::Value>(answer) else {
+        return BTreeMap::new();
+    };
+    answer["response"]["store_items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let assets = &item["assets"];
+            let format = assets["asset_url_format"].as_str()?;
+            let file = assets["library_capsule_2x"]
+                .as_str()
+                .or_else(|| assets["library_capsule"].as_str())?;
+            Some((
+                u32::try_from(item["appid"].as_u64()?).ok()?,
+                format!("{PICTURES}{}", format.replace("${FILENAME}", file)),
+            ))
+        })
+        .collect()
+}
+
+/// Reads the product numbers out of the Microsoft Store's search answer.
+pub fn parse_store_search(answer: &str) -> Vec<String> {
+    let Ok(answer) = serde_json::from_str::<serde_json::Value>(answer) else {
+        return Vec::new();
+    };
+    answer["Results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|family| family["Products"].as_array())
+        .flatten()
+        .filter_map(|product| product["ProductId"].as_str())
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Reads the games that have a portrait cover out of the Microsoft Store's
+/// answer about its products. In-game money and add-ons are left out.
+pub fn parse_store_products(answer: &str) -> Vec<Candidate> {
+    let Ok(answer) = serde_json::from_str::<serde_json::Value>(answer) else {
+        return Vec::new();
+    };
+    answer["Products"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|product| matches!(product["ProductKind"].as_str(), Some("Game" | "Application")))
+        .filter_map(|product| {
+            let words = &product["LocalizedProperties"][0];
+            let poster = words["Images"]
+                .as_array()?
+                .iter()
+                .find(|image| image["ImagePurpose"] == "Poster")?["Uri"]
+                .as_str()?;
+            // The size a cover is drawn at, at most; the original can be
+            // several megabytes.
+            let picture = format!("https:{poster}?q=90&w=600&h=900");
+            Some(Candidate {
+                appid: store_number(poster),
+                name: words["ProductTitle"].as_str()?.to_owned(),
+                picture,
+            })
+        })
+        .filter(|candidate| is_known_address(&candidate.picture))
+        .collect()
+}
+
+/// The number a Microsoft Store result goes by.
+fn store_number(address: &str) -> u32 {
+    let sum = address
+        .bytes()
+        .fold(0_u32, |sum, byte| sum.wrapping_mul(31).wrapping_add(u32::from(byte)));
+    sum | 0x8000_0000
+}
+
+/// The Store's name for the app a game was made from ("package family"),
+/// for a game whose app came from the Microsoft Store.
+fn store_family(id: &str) -> Option<&str> {
+    let rest = id.strip_prefix(r"app:shell:appsfolder\")?;
+    let (family, _) = rest.split_once('!')?;
+    let known = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    (family.contains('_') && family.chars().all(known)).then_some(family)
+}
+
+/// Whether a picture's address is at one of the two shops. The record it is
+/// kept in is a file that any program can change.
+fn is_known_address(address: &str) -> bool {
+    address.starts_with(PICTURES) || address.starts_with(STORE_PICTURES)
 }
 
 /// Writes `text` so it can stand in a web address.
@@ -203,29 +292,99 @@ fn search_address(words: &str) -> String {
     )
 }
 
-/// The shop's results for a title, trying shorter searches when the whole
-/// title finds nothing. `None` when the shop could not be reached at all.
-fn search(title: &str) -> Option<Vec<Candidate>> {
-    let mut reached = false;
-    for words in searches(title) {
-        let Some(answer) = download(&search_address(&words)) else {
-            continue;
-        };
-        reached = true;
-        let results: Vec<Candidate> = parse_search(&String::from_utf8_lossy(&answer))
-            .into_iter()
-            .take(CANDIDATES)
-            .collect();
-        if !results.is_empty() {
-            return Some(results);
-        }
+/// Steam's results for some words that have a cover. `None` when its shop
+/// could not be reached.
+fn search_steam(words: &str) -> Option<Vec<Candidate>> {
+    let answer = download(&search_address(words))?;
+    let mut found = parse_search(&String::from_utf8_lossy(&answer));
+    found.truncate(CANDIDATES);
+    if found.is_empty() {
+        return Some(Vec::new());
     }
-    reached.then(Vec::new)
+    let appids: Vec<u32> = found.iter().map(|(appid, _)| *appid).collect();
+    let answer = download(&items_address(&appids))?;
+    let mut covers = parse_covers(&String::from_utf8_lossy(&answer));
+    Some(
+        found
+            .into_iter()
+            .filter_map(|(appid, name)| {
+                let picture = covers.remove(&appid)?;
+                Some(Candidate { appid, name, picture })
+            })
+            .collect(),
+    )
 }
 
-fn item_address(appid: u32) -> String {
+const STORE: &str = "https://displaycatalog.mp.microsoft.com/v7.0/";
+
+/// The Microsoft Store's results for some words that have a cover. `None`
+/// when it could not be reached.
+fn search_store(words: &str) -> Option<Vec<Candidate>> {
+    let answer = download(&format!(
+        "{STORE}productFamilies/autosuggest?market=US&languages=en-US&query={}&productFamilyNames=Games&topProducts={CANDIDATES}",
+        encoded(words)
+    ))?;
+    let mut ids = parse_store_search(&String::from_utf8_lossy(&answer));
+    ids.truncate(CANDIDATES);
+    if ids.is_empty() {
+        return Some(Vec::new());
+    }
+    let answer = download(&format!(
+        "{STORE}products?bigIds={}&market=US&languages=en-US&fieldsTemplate=Details",
+        ids.join(",")
+    ))?;
+    let mut found = parse_store_products(&String::from_utf8_lossy(&answer));
+    // Editions of one game often share their picture.
+    let mut seen = BTreeSet::new();
+    found.retain(|candidate| seen.insert(candidate.appid));
+    Some(found)
+}
+
+/// The app with this name in the Microsoft Store. `None` when the Store
+/// could not be reached or does not know it.
+fn store_app(family: &str) -> Option<Candidate> {
+    let answer = download(&format!(
+        "{STORE}products/lookup?alternateId=PackageFamilyName&value={}&market=US&languages=en-US&fieldsTemplate=Details",
+        encoded(family)
+    ))?;
+    parse_store_products(&String::from_utf8_lossy(&answer)).into_iter().next()
+}
+
+/// What the shops have for a game, best first: the app itself when it came
+/// from the Microsoft Store, then what its title finds, trying shorter
+/// searches when the whole title finds nothing. `None` when neither shop
+/// could be reached.
+fn search(id: &str, title: &str) -> Option<Vec<Candidate>> {
+    let own = store_family(id).and_then(store_app);
+    let mut reached = own.is_some();
+    let mut results = Vec::new();
+    for words in searches(title) {
+        // Both at once: each takes a second or so.
+        let (steam, store) = std::thread::scope(|scope| {
+            let steam = scope.spawn(|| search_steam(&words));
+            let store = search_store(&words);
+            (steam.join().ok().flatten(), store)
+        });
+        reached |= steam.is_some() || store.is_some();
+        // Compared with the words that found them, so that `Call of Duty
+        // Launcher` gets `Call of Duty` and not the newest of its games.
+        results = ranked(&words, steam.into_iter().chain(store).flatten().collect());
+        if !results.is_empty() {
+            break;
+        }
+    }
+    if let Some(own) = own {
+        results.retain(|result| result.appid != own.appid);
+        results.insert(0, own);
+    }
+    reached.then_some(results)
+}
+
+fn items_address(appids: &[u32]) -> String {
+    let ids: Vec<String> = appids.iter().map(|appid| format!(r#"{{"appid":{appid}}}"#)).collect();
+    let ids = ids.join(",");
     let ask = format!(
-        r#"{{"ids":[{{"appid":{appid}}}],"context":{{"country_code":"US"}},"data_request":{{"include_assets":true}}}}"#
+        r#"{{"ids":[{ids}],"context":{{"country_code":"US"}},"data_request":{{"include_assets":true}}}}"#
     );
     format!(
         "https://api.steampowered.com/IStoreBrowseService/GetItems/v1?input_json={}",
@@ -283,10 +442,12 @@ pub fn file_name(id: &str, appid: u32) -> String {
     format!("{short}-{sum:08x}-{appid}.jpg")
 }
 
-/// Downloads the cover of the shop item `appid` as the picture of game `id`.
-fn save_cover(data_dir: &Path, id: &str, appid: u32) -> Option<String> {
-    let answer = String::from_utf8(download(&item_address(appid))?).ok()?;
-    let picture = download(&parse_cover_address(&answer)?)?;
+/// Downloads the cover at `address` as the picture of game `id`.
+fn save_cover(data_dir: &Path, id: &str, appid: u32, address: &str) -> Option<String> {
+    if !is_known_address(address) {
+        return None;
+    }
+    let picture = download(address)?;
     if !is_picture(&picture) {
         return None;
     }
@@ -306,6 +467,12 @@ fn edit<T>(data_dir: &Path, change: impl FnOnce(&mut Record) -> T) -> Result<T, 
     let before: Record = crate::store::load(data_dir, RECORD);
     let mut record = before.clone();
     record.update();
+    // Covers the newer rules no longer trust.
+    for (id, name) in &before.covers {
+        if !record.covers.contains_key(id) {
+            let _ = std::fs::remove_file(data_dir.join(FOLDER).join(name));
+        }
+    }
     let result = change(&mut record);
     if record != before {
         crate::store::save(data_dir, RECORD, &record).map_err(|error| error.to_string())?;
@@ -313,11 +480,9 @@ fn edit<T>(data_dir: &Path, change: impl FnOnce(&mut Record) -> T) -> Result<T, 
     Ok(result)
 }
 
-/// Downloads the cover of a shop item for a game. Slow.
-fn fetch_cover(data_dir: &Path, id: &str, appid: u32) -> Result<(u32, String), String> {
-    save_cover(data_dir, id, appid)
-        .map(|name| (appid, name))
-        .ok_or_else(|| "That cover could not be downloaded.".to_owned())
+/// Downloads the cover of a result for a game. Slow.
+fn fetch_cover(data_dir: &Path, id: &str, from: &Candidate) -> Option<(u32, String)> {
+    save_cover(data_dir, id, from.appid, &from.picture).map(|name| (from.appid, name))
 }
 
 /// Records a downloaded cover for a game, or that it has none, and removes
@@ -345,7 +510,8 @@ pub fn apply(data_dir: &Path, games: &mut [Game]) {
     if games.iter().all(|game| game.cover.is_some()) {
         return;
     }
-    let record: Record = crate::store::load(data_dir, RECORD);
+    let mut record: Record = crate::store::load(data_dir, RECORD);
+    record.update();
     for game in games.iter_mut().filter(|game| game.cover.is_none()) {
         if let Some(name) = record.covers.get(&game.id) {
             let picture = data_dir.join(FOLDER).join(name);
@@ -371,14 +537,15 @@ pub fn fetch_missing(data_dir: &Path, games: &[Game]) -> bool {
         let results = match record.candidates.get(&game.id) {
             Some(kept) => kept.clone(),
             // No answer at all means no network: try again another time.
-            None => match search(&game.name) {
+            None => match search(&game.id, &game.name) {
                 Some(results) => results,
                 None => continue,
             },
         };
-        // `None`: nothing was found. A cover that was found but did not
-        // arrive is tried again another time.
-        let cover = best(&game.name, &results).map(|pick| fetch_cover(data_dir, &game.id, pick.appid));
+        // The first that arrives. If something was found but nothing
+        // arrives, it is tried again another time.
+        let cover = results.iter().find_map(|result| fetch_cover(data_dir, &game.id, result));
+        let nothing = results.is_empty();
         let added = edit(data_dir, |record| {
             if record.knows(&game.id) {
                 // The owner chose one meanwhile.
@@ -386,13 +553,14 @@ pub fn fetch_missing(data_dir: &Path, games: &[Game]) -> bool {
             }
             record.candidates.insert(game.id.clone(), results);
             match cover {
-                Some(Ok(cover)) => {
+                Some(cover) => {
                     set_cover(data_dir, record, &game.id, Some(cover));
                     true
                 }
-                Some(Err(_)) => false,
                 None => {
-                    set_cover(data_dir, record, &game.id, None);
+                    if nothing {
+                        set_cover(data_dir, record, &game.id, None);
+                    }
                     false
                 }
             }
@@ -402,24 +570,45 @@ pub fn fetch_missing(data_dir: &Path, games: &[Game]) -> bool {
     downloaded
 }
 
-/// What a game's cover can be: each of the shop's results, then no cover.
-fn choices(candidates: &[Candidate]) -> Vec<Option<&Candidate>> {
-    candidates.iter().map(Some).chain([None]).collect()
-}
-
-/// The choice after the current one, going round. A current cover that is
-/// not among the results (the owner named it by hand) is followed by the
-/// first result.
-pub fn after<'a>(candidates: &'a [Candidate], current: Option<u32>) -> Option<&'a Candidate> {
-    let choices = choices(candidates);
+/// What to change a game's cover to, in the order to try: each of the
+/// results after the current one, then no cover, going round to the one
+/// before it. A current cover that is not among the results (the owner named
+/// it by hand) is followed by the first.
+pub fn following(candidates: &[Candidate], current: Option<u32>) -> Vec<Option<&Candidate>> {
+    let mut choices: Vec<Option<&Candidate>> = candidates.iter().map(Some).chain([None]).collect();
     let at = choices
         .iter()
         .position(|choice| choice.map(|candidate| candidate.appid) == current);
-    let next = at.map_or(0, |at| (at + 1) % choices.len());
-    choices[next]
+    if let Some(at) = at {
+        choices.rotate_left(at);
+        choices.remove(0);
+    }
+    choices
 }
 
-/// Changes a game's cover to the next of the shop's results, and after the
+/// The first of `choices` that works, given what fetches a cover. One that
+/// does not arrive is passed over, so it can never keep the owner from the
+/// ones after it; but then "no cover" is too, or a lost connection would
+/// take the cover away. `None` when nothing worked.
+fn first_that_works<'a, T>(
+    choices: &[Option<&'a Candidate>],
+    mut fetch: impl FnMut(&Candidate) -> Option<T>,
+) -> Option<Option<(&'a Candidate, T)>> {
+    let mut failed = false;
+    for choice in choices {
+        match choice {
+            Some(candidate) => match fetch(candidate) {
+                Some(cover) => return Some(Some((candidate, cover))),
+                None => failed = true,
+            },
+            None if !failed => return Some(None),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Changes a game's cover to the next of the shops' results, and after the
 /// last to no cover, going round. Returns words for the owner saying what
 /// it is now. Slow: it talks to the network.
 pub fn change(data_dir: &Path, id: &str, title: &str) -> Result<String, String> {
@@ -427,33 +616,41 @@ pub fn change(data_dir: &Path, id: &str, title: &str) -> Result<String, String> 
     record.update();
     let candidates = match record.candidates.get(id) {
         Some(kept) if !kept.is_empty() => kept.clone(),
-        _ => search(title).ok_or("The shop could not be reached.")?,
+        _ => search(id, title).ok_or("The cover search could not be reached. Is the PC online?")?,
     };
     if candidates.is_empty() {
-        return Err(format!("No covers were found for {title}."));
+        return Err(format!("No covers were found for {title}. You can use your own picture."));
     }
-    let next = after(&candidates, record.chosen.get(id).copied());
-    let cover = next
-        .map(|candidate| fetch_cover(data_dir, id, candidate.appid))
-        .transpose()?;
-    edit(data_dir, |record| {
-        record.candidates.insert(id.to_owned(), candidates.clone());
-        set_cover(data_dir, record, id, cover);
-    })?;
-    Ok(match next {
-        Some(candidate) => {
-            let place = candidates.iter().position(|c| c == candidate).unwrap_or(0) + 1;
+    let choices = following(&candidates, record.chosen.get(id).copied());
+    let Some(next) = first_that_works(&choices, |candidate| fetch_cover(data_dir, id, candidate)) else {
+        // The addresses kept may be out of date: search again next time.
+        edit(data_dir, |record| record.candidates.remove(id))?;
+        return Err("No other cover could be downloaded. Is the PC online?".to_owned());
+    };
+    let words = match &next {
+        Some((candidate, _)) => {
+            let place = candidates.iter().position(|c| c == *candidate).unwrap_or(0) + 1;
             format!("Cover: {} ({place} of {})", candidate.name, candidates.len())
         }
         None => "No cover".to_owned(),
-    })
+    };
+    edit(data_dir, |record| {
+        record.candidates.insert(id.to_owned(), candidates.clone());
+        set_cover(data_dir, record, id, next.map(|(_, cover)| cover));
+    })?;
+    Ok(words)
 }
 
 /// Records the owner's answer for a game: the shop item to take the cover
 /// from, or `None` for "this game has no cover there".
 pub fn choose(data_dir: &Path, id: &str, appid: Option<u32>) -> Result<(), String> {
     let cover = appid
-        .map(|appid| fetch_cover(data_dir, id, appid))
+        .map(|appid| {
+            let answer = download(&items_address(&[appid]))?;
+            let address = parse_covers(&String::from_utf8_lossy(&answer)).remove(&appid)?;
+            Some((appid, save_cover(data_dir, id, appid, &address)?))
+        })
+        .map(|cover| cover.ok_or("That cover could not be downloaded."))
         .transpose()?;
     edit(data_dir, |record| set_cover(data_dir, record, id, cover))
 }
@@ -499,6 +696,7 @@ mod tests {
         Candidate {
             appid,
             name: name.to_owned(),
+            picture: format!("{PICTURES}{appid}.jpg"),
         }
     }
 
@@ -519,23 +717,6 @@ mod tests {
     }
 
     #[test]
-    fn only_an_exact_single_match_is_taken_without_asking() {
-        let results = [
-            candidate(1, "Mortal Shell II"),
-            candidate(2, "Mortal Shell II - Open Beta"),
-        ];
-        assert_eq!(
-            decide("MortalShell2", &results),
-            Decision::Sure(candidate(1, "Mortal Shell II"))
-        );
-        let results = [candidate(3, "Clive Barker's Hellraiser: Revival")];
-        assert_eq!(decide("Hellraiser", &results), Decision::Unsure(results.to_vec()));
-        assert_eq!(decide("Hellraiser", &[]), Decision::Nothing);
-        let twins = [candidate(4, "Prey"), candidate(5, "Prey")];
-        assert_eq!(decide("Prey", &twins), Decision::Unsure(twins.to_vec()));
-    }
-
-    #[test]
     fn a_title_that_finds_nothing_is_searched_again_with_fewer_words() {
         assert_eq!(
             searches("Call of Duty Launcher"),
@@ -546,56 +727,150 @@ mod tests {
     }
 
     #[test]
-    fn the_cover_comes_from_the_exact_result_or_else_the_first() {
-        let results = [
+    fn results_named_like_the_game_come_first() {
+        let results = vec![
             candidate(2, "Mortal Shell II - Open Beta"),
             candidate(1, "Mortal Shell II"),
         ];
-        assert_eq!(best("MortalShell2", &results), Some(candidate(1, "Mortal Shell II")));
-        let results = [candidate(3, "Clive Barker's Hellraiser: Revival"), candidate(4, "Medved Hellraiser")];
-        assert_eq!(best("Hellraiser", &results), Some(results[0].clone()));
-        assert_eq!(best("Hellraiser", &[]), None);
+        let order: Vec<u32> = ranked("MortalShell2", results).iter().map(|c| c.appid).collect();
+        assert_eq!(order, [1, 2]);
+        let results = vec![candidate(3, "Clive Barker's Hellraiser: Revival"), candidate(4, "Medved Hellraiser")];
+        assert_eq!(ranked("Hellraiser", results.clone()), results);
     }
 
     #[test]
     fn changing_a_cover_steps_through_the_results_then_none_and_round() {
         let results = [candidate(1, "One"), candidate(2, "Two")];
-        assert_eq!(after(&results, Some(1)), Some(&results[1]));
-        assert_eq!(after(&results, Some(2)), None);
-        assert_eq!(after(&results, None), Some(&results[0]));
+        let (one, two) = (Some(&results[0]), Some(&results[1]));
+        assert_eq!(following(&results, Some(1)), [two, None]);
+        assert_eq!(following(&results, Some(2)), [None, one]);
+        assert_eq!(following(&results, None), [one, two]);
         // A cover the owner named by hand is followed by the first result.
-        assert_eq!(after(&results, Some(99)), Some(&results[0]));
+        assert_eq!(following(&results, Some(99)), [one, two, None]);
+    }
+
+    #[test]
+    fn a_cover_that_does_not_arrive_is_passed_over() {
+        let results = [candidate(1, "One"), candidate(2, "Two"), candidate(3, "Three")];
+        let working = |good: &'static [u32], current| {
+            first_that_works(&following(&results, current), |c| good.contains(&c.appid).then_some(()))
+                .map(|next| next.map(|(c, ())| c.appid))
+        };
+        // From the first, the second is dead: the third, not an error.
+        assert_eq!(working(&[1, 3], Some(1)), Some(Some(3)));
+        // The last ones are dead: round to the first, not to no cover.
+        assert_eq!(working(&[1, 2], Some(2)), Some(Some(1)));
+        assert_eq!(working(&[1, 2, 3], Some(3)), Some(None));
+        // Offline: the cover stays as it is.
+        assert_eq!(working(&[], Some(1)), None);
     }
 
     #[test]
     fn an_older_record_is_looked_up_again_under_the_new_rules() {
-        let mut record = Record::default();
-        record.none.insert("manual:cod".to_owned());
-        record.unsure.insert("manual:hell".to_owned(), vec![candidate(3, "Hellraiser")]);
-        record.covers.insert("manual:kept".to_owned(), "kept.jpg".to_owned());
+        let java = r"app:shell:appsfolder\microsoft.minecraftjavaedition_8wekyb3d8bbwe!game";
+        let mut record = Record { version: 2, ..Record::default() };
+        for (id, appid) in [(java, 1928870), ("manual:cod", 1938090)] {
+            record.covers.insert(id.to_owned(), file_name(id, appid));
+            record.chosen.insert(id.to_owned(), appid);
+            record.candidates.insert(id.to_owned(), vec![candidate(appid, "A game")]);
+        }
+        record.covers.insert("manual:own".to_owned(), "own.jpg".to_owned());
+        record.none.insert("manual:nothing".to_owned());
+        record.none.insert("manual:refused".to_owned());
+        record.candidates.insert("manual:refused".to_owned(), vec![candidate(3, "Hellraiser")]);
         record.update();
-        assert!(!record.knows("manual:cod"));
-        assert_eq!(record.candidates["manual:hell"], vec![candidate(3, "Hellraiser")]);
-        assert!(record.unsure.is_empty());
-        assert!(record.knows("manual:kept"));
-        // Once brought up to date, an owner's "no cover" stays.
-        record.none.insert("manual:mc".to_owned());
+        // A Store app was given some other game's cover; the rest stay.
+        assert!(!record.knows(java));
+        assert!(record.knows("manual:cod") && record.knows("manual:own"));
+        assert!(!record.knows("manual:nothing"));
+        assert!(record.knows("manual:refused"));
+        assert!(record.candidates.is_empty());
+        // Once brought up to date, nothing is dropped again.
+        record.covers.insert(java.to_owned(), "java.jpg".to_owned());
+        record.chosen.insert(java.to_owned(), 5);
         record.update();
-        assert!(record.knows("manual:mc"));
+        assert!(record.knows(java));
     }
 
     #[test]
-    fn the_shops_answers_are_read() {
+    fn steams_answers_are_read_and_results_without_a_cover_left_out() {
         let search = r#"{"total":2,"items":[{"type":"app","name":"Mortal Shell II","id":2584270},{"type":"bundle","name":"A bundle","id":7}]}"#;
-        assert_eq!(parse_search(search), vec![candidate(2584270, "Mortal Shell II")]);
+        assert_eq!(parse_search(search), vec![(2584270, "Mortal Shell II".to_owned())]);
         assert!(parse_search("not json").is_empty());
 
-        let item = r#"{"response":{"store_items":[{"assets":{"asset_url_format":"steam/apps/10/${FILENAME}?t=5","library_capsule":"abc/library_capsule.jpg","library_capsule_2x":"abc/library_capsule_2x.jpg"}}]}}"#;
+        let items = r#"{"response":{"store_items":[
+            {"appid":10,"assets":{"asset_url_format":"steam/apps/10/${FILENAME}?t=5","library_capsule":"abc/library_capsule.jpg","library_capsule_2x":"abc/library_capsule_2x.jpg"}},
+            {"appid":11,"assets":{"asset_url_format":"steam/apps/11/${FILENAME}?t=5","header":"header.jpg"}}]}}"#;
+        let covers = parse_covers(items);
+        assert_eq!(covers.len(), 1);
         assert_eq!(
-            parse_cover_address(item).unwrap(),
+            covers[&10],
             "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/10/abc/library_capsule_2x.jpg?t=5"
         );
-        assert!(parse_cover_address(r#"{"response":{}}"#).is_none());
+        assert!(parse_covers(r#"{"response":{}}"#).is_empty());
+    }
+
+    #[test]
+    fn the_microsoft_stores_answers_are_read() {
+        let search = r#"{"Results":[{"Products":[{"ProductId":"9PMF91N3LZ3M"},{"ProductId":"a&b"}]}]}"#;
+        assert_eq!(parse_store_search(search), ["9PMF91N3LZ3M"]);
+        let product = |kind: &str, purpose: &str, host: &str| {
+            format!(
+                r#"{{"ProductKind":"{kind}","LocalizedProperties":[{{"ProductTitle":"Roblox","Images":[{{"ImagePurpose":"Logo","Uri":"//x"}},{{"ImagePurpose":"{purpose}","Uri":"//{host}/image/apps.1"}}]}}]}}"#
+            )
+        };
+        let host = "store-images.s-microsoft.com";
+        let answer = format!(
+            r#"{{"Products":[{},{},{},{}]}}"#,
+            product("Game", "Poster", host),
+            product("Consumable", "Poster", host),
+            product("Game", "Tile", host),
+            product("Game", "Poster", "elsewhere.example"),
+        );
+        let found = parse_store_products(&answer);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].picture, "https://store-images.s-microsoft.com/image/apps.1?q=90&w=600&h=900");
+        assert!(found[0].appid >= 0x8000_0000);
+    }
+
+    #[test]
+    fn a_store_app_is_known_by_its_name_in_windows() {
+        let family = |id| store_family(id);
+        assert_eq!(
+            family(r"app:shell:appsfolder\microsoft.minecraftuwp_8wekyb3d8bbwe!game"),
+            Some("microsoft.minecraftuwp_8wekyb3d8bbwe")
+        );
+        assert_eq!(family(r"app:shell:appsfolder\com.squirrel.discord.discord"), None);
+        assert_eq!(family(r"app:c:\games\a.lnk"), None);
+        assert_eq!(family("manual:1"), None);
+    }
+
+    /// Asks the real shops, so it is not part of the ordinary run:
+    /// `cargo test --lib the_real_shops -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "talks to the network"]
+    fn the_real_shops_have_covers_for_these() {
+        let games = [
+            (r"app:shell:appsfolder\microsoft.minecraftjavaedition_8wekyb3d8bbwe!game", "Minecraft: Java Edition"),
+            (r"app:shell:appsfolder\microsoft.minecraftuwp_8wekyb3d8bbwe!game", "Minecraft for Windows"),
+            ("manual:cod", "Call of Duty Launcher"),
+            ("manual:roblox", "Roblox Player"),
+        ];
+        std::thread::scope(|scope| {
+            for (id, title) in games {
+                scope.spawn(move || {
+                    let dir = tempfile::tempdir().unwrap();
+                    let started = std::time::Instant::now();
+                    // Twice round, so every result is asked for.
+                    let count = search(id, title).unwrap().len();
+                    for _ in 0..count + 2 {
+                        let said = change(dir.path(), id, title);
+                        println!("{title}: {said:?} at {:.1} s", started.elapsed().as_secs_f32());
+                        assert!(said.is_ok());
+                    }
+                });
+            }
+        });
     }
 
     #[test]
