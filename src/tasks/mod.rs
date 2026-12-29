@@ -453,7 +453,10 @@ pub fn order(
 ) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     fn most<T: PartialOrd>(a: Option<T>, b: Option<T>, turned: bool) -> Ordering {
-        match (a, b) {
+        // What is not a number is not known either. Sorting must never meet
+        // one: it would end Tiddy.
+        let number = |one: &T| one.partial_cmp(one).is_some();
+        match (a.filter(number), b.filter(number)) {
             (Some(a), Some(b)) => {
                 let order = b.partial_cmp(&a).unwrap_or(Ordering::Equal);
                 if turned { order.reverse() } else { order }

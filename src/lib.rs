@@ -43,6 +43,8 @@ pub mod spotifast_window;
 pub mod start;
 pub mod steam;
 pub mod store;
+#[cfg(test)]
+mod stress;
 pub mod taskbar;
 pub mod tasks;
 pub mod tray;
