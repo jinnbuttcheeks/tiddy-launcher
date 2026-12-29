@@ -272,8 +272,8 @@ when the pointer leaves.
 </div>
 
 - **Pin over game** keeps the page in a corner over a borderless game, as a
-  picture that takes no clicks. Its corner, size and opacity are in the
-  menu you get by right-clicking the page's tab.
+  picture that takes no clicks. To change its corner, size or opacity, focus
+  the page's tab and press `Del` (Menu on a controller).
 - **Type in page** gives the page the keyboard. The game gets it back when
   the panel closes; if Windows does not allow that, Tiddy asks for one
   click on the game.
