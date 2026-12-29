@@ -80,6 +80,10 @@ pub struct Settings {
     /// Shortcut that pins the reference over the game or takes the pin
     /// away. Empty is off.
     pub peek_pin_hotkey: String,
+    /// Shortcut that has others hear nothing, and hear again. It is
+    /// registered only while Tiddy sends sound to the virtual microphone.
+    /// Empty is off.
+    pub mute_sent_hotkey: String,
     /// How large the panel grows on the Peek tab.
     #[serde(deserialize_with = "lenient_peek_size")]
     pub peek_size: PeekSize,
@@ -237,6 +241,7 @@ impl Default for Settings {
             peek: false,
             peek_quick_hotkey: "Alt+Q".to_owned(),
             peek_pin_hotkey: "Alt+Shift+Q".to_owned(),
+            mute_sent_hotkey: "Ctrl+Alt+M".to_owned(),
             peek_size: PeekSize::Medium,
         }
     }

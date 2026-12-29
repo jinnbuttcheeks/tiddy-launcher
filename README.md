@@ -246,8 +246,33 @@ Changing the volume of something muted turns it back on.
 
 A change made elsewhere, such as with the volume keys, shows at once.
 Windows tells Tiddy about it, so nothing is checked on a timer, and Tiddy
-listens only while the tab is on screen. It reads names and levels, never
-the sound itself.
+listens only while the tab is on screen. For this page it reads names and
+levels, never the sound itself.
+
+### What others hear
+
+**Others hear**, at the top of the tab, sends your microphone and the apps
+you choose to a virtual microphone, which you then pick as the microphone in
+Discord or a game. Each has its own volume, which does not change what you
+hear.
+
+Windows has no way to make a virtual microphone without a driver, and Tiddy
+installs none. It uses one that is already there: Steam's *Steam Streaming
+Microphone*, or VB-CABLE. Steam's has to be set to the same format as its
+speaker end once; the page says which and opens the right settings.
+
+- Nothing is sent until you turn on **Send**, and no app until you choose it.
+  Turning Send off, or closing Tiddy, forgets which apps were sent.
+- `Ctrl+Alt+M` mutes everything others hear, in any program, while you still
+  hear it. Change it with `mute_sent_hotkey` in `settings.json`. It is
+  registered only while something is sent.
+- The pill turns orange while others can hear an app.
+- Voice chat programs are never sent, so nobody hears themselves. Neither are
+  Steam and the desktop, whose sound includes that of everything they started.
+- An app that closes is no longer sent. A microphone that is unplugged is
+  used again when it is back.
+- An app that is muted or at 0% in Windows has no sound to send.
+- The sound stays on this PC and is never recorded.
 
 ## Music
 
@@ -504,6 +529,7 @@ src/
   peek/        the browser, the pinned page and the saved references
   profiles/    what changes while a game runs, and putting it back
   commands.rs  the quick commands
+  router/      what others hear: the virtual microphone and the mixing
   sound.rs, mixer.rs, music.rs  volumes, outputs and the song that is playing
   trimmer/     the Optimize catalog, its helper and its undo journal
   desktop/     reading and arranging desktop icons

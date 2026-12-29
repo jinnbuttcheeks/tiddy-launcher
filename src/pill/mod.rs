@@ -11,6 +11,7 @@ pub mod hit;
 mod hidden;
 mod item_menu;
 mod music_tab;
+mod others;
 pub mod panel;
 pub mod peek_screen;
 mod quick;
@@ -463,6 +464,8 @@ pub struct PillApp {
     pointer_ignored: bool,
     /// The Sound tab, while it is on screen.
     sound: Option<sound_tab::SoundTab>,
+    /// What others hear: the Sound tab's other page, and the sending.
+    others: others::Others,
     /// The menu of a game or an app, while it is open.
     item_menu: Option<item_menu::ItemMenu>,
     /// The player on this PC, while the pill or the panel is in use.
@@ -680,6 +683,7 @@ impl PillApp {
             peek_forced: None,
             pointer_ignored: false,
             sound: None,
+            others: others::Others::default(),
             item_menu: None,
             music: None,
             made_up_songs: false,
@@ -3745,12 +3749,24 @@ impl PillApp {
         // At rest the sliver is a light bar, so it can be found on a dark
         // screen; it darkens into the pill as it grows. The strip with the
         // readings stays dark, so its small text can be read.
+        // It takes on another colour while others hear an app of this PC.
+        let sending = self.sending_sign();
+        let heard = sending.as_ref().is_some_and(|(_, app)| *app);
+        let resting = if heard {
+            others::SENDING
+        } else {
+            egui::Color32::from_gray(190)
+        };
+        if heard && line.is_some() {
+            let at = Pos2::new(panel_rect.left() + 9.0, panel_rect.center().y);
+            painter.circle_filled(at, 3.0, resting.gamma_multiply(1.0 - progress));
+        }
         match &line {
             None if shown < 1.0 => {
                 painter.rect_filled(
                     panel_rect,
                     corners,
-                    egui::Color32::from_gray(190).gamma_multiply(1.0 - shown),
+                    resting.gamma_multiply(1.0 - shown),
                 );
             }
             Some(line) if shown < 0.5 => {
@@ -3782,7 +3798,8 @@ impl PillApp {
         // readings are beside it, and slides to the panel's top-left corner
         // as it opens. The sliver is too small to hold it.
         // With a song beside it, it makes room by moving to the right.
-        let beside_song = stats_text.is_none() && self.song().is_some();
+        // What is sent to others goes before a song.
+        let beside_song = stats_text.is_none() && (sending.is_some() || self.song().is_some());
         let aside = self
             .springs
             .value(widgets::key("song-clock", 0), f32::from(u8::from(beside_song)), dt);
@@ -3794,7 +3811,11 @@ impl PillApp {
         };
         if beside_song && reading {
             let fade = ((shown - 0.5) * 2.0) * (1.0 - progress * 2.0) * aside;
-            self.draw_pill_song(painter, &theme, pill, pill.right() - 86.0, fade);
+            let right = pill.right() - 86.0;
+            match &sending {
+                Some(sign) => Self::draw_pill_sign(painter, INK, pill, right, sign, fade),
+                None => self.draw_pill_song(painter, &theme, pill, right, fade),
+            }
         }
         let open_spot = Pos2::new(
             panel_rect.right() - crate::ui::theme::size::PAD - 34.0,
@@ -4151,7 +4172,8 @@ impl PillApp {
     /// click|open|settings|quit` (as if the notification area's icon was
     /// clicked or its menu used), `wakes` (how often each recurring source
     /// has run, to `wakes.txt`), `pointer off|on` (whether the real pointer
-    /// counts), `song on|off` (made-up songs) and `quit` (close this copy). A copy run through this hook
+    /// counts), `song on|off` (made-up songs), `cable ready` (act as if the
+    /// virtual microphone were set up; nothing is sent) and `quit` (close this copy). A copy run through this hook
     /// never starts a game or an app, and never carries out Sleep, Restart,
     /// Shut down or Sign out.
     fn run_control(&mut self, ctx: &egui::Context, progress: f32) {
@@ -4236,6 +4258,7 @@ impl PillApp {
                         self.made_up_songs = rest == "on";
                         ctx.request_repaint();
                     }
+                    "cable" => self.others.pretend_ready(),
                     "text" => self.control_events.push(egui::Event::Text(rest.to_owned())),
                     // `mouse move|down|up|right <x> <y>`, in points within the window: a
                     // pointer of the test's own. The real one is not moved.
@@ -4553,7 +4576,8 @@ impl PillApp {
             window.is_some_and(Win::is_visible),
         );
         let state = format!(
-            "{state}pointer_events={}\nsprings_moving={}\nwoke={}\n{}{}",
+            "{state}sending={:?}\npointer_events={}\nsprings_moving={}\nwoke={}\n{}{}",
+            self.sending_sign(),
             self.pointer_events,
             self.springs.moving(),
             woke.join(" | "),
@@ -4739,6 +4763,7 @@ impl eframe::App for PillApp {
         self.take_tray_commands(&ctx, now);
         self.handle_input(&ctx, window, now);
         self.follow_sound(&ctx, now);
+        self.follow_others(&ctx, now);
         self.follow_song(&ctx, now);
         self.follow_admin(now);
         self.place_window(&ctx);

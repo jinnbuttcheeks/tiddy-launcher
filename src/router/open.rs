@@ -9,7 +9,7 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, ActivateAudioInterfaceAsync, DEVICE_STATE_ACTIVE,
     EDataFlow, IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
-    IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
+    IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -272,6 +272,20 @@ pub fn ends(flow: EDataFlow) -> Result<Vec<End>> {
         fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
         pid: 14,
     };
+    /// The format chosen for the device in Windows' settings.
+    const FORMAT: PROPERTYKEY = PROPERTYKEY {
+        fmtid: windows::core::GUID::from_u128(0xf19f064d_082c_4e27_bc73_6882a1bb8e4c),
+        pid: 0,
+    };
+    const BLOB: u16 = 65;
+    /// A `PROPVARIANT` that holds a block of memory.
+    #[repr(C)]
+    struct Blob {
+        kind: u16,
+        reserved: [u16; 3],
+        size: u32,
+        start: *const u8,
+    }
     let mut found = Vec::new();
     // SAFETY: calls on live interfaces; what Windows made for the caller is
     // copied and then freed once.
@@ -289,16 +303,20 @@ pub fn ends(flow: EDataFlow) -> Result<Vec<End>> {
                     .OpenPropertyStore(STGM_READ)?
                     .GetValue(&NAME)?
                     .to_string();
-                let format = device
-                    .Activate::<IAudioClient>(CLSCTX_ALL, None)?
-                    .GetMixFormat()?;
-                let (rate, channels) = ((*format).nSamplesPerSec, (*format).nChannels);
-                CoTaskMemFree(Some(format.cast()));
+                let format = device.OpenPropertyStore(STGM_READ)?.GetValue(&FORMAT)?;
+                let format = &*std::ptr::from_ref(&format).cast::<Blob>();
+                if format.kind != BLOB || (format.size as usize) < size_of::<WAVEFORMATEX>() {
+                    return Err(windows::Win32::Foundation::E_UNEXPECTED.into());
+                }
+                let format = format.start.cast::<WAVEFORMATEX>().read_unaligned();
+                let (rate, channels) = (format.nSamplesPerSec, format.nChannels);
+                let bits = format.wBitsPerSample;
                 Result::Ok(End {
                     id: copy,
                     name,
                     rate,
                     channels,
+                    bits,
                 })
             };
             found.extend(one().ok());
@@ -307,13 +325,24 @@ pub fn ends(flow: EDataFlow) -> Result<Vec<End>> {
     Ok(found)
 }
 
-/// The process of `program`, a file name in lower case, that started the
-/// others of that name: an app may play its sound from any of them.
-pub fn first_process(program: &str) -> Option<u32> {
-    let mut found: Vec<(u32, u32)> = Vec::new();
+/// A running program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Process {
+    pub id: u32,
+    pub parent: u32,
+    /// Its file name, in lower case.
+    pub program: String,
+}
+
+/// Everything that is running.
+pub fn processes() -> Vec<Process> {
+    let mut found = Vec::new();
     // SAFETY: the entry is a local with its size set; the handle is closed.
     unsafe {
-        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let all = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            Ok(all) => all,
+            Err(_) => return found,
+        };
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
@@ -325,23 +354,61 @@ pub fn first_process(program: &str) -> Option<u32> {
                 .iter()
                 .position(|c| *c == 0)
                 .unwrap_or(entry.szExeFile.len());
-            if String::from_utf16_lossy(&entry.szExeFile[..length]).to_lowercase() == program {
-                found.push((entry.th32ProcessID, entry.th32ParentProcessID));
-            }
+            found.push(Process {
+                id: entry.th32ProcessID,
+                parent: entry.th32ParentProcessID,
+                program: String::from_utf16_lossy(&entry.szExeFile[..length]).to_lowercase(),
+            });
             more = Process32NextW(all, &mut entry).is_ok();
         }
         let _ = CloseHandle(all);
     }
-    root(&found)
+    found
 }
 
-/// The first process whose parent is not among them.
-fn root(found: &[(u32, u32)]) -> Option<u32> {
-    let known = |id: u32| found.iter().any(|(process, _)| *process == id);
-    found
-        .iter()
-        .find(|(_, parent)| !known(*parent))
-        .map(|(process, _)| *process)
+/// The process of `program`, a file name in lower case, that started the
+/// others of that name: an app may play its sound from any of them.
+pub fn first_process(all: &[Process], program: &str) -> Option<u32> {
+    let known = |id: u32| all.iter().any(|one| one.id == id && one.program == program);
+    all.iter()
+        .find(|one| one.program == program && !known(one.parent))
+        .map(|one| one.id)
+}
+
+/// The programs of `process` and of everything it started, whose sound
+/// [`process`] would take along.
+pub fn family(all: &[Process], process: u32) -> Vec<&str> {
+    let mut ids = vec![process];
+    let mut at = 0;
+    while let Some(parent) = ids.get(at).copied() {
+        for one in all {
+            if one.parent == parent && !ids.contains(&one.id) {
+                ids.push(one.id);
+            }
+        }
+        at += 1;
+    }
+    all.iter()
+        .filter(|one| ids.contains(&one.id))
+        .map(|one| one.program.as_str())
+        .collect()
+}
+
+/// The microphone Windows gives to programs that do not choose one.
+pub fn default_microphone() -> Option<String> {
+    // SAFETY: calls on live interfaces; the text is copied and then freed.
+    unsafe {
+        let devices: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let id = devices
+            .GetDefaultAudioEndpoint(eCapture, eConsole)
+            .ok()?
+            .GetId()
+            .ok()?;
+        let copy = String::from_utf16_lossy(id.as_wide());
+        CoTaskMemFree(Some(id.as_ptr().cast()));
+        Some(copy)
+    }
 }
 
 #[cfg(test)]
@@ -350,7 +417,35 @@ mod tests {
 
     #[test]
     fn an_app_of_many_processes_is_found_by_the_one_that_started_them() {
-        assert_eq!(root(&[(30, 20), (20, 5), (40, 20)]), Some(20));
-        assert_eq!(root(&[]), None);
+        let all = [
+            one(30, 20, "app.exe"),
+            one(20, 5, "app.exe"),
+            one(5, 1, "shell.exe"),
+        ];
+        assert_eq!(first_process(&all, "app.exe"), Some(20));
+        assert_eq!(first_process(&all, "other.exe"), None);
+    }
+
+    #[test]
+    fn a_family_holds_everything_a_process_started_and_nothing_else() {
+        let all = [
+            one(1, 9, "shell.exe"),
+            one(2, 1, "launcher.exe"),
+            one(3, 2, "discord.exe"),
+            one(4, 1, "music.exe"),
+            // Windows uses numbers again, which can close a ring.
+            one(9, 3, "old.exe"),
+        ];
+        assert_eq!(family(&all, 4), ["music.exe"]);
+        assert!(family(&all, 2).contains(&"discord.exe"));
+        assert!(family(&all, 1).contains(&"discord.exe"));
+    }
+
+    fn one(id: u32, parent: u32, program: &str) -> Process {
+        Process {
+            id,
+            parent,
+            program: program.to_owned(),
+        }
     }
 }

@@ -17,26 +17,26 @@ use crate::ui::theme::{radius, type_size};
 use crate::ui::widgets::{self as w, Weight};
 
 /// The width of the list of outputs, and the space beside it.
-const OUTPUTS_WIDTH: f32 = 300.0;
-const GAP: f32 = 20.0;
+pub(super) const OUTPUTS_WIDTH: f32 = 300.0;
+pub(super) const GAP: f32 = 20.0;
 /// The height of a row, and from one to the next.
-const ROW: f32 = 50.0;
-const ROW_STEP: f32 = 56.0;
+pub(super) const ROW: f32 = 50.0;
+pub(super) const ROW_STEP: f32 = 56.0;
 /// Where the rows begin, below the tab's name and the lists' labels.
-const TOP: f32 = 58.0;
+pub(super) const TOP: f32 = 58.0;
 /// The most rows a list shows at once; a longer one scrolls.
-const ROOM: usize = 7;
+pub(super) const ROOM: usize = 7;
 /// Set apart from the rest: the microphone is not something heard.
 const MICROPHONE_GAP: f32 = 12.0;
 /// The slider within a row: where it begins, and what it leaves free at
 /// the end for the percentage and the speaker.
-const TRACK_LEFT: f32 = 134.0;
-const TRACK_RIGHT: f32 = 112.0;
+pub(super) const TRACK_LEFT: f32 = 134.0;
+pub(super) const TRACK_RIGHT: f32 = 112.0;
 /// One press of an arrow, in percent.
 const STEP: u8 = 5;
 /// How long a volume shows as it was set, before what Windows says counts
 /// again, in seconds. Until then an older answer would pull it back.
-const HOLD: f64 = 0.4;
+pub(super) const HOLD: f64 = 0.4;
 
 /// What the focus can be on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,13 +44,15 @@ enum Spot {
     /// An output, by its identifier.
     Output(String),
     Line(Line),
+    /// The names of the tab's two pages.
+    Page,
 }
 
 /// The tab while it is on screen.
 pub(super) struct SoundTab {
     mixer: Mixer,
     /// How Windows last said it is. `None` until it has been read.
-    mix: Option<Mix>,
+    pub(super) mix: Option<Mix>,
     /// The outputs in the order they were first shown, so that choosing one
     /// does not move it from under the pointer.
     order: Vec<String>,
@@ -66,6 +68,10 @@ pub(super) struct SoundTab {
 }
 
 impl SoundTab {
+    pub(super) fn focus_page(&mut self) {
+        self.focus = Spot::Page;
+    }
+
     fn outputs(&self) -> impl Iterator<Item = &crate::profiles::Output> {
         let outputs = self.mix.as_ref().map_or(&[][..], |mix| &mix.outputs);
         self.order
@@ -123,6 +129,7 @@ impl SoundTab {
         let there = match &self.focus {
             Spot::Output(id) => self.outputs().any(|output| output.id == *id),
             Spot::Line(line) => self.lines().any(|known| known == line),
+            Spot::Page => true,
         };
         if !there {
             let first = self.lines().next().cloned().map(Spot::Line);
@@ -140,7 +147,8 @@ impl SoundTab {
         }
     }
 
-    /// Moves the focus `step` rows within its list.
+    /// Moves the focus `step` rows within its list. Above the first are the
+    /// names of the pages.
     fn walk(&mut self, step: isize) {
         let place =
             |at: usize, len: usize| at.saturating_add_signed(step).min(len.saturating_sub(1));
@@ -148,6 +156,9 @@ impl SoundTab {
             Spot::Output(id) => {
                 let ids: Vec<String> = self.outputs().map(|output| output.id.clone()).collect();
                 let at = ids.iter().position(|known| known == id).unwrap_or(0);
+                if at == 0 && step < 0 {
+                    return self.focus = Spot::Page;
+                }
                 if let Some(id) = ids.get(place(at, ids.len())) {
                     self.focus = Spot::Output(id.clone());
                 }
@@ -155,10 +166,15 @@ impl SoundTab {
             Spot::Line(line) => {
                 let lines: Vec<Line> = self.lines().cloned().collect();
                 let at = lines.iter().position(|known| known == line).unwrap_or(0);
+                if at == 0 && step < 0 {
+                    return self.focus = Spot::Page;
+                }
                 if let Some(line) = lines.get(place(at, lines.len())) {
                     self.focus = Spot::Line(line.clone());
                 }
             }
+            Spot::Page if step > 0 => self.cross(),
+            Spot::Page => {}
         }
     }
 
@@ -166,7 +182,7 @@ impl SoundTab {
     /// in use.
     fn cross(&mut self) {
         let to = match self.focus {
-            Spot::Output(_) => self.lines().next().cloned().map(Spot::Line),
+            Spot::Output(_) | Spot::Page => self.lines().next().cloned().map(Spot::Line),
             Spot::Line(_) => {
                 let used = self
                     .mix
@@ -189,7 +205,7 @@ impl SoundTab {
 }
 
 /// The percentage one press up or down leads to: the next multiple of five.
-fn stepped(percent: u8, up: bool) -> u8 {
+pub(super) fn stepped(percent: u8, up: bool) -> u8 {
     if up {
         ((percent / STEP + 1) * STEP).min(100)
     } else {
@@ -198,7 +214,7 @@ fn stepped(percent: u8, up: bool) -> u8 {
 }
 
 /// The percentage at `x` on a slider.
-fn percent_at(track: Rect, x: f32) -> u8 {
+pub(super) fn percent_at(track: Rect, x: f32) -> u8 {
     ((x - track.left()) / track.width() * 100.0)
         .round()
         .clamp(0.0, 100.0) as u8
@@ -206,7 +222,7 @@ fn percent_at(track: Rect, x: f32) -> u8 {
 
 /// The first row to show so that `focus` is among the `ROOM` shown, moving
 /// no further than needed.
-fn first_shown(first: usize, focus: Option<usize>, len: usize) -> usize {
+pub(super) fn first_shown(first: usize, focus: Option<usize>, len: usize) -> usize {
     let first = match focus {
         Some(focus) => first.min(focus).max((focus + 1).saturating_sub(ROOM)),
         None => first,
@@ -217,7 +233,7 @@ fn first_shown(first: usize, focus: Option<usize>, len: usize) -> usize {
 /// An output's name in two parts: what it is called, and what tells it
 /// apart. Windows writes "Speakers (Yeti Classic)" for sound hardware, and
 /// "2 - ASUS VG249 (AMD Audio Device)" for a display.
-fn name_parts(name: &str) -> (&str, &str) {
+pub(super) fn name_parts(name: &str) -> (&str, &str) {
     /// Without a number put before it, as in "2 - " or "2- ".
     fn plain(text: &str) -> &str {
         let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -302,6 +318,7 @@ impl PillApp {
         self.sound
             .as_ref()
             .is_some_and(|tab| tab.dragging.is_some())
+            || self.others.is_dragging()
     }
 
     /// One step or action on the tab.
@@ -309,10 +326,14 @@ impl PillApp {
         if nav == Nav::Back {
             return self.close(true);
         }
+        if self.others.showing {
+            return self.others_act(nav, now);
+        }
         let Some(tab) = self.sound.as_mut().filter(|tab| tab.mix.is_some()) else {
             return;
         };
         match (nav, tab.focus.clone()) {
+            (Nav::Left | Nav::Right | Nav::Accept, Spot::Page) => self.show_others(true),
             (Nav::Up, _) => tab.walk(-1),
             (Nav::Down, _) => tab.walk(1),
             (Nav::Search, _) | (Nav::Right, Spot::Output(_)) => tab.cross(),
@@ -345,6 +366,9 @@ impl PillApp {
 
     /// M: the focused volume off or on.
     pub(super) fn sound_mute(&mut self, now: f64) {
+        if self.others.showing {
+            return self.others_mute(now);
+        }
         if self
             .sound
             .as_ref()
@@ -363,6 +387,20 @@ impl PillApp {
         clicked: bool,
         now: f64,
     ) {
+        if self.sound.is_none() {
+            return;
+        }
+        if let Some(showing) = Self::sound_page_at(target)
+            && !self.dragging_volume()
+        {
+            if clicked {
+                self.show_others(showing);
+            }
+            return;
+        }
+        if self.others.showing {
+            return self.others_pointer(ctx, target, touched, clicked, now);
+        }
         let Some(tab) = &mut self.sound else { return };
         // Not only within the window: a slider follows the pointer past it.
         let (pos, pressed, down) = ctx.input(|i| {
@@ -416,7 +454,7 @@ impl PillApp {
         let Some(spot) = spot else { return };
         let act = clicked
             && match &spot {
-                Spot::Output(_) => true,
+                Spot::Output(_) | Spot::Page => true,
                 Spot::Line(line) => tab
                     .speakers
                     .iter()
@@ -430,6 +468,9 @@ impl PillApp {
 
     /// The keys that work on the tab, for the footer.
     pub(super) fn sound_hints(&self) -> Vec<(&'static str, &'static str, &'static str)> {
+        if self.others.showing {
+            return self.others_hints();
+        }
         let close = ("B", "Esc", "Close");
         match self.sound.as_ref().map(|tab| &tab.focus) {
             Some(Spot::Output(_)) => {
@@ -445,15 +486,20 @@ impl PillApp {
                 ("Y", "F5", "Outputs"),
                 close,
             ],
+            Some(Spot::Page) => vec![("A", "Enter", "Others hear"), close],
             None => vec![close],
         }
     }
 
     /// What has the focus, for the control hook's report.
     pub(super) fn sound_focused_name(&self) -> Option<String> {
+        if self.others.showing {
+            return self.others_focused_name();
+        }
         let tab = self.sound.as_ref()?;
         let mix = tab.mix.as_ref()?;
         Some(match &tab.focus {
+            Spot::Page => "You hear".to_owned(),
             Spot::Output(id) => {
                 let name = mix
                     .outputs
@@ -490,6 +536,11 @@ impl PillApp {
             w::font(type_size::TITLE, Weight::Semibold),
             frame.c(theme.ink),
         );
+        let on_name = self.sound.as_ref().is_some_and(|tab| tab.focus == Spot::Page);
+        self.draw_sound_pages(frame, on_name);
+        if self.others.showing {
+            return self.draw_others(frame, now);
+        }
         let Some(tab) = &mut self.sound else { return };
         tab.tracks.clear();
         tab.speakers.clear();
@@ -499,6 +550,7 @@ impl PillApp {
         let outputs: Vec<_> = tab.outputs().cloned().collect();
         let place = |spot: &Spot| match spot {
             Spot::Output(id) => (outputs.iter().position(|output| output.id == *id), None),
+            Spot::Page => (None, None),
             Spot::Line(line) => (None, mix.lines.iter().position(|(known, _)| known == line)),
         };
         let (at_output, at_line) = place(&tab.focus);

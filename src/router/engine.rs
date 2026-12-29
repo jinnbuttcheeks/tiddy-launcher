@@ -48,6 +48,8 @@ struct Knobs {
     muted: AtomicBool,
     /// The loudest it was since last asked, as it goes into the mix.
     peak: Shared,
+    /// The device behind it is gone.
+    gone: AtomicBool,
 }
 
 #[derive(Default)]
@@ -87,6 +89,22 @@ pub struct Health {
     /// Gaps because a source had nothing, and sound thrown away to catch up.
     pub dry: u32,
     pub skipped: u32,
+}
+
+/// Turns the whole mix silent, from any thread and without waiting.
+#[derive(Clone, Default)]
+pub struct MuteAll(Arc<Common>);
+
+impl MuteAll {
+    pub fn set(&self, muted: bool) {
+        self.0.muted.store(muted, Relaxed);
+    }
+    pub fn flip(&self) {
+        self.0.muted.fetch_xor(true, Relaxed);
+    }
+    pub fn is_on(&self) -> bool {
+        self.0.muted.load(Relaxed)
+    }
 }
 
 /// A mix being sent. Letting it go ends the thread and closes every device.
@@ -176,9 +194,15 @@ impl Router {
         }
     }
 
-    /// Sends nothing at all, or everything again. What is heard here stays.
-    pub fn mute_all(&self, muted: bool) {
-        self.common.muted.store(muted, Relaxed);
+    /// The switch that has others hear nothing. What is heard here stays.
+    pub fn mute_all(&self) -> MuteAll {
+        MuteAll(self.common.clone())
+    }
+
+    /// Whether the device behind a source went away, such as a microphone
+    /// that was pulled out.
+    pub fn is_gone(&self, id: u32) -> bool {
+        self.knobs(id).is_none_or(|knobs| knobs.gone.load(Relaxed))
     }
 
     /// The loudest a source, or with `None` the mix, was since last asked.
@@ -292,7 +316,12 @@ fn take(source: &mut Source) {
     // SAFETY: calls on a live interface; the buffer is read only between
     // getting and releasing it, and has the format asked for.
     unsafe {
-        while capture.GetNextPacketSize().is_ok_and(|size| size > 0) {
+        loop {
+            match capture.GetNextPacketSize() {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(_) => return source.knobs.gone.store(true, Relaxed),
+            }
             let (mut start, mut count, mut flags) = (std::ptr::null_mut(), 0, 0);
             if capture
                 .GetBuffer(&mut start, &mut count, &mut flags, None, None)
@@ -407,7 +436,7 @@ mod tests {
         println!("mix peak {:.4}", router.peak(None));
         assert!(!router.is_lost());
         // Nothing is sent from here on, though the sources go on.
-        router.mute_all(true);
+        router.mute_all().set(true);
         std::thread::sleep(Duration::from_millis(300));
         router.peak(None);
         std::thread::sleep(Duration::from_millis(300));

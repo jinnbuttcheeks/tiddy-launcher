@@ -7,6 +7,17 @@ pub struct End {
     pub name: String,
     pub rate: u32,
     pub channels: u16,
+    pub bits: u16,
+}
+
+impl End {
+    /// Its format in the words of Windows' own settings.
+    pub fn format(&self) -> String {
+        format!(
+            "{} channel, {} bit, {} Hz",
+            self.channels, self.bits, self.rate
+        )
+    }
 }
 
 /// A virtual cable: what is played into one end comes out of the other,
@@ -62,9 +73,7 @@ impl Cable {
     /// on as they are, so ends that are set differently change the speed
     /// and lose sound. VB-CABLE converts.
     pub fn is_ready(&self) -> bool {
-        device(&self.input.name) != KNOWN[1]
-            || (self.input.rate, self.input.channels)
-                == (self.microphone.rate, self.microphone.channels)
+        device(&self.input.name) != KNOWN[1] || self.input.format() == self.microphone.format()
     }
 }
 
@@ -78,6 +87,7 @@ mod tests {
             name: name.to_owned(),
             rate,
             channels,
+            bits: 32,
         }
     }
 
@@ -95,7 +105,11 @@ mod tests {
         assert_eq!(found[0].input, outputs[1]);
         assert!(!found[0].is_ready());
         microphones[1] = end("Microphone (Steam Streaming Microphone)", 48_000, 2);
-        assert!(find(&outputs, &microphones)[0].is_ready());
+        let cable = &mut find(&outputs, &microphones)[0];
+        assert!(cable.is_ready());
+        assert_eq!(cable.input.format(), "2 channel, 32 bit, 48000 Hz");
+        cable.microphone.bits = 16;
+        assert!(!cable.is_ready());
     }
 
     #[test]
