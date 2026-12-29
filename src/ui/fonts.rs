@@ -87,7 +87,8 @@ impl FontProvider for Fallback {
 /// up to 20 MB each, of which a few characters are used. Stays mapped as long
 /// as Tiddy runs, once for each file.
 fn mapped(folder: &Path, file: &'static str) -> Option<&'static [u8]> {
-    static MAPPED: Mutex<Option<HashMap<&'static str, Option<&'static [u8]>>>> = Mutex::new(None);
+    type Files = HashMap<&'static str, Option<&'static [u8]>>;
+    static MAPPED: Mutex<Option<Files>> = Mutex::new(None);
     let mut mapped = MAPPED.lock().ok()?;
     *mapped
         .get_or_insert_default()

@@ -268,8 +268,10 @@ fn a_thousand_damaged_files_are_survived() {
     let settings = crate::settings::Settings::default();
     crate::store::save(dir.path(), "settings.json", &settings).unwrap();
     let good = std::fs::read(dir.path().join("settings.json")).unwrap();
-    let mut usage = crate::usage::Usage::default();
-    usage.pins = (0..300).map(|number| format!("app{number}")).collect();
+    let usage = crate::usage::Usage {
+        pins: (0..300).map(|number| format!("app{number}")).collect(),
+        ..Default::default()
+    };
     crate::store::save(dir.path(), "usage.json", &usage).unwrap();
     let list = std::fs::read(dir.path().join("usage.json")).unwrap();
     for _ in 0..1_000 {

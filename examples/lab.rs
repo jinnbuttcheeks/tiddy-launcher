@@ -288,7 +288,7 @@ fn drawing_lines(lab: &mut Lab) {
     let nobody = HashSet::new();
     for count in [10, 1000, 5000] {
         let ctx = egui::Context::default();
-        ctx.set_fonts(tiddy::ui::fonts::definitions());
+        tiddy::ui::fonts::install(&ctx);
         let games: Vec<Game> = (0..count).map(|index| game(index, None)).collect();
         let apps: Vec<App> = (0..count).map(app).collect();
         let (mut images, mut springs, mut hits) =
