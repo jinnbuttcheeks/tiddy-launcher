@@ -10,6 +10,7 @@ pub mod ghost;
 pub mod hit;
 mod hidden;
 mod item_menu;
+mod music_tab;
 pub mod panel;
 pub mod peek_screen;
 mod quick;
@@ -276,6 +277,7 @@ fn tray_tip(test_copy: bool) -> &'static str {
 fn quit() -> ! {
     crate::profiles::keeper::on_exit();
     crate::peek::on_exit();
+    crate::spotifast_window::on_exit();
     fullscreen::on_exit();
     crate::tray::remove();
     taskbar::restore_on_exit();
@@ -530,6 +532,7 @@ pub struct PillApp {
     optimize_news: Option<Receiver<OptimizeNews>>,
     /// Tiddy Peek's screen, and its thread while Peek is on.
     peek: peek_screen::PeekUi,
+    music_tab: music_tab::MusicTab,
     /// What the owner wants changed while each game runs, and the notes
     /// kept for it.
     profiles: crate::profiles::Profiles,
@@ -559,6 +562,8 @@ impl PillApp {
         crate::peek::close_old_window(&data_dir);
         // The sound a game's profile changed before a crash is put back.
         crate::profiles::keeper::start(&data_dir);
+        // So is Spotifast's window, if it was in the panel.
+        crate::spotifast_window::restore_after_crash(&data_dir);
 
         let (toggle_tx, toggles) = channel();
         let win = Win::new(cc).map(|win| win.with_home_requests(toggle_tx));
@@ -706,6 +711,7 @@ impl PillApp {
             optimize: OptimizeState::default(),
             optimize_news: None,
             peek: peek_screen::PeekUi::default(),
+            music_tab: music_tab::MusicTab::default(),
             setup: None,
             time: 0.0,
             control_events: Vec::new(),
@@ -906,6 +912,7 @@ impl PillApp {
             self.content.all_apps.iter().map(|app| app.name.as_str()),
         );
         self.update_results();
+        self.look_for_music();
         self.peek.games_changed(&self.content.all_games);
         crate::profiles::keeper::update(&self.data_dir, &self.profiles, &self.content.all_games);
         self.refresh_admin_marks();
@@ -1007,10 +1014,16 @@ impl PillApp {
         }
     }
 
-    /// The open panel's size in points: larger on the Peek tab, as the owner
-    /// chose and as the display allows, and the ordinary size elsewhere.
+    /// The open panel's size in points: larger on the Peek and Music tabs, as
+    /// the owner chose and as the display allows, and the ordinary size
+    /// elsewhere.
     fn panel_size(&self, form: crate::ui::theme::Form) -> Vec2 {
-        if self.browse.screen != Screen::Peek || !self.peek.running() {
+        let large = match self.browse.screen {
+            Screen::Peek => self.peek.running(),
+            Screen::Music => self.browse.music,
+            _ => false,
+        };
+        if !large {
             return geometry::PANEL;
         }
         let display = match self.monitor {
@@ -1110,9 +1123,16 @@ impl PillApp {
         self.shell.open();
         self.had_focus = false;
         // Start on Home with an empty search, and with fresh contents; or
-        // on the Peek tab again, if that was where the panel was left.
+        // on the Peek or Music tab again, if the panel was left there.
         let back_to_peek = self.browse.screen == Screen::Peek && self.peek.running();
-        self.browse.go(if back_to_peek { Screen::Peek } else { Screen::Home });
+        let back_to_music = self.browse.screen == Screen::Music && self.browse.music;
+        self.browse.go(if back_to_peek {
+            Screen::Peek
+        } else if back_to_music {
+            Screen::Music
+        } else {
+            Screen::Home
+        });
         self.query.clear();
         self.update_results();
         self.load_if_changed(ctx);
@@ -1140,6 +1160,9 @@ impl PillApp {
                 self.leave_setup(self.time);
             }
         }
+        if back_to_music {
+            self.enter_music(ctx, false);
+        }
         if back_to_peek {
             let front = self.win.as_ref().map_or(0, Win::previous_foreground);
             self.peek.refresh(front, &self.content.all_games, &self.profiles);
@@ -1162,7 +1185,7 @@ impl PillApp {
         Some(crate::peek::window::Rect::new(x + left, y + top, x + right, y + bottom))
     }
 
-    /// Puts Peek's page away, if it is shown, before the panel closes or
+    /// Puts Peek's page or Spotifast's window away, if one is shown, before the panel closes or
     /// leaves the Peek tab: the hole in the window is closed first, so the
     /// page is never seen through the panel, and the keyboard goes back to
     /// the window that had it if the page had taken it.
@@ -1174,9 +1197,10 @@ impl PillApp {
         }
         let return_to = self.win.as_ref().map_or(0, Win::previous_foreground);
         self.peek.park(return_to);
+        self.music_tab.park(return_to);
     }
 
-    /// Cuts the window to `shape`, less `hole` for Peek's page, both in
+    /// Cuts the window to `shape`, less `hole` for the page, both in
     /// pixels within the window, unless it is already cut so. Every frame
     /// `draw` draws ends in exactly one call, whatever it shows.
     fn cut_window(&mut self, shape: (i32, i32, i32, i32), hole: Option<(i32, i32, i32, i32)>) {
@@ -2090,10 +2114,17 @@ impl PillApp {
                     },
                 ));
             }
+        }
+        if self.settings.peek || self.browse.music {
             rows.push((
                 DesktopAction::PeekSize,
                 DesktopRow {
-                    title: "   Peek panel size".into(),
+                    title: match (self.settings.peek, self.browse.music) {
+                        (true, true) => "   Peek and Music panel size",
+                        (true, false) => "   Peek panel size",
+                        _ => "Music panel size",
+                    }
+                    .into(),
                     on: None,
                     value: Some(self.settings.peek_size.title().into()),
                     disabled: false,
@@ -2713,6 +2744,11 @@ impl PillApp {
                 let after = self.peek.act(nav, &self.data_dir);
                 self.peek_after(after, now);
             }
+            Screen::Music => match nav {
+                Nav::Accept => self.music_accept(),
+                Nav::Back => self.close(true),
+                _ => {}
+            },
             Screen::Desktop | Screen::Settings => {
                 let rows = self.list_rows();
                 let at = self.desktop_focus_index();
@@ -2783,8 +2819,11 @@ impl PillApp {
             let front = self.win.as_ref().map_or(0, Win::previous_foreground);
             self.peek.refresh(front, &self.content.all_games, &self.profiles);
         }
-        if screen != Screen::Peek {
+        if screen != self.browse.screen {
             self.put_page_away();
+            if screen == Screen::Music {
+                self.enter_music(ctx, true);
+            }
         }
         self.leave_setup(self.time);
         self.close_item_menu();
@@ -2848,7 +2887,7 @@ impl PillApp {
         let pointer_on = peek_screen::pointer_on_panel(
             ctx.input(|i| i.pointer.hover_pos().is_some()),
             self.hole.is_some(),
-            self.peek.pointer_on_page(),
+            self.peek.pointer_on_page() || self.music_tab.pointer_on_page(),
         );
         if !self.shell.accepts_input() {
             // Closed: the pill grows under the pointer, and the panel opens
@@ -2928,7 +2967,10 @@ impl PillApp {
         if self.shell.wants_open() {
             if ctx.input(|i| i.focused) {
                 self.had_focus = true;
-            } else if self.had_focus && !self.peek.keeps_panel_open() {
+            } else if self.had_focus
+                && !self.peek.keeps_panel_open()
+                && !self.music_tab.keeps_panel_open()
+            {
                 self.close(false);
                 self.closed_by_focus_at = Some(now);
             }
@@ -3243,7 +3285,7 @@ impl PillApp {
         }
         if target == Some(Target::SongPlayer) && self.pin_drag.is_none() && !self.dragging_volume() {
             if clicked {
-                self.ask_spotifast(crate::spotifast::Order::Show, ctx, now);
+                self.go(Screen::Music, ctx);
             }
             return;
         }
@@ -3312,7 +3354,7 @@ impl PillApp {
                 Screen::Apps => self.browse.apps.focus = index,
                 Screen::Optimize => self.optimize.focus_on(index),
                 Screen::Peek => self.peek.focus_on(index),
-                Screen::Sound => {}
+                Screen::Sound | Screen::Music => {}
                 Screen::Desktop | Screen::Settings => {
                     if let Some((action, _)) = self.list_rows().get(index) {
                         self.set_list_focus(*action);
@@ -3568,6 +3610,7 @@ impl PillApp {
                 .map(|(on_pad, on_keys, does)| key(on_pad, on_keys, does))
                 .collect(),
             Screen::Desktop => vec![key("A", "Enter", "Choose"), close],
+            Screen::Music => vec![key("A", "Enter", "Type in Spotifast"), close],
             Screen::Sound => self
                 .sound_hints()
                 .into_iter()
@@ -3883,20 +3926,33 @@ impl PillApp {
                 &mut self.hits,
             ),
             Screen::Sound => self.draw_sound(&frame, now),
-            Screen::Peek => {}
+            Screen::Peek | Screen::Music => {}
         }
         let (note, is_message) = self.note(now);
         // The Peek tab: its page shows only once the panel and the tab have
         // settled, and never under the Power menu; it is put away the moment
         // the panel starts to close.
+        let settled = progress >= 0.999
+            && tab_fade >= 0.99
+            && self.shell.phase() == Phase::Open
+            && !self.browse.power_open()
+            && !self.win.as_ref().is_some_and(Win::is_hidden);
         let mut hole = None;
+        // The Music tab holds Spotifast's window in the same way.
+        if self.browse.screen == Screen::Music {
+            let page = geometry::music_page(card, form.panel_radius);
+            let view = crate::peek::dock::View {
+                settled,
+                page: self.page_on_desktop(window, page, scale),
+                ..Default::default()
+            };
+            let message = is_message.then_some(note.as_str());
+            if self.draw_music(&frame, card, page, view, message) {
+                hole = Some(geometry::to_pixels(page, window, scale));
+            }
+        }
         if self.browse.screen == Screen::Peek {
             let page = geometry::peek_page(card, form.panel_radius);
-            let settled = progress >= 0.999
-                && tab_fade >= 0.99
-                && self.shell.phase() == Phase::Open
-                && !self.browse.power_open()
-                && !self.win.as_ref().is_some_and(Win::is_hidden);
             let status = self.peek.status();
             let view = crate::peek::dock::View {
                 settled,
@@ -3933,9 +3989,7 @@ impl PillApp {
             card,
             &theme,
             alpha,
-            self.browse.screen,
-            self.browse.power_open(),
-            self.browse.peek,
+            &self.browse,
             &mut self.hits,
         );
         // The footer runs under the screen's own area: beside the rail, and
@@ -3960,9 +4014,9 @@ impl PillApp {
             }
             _ => None,
         };
-        // On the Peek tab the page takes the footer's place, and messages
-        // show in its strip of references.
-        if self.browse.screen != Screen::Peek {
+        // On the Peek and Music tabs the page takes the footer's place, and
+        // messages show above it.
+        if !matches!(self.browse.screen, Screen::Peek | Screen::Music) {
             panel::footer(
                 ui.painter(),
                 strip,
@@ -4046,6 +4100,7 @@ impl PillApp {
                 })
             }
             Screen::Sound => self.sound_focused_name(),
+            Screen::Music => None,
             Screen::Peek => Some(format!("{:?}", self.peek.focused())),
             Screen::Desktop | Screen::Settings => {
                 self.list_rows()
@@ -4489,11 +4544,12 @@ impl PillApp {
             window.is_some_and(Win::is_visible),
         );
         let state = format!(
-            "{state}pointer_events={}\nsprings_moving={}\nwoke={}\n{}",
+            "{state}pointer_events={}\nsprings_moving={}\nwoke={}\n{}{}",
             self.pointer_events,
             self.springs.moving(),
             woke.join(" | "),
-            self.peek.report()
+            self.peek.report(),
+            self.music_tab.report()
         );
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("state.txt"), state);
@@ -4595,6 +4651,7 @@ impl eframe::App for PillApp {
     fn on_exit(&mut self) {
         crate::profiles::keeper::on_exit();
         crate::peek::on_exit();
+        crate::spotifast_window::on_exit();
         fullscreen::on_exit();
         crate::tray::remove();
         taskbar::restore_on_exit();

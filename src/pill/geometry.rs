@@ -108,6 +108,14 @@ pub fn peek_page(card: Rect, radius: f32) -> Rect {
     )
 }
 
+/// Where Spotifast's window goes inside the open `card`: as [`peek_page`],
+/// but from the header down.
+pub fn music_page(card: Rect, radius: f32) -> Rect {
+    let mut page = peek_page(card, radius);
+    page.min.y -= PEEK_STRIP;
+    page
+}
+
 /// True when `point` is inside a rectangle with corners rounded by
 /// `radius` (all four), edges included.
 pub fn inside_rounded(rect: Rect, radius: f32, point: Pos2) -> bool {

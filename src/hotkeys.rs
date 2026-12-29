@@ -158,6 +158,7 @@ pub fn spawn(win: Win, home: &str, exit: &str) -> Receiver<String> {
                 EXIT_ID => {
                     crate::profiles::keeper::on_exit();
                     crate::peek::on_exit();
+                    crate::spotifast_window::on_exit();
                     crate::pill::fullscreen::on_exit();
                     crate::tray::remove();
                     crate::taskbar::restore_on_exit();

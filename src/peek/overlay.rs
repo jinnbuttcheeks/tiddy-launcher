@@ -588,6 +588,19 @@ pub fn notice(display: Rect, text: &str, scale: f32, wanted: isize) {
     }
 }
 
+/// Shows [`notice`] from a thread that has no message loop, and returns when
+/// the notice is gone.
+pub fn notice_to_its_end(display: Rect, text: &str, scale: f32, wanted: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG};
+    notice(display, text, scale, wanted);
+    let mut message = MSG::default();
+    // SAFETY: serves this thread's own window, which ends by its timer.
+    while NOTICE.get() != 0 && unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
+        // SAFETY: as above.
+        unsafe { DispatchMessageW(&message) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

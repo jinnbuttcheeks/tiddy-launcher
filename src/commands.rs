@@ -104,6 +104,7 @@ const ENTRIES: &[Entry] = &[
 
 /// Those there only while Spotifast is on this PC.
 const SPOTIFAST: &[Entry] = &[
+    (&["spotifast", "spotify", "songs"], "Spotifast, here in Tiddy", Command::Go(Screen::Music)),
     (&["play"], "Play from Spotify", Command::Type("play ")),
     (&["like", "unlike"], "Like this song, or take the like back", Command::Spotifast(Order::Like)),
     (&["shuffle"], "Shuffle on or off", Command::Spotifast(Order::Shuffle)),
@@ -116,7 +117,7 @@ const EXAMPLES: [&str; 7] = ["vol", "temp", "tidy", "bar", "dl", "close", "resta
 fn row_of((names, title, command): &Entry) -> Row {
     let what = match command {
         Command::Folder(_) => "Folder",
-        Command::Spotifast(_) => "Spotifast",
+        Command::Spotifast(_) | Command::Go(Screen::Music) => "Spotifast",
         Command::Type("play ") => "Spotifast",
         command if command.asks() => "Command, asks first",
         _ => "Command",
@@ -467,7 +468,7 @@ mod tests {
         assert_eq!(first("play ").unwrap().command, Command::Type("play "));
         assert_eq!(first("like").unwrap().command, Command::Spotifast(Order::Like));
         assert!(first("playground").is_none());
-        for query in ["play", "play x", "like", "shuffle", "repeat"] {
+        for query in ["play", "play x", "like", "shuffle", "repeat", "songs"] {
             assert_eq!(matching(query, &[], &[], false), Matches::default(), "{query}");
         }
     }

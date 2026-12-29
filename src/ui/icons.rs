@@ -23,6 +23,8 @@ pub enum Icon {
     Peek,
     /// A loudspeaker.
     Sound,
+    /// Two notes.
+    Music,
     /// A speaker that is off.
     Muted,
     Microphone,
@@ -147,6 +149,12 @@ pub fn draw(painter: &Painter, icon: Icon, centre: Pos2, size: f32, colour: Colo
             closed(&[(4.0, 9.8), (7.6, 9.8), (12.4, 5.6), (12.4, 18.4), (7.6, 14.2), (4.0, 14.2)]);
             line(&arc((12.4, 12.0), 4.2, -45.0, 45.0));
             line(&arc((12.4, 12.0), 7.8, -45.0, 45.0));
+        }
+        Icon::Music => {
+            circle(7.2, 17.2, 2.6);
+            circle(16.8, 15.2, 2.6);
+            line(&[(9.8, 17.2), (9.8, 6.6), (19.4, 4.6), (19.4, 15.2)]);
+            line(&[(9.8, 10.2), (19.4, 8.2)]);
         }
         Icon::Muted => {
             closed(&[(4.0, 9.8), (7.6, 9.8), (12.4, 5.6), (12.4, 18.4), (7.6, 14.2), (4.0, 14.2)]);

@@ -14,6 +14,8 @@ pub enum Screen {
     Sound,
     /// Tiddy Peek's web references. On the rail only while Peek is on.
     Peek,
+    /// Spotifast's own window. On the rail only while it is on this PC.
+    Music,
     /// Desktop tidy-up and the taskbar switch.
     Desktop,
     /// The boot-time trimmer: what starts with Windows, and what is off.
@@ -23,11 +25,12 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub const ALL: [Screen; 8] = [
+    pub const ALL: [Screen; 9] = [
         Screen::Home,
         Screen::Library,
         Screen::Apps,
         Screen::Sound,
+        Screen::Music,
         Screen::Peek,
         Screen::Desktop,
         Screen::Optimize,
@@ -42,6 +45,7 @@ impl Screen {
             Screen::Apps => "Apps",
             Screen::Sound => "Sound",
             Screen::Peek => "Peek",
+            Screen::Music => "Music",
             Screen::Desktop => "Desktop",
             Screen::Optimize => "Optimize",
             Screen::Settings => "Settings",
@@ -52,27 +56,24 @@ impl Screen {
         Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
     }
 
-    /// The screen to the right, wrapping round to Home. Peek is passed
-    /// over: whether it is shown depends on its setting, which `Browse`
-    /// knows.
-    pub fn next(self) -> Screen {
-        let next = Self::ALL[(self.index() + 1) % Self::ALL.len()];
-        if next == Screen::Peek {
-            next.next()
-        } else {
-            next
-        }
+    /// Whether the screen is always there. Whether the others are is for
+    /// `Browse` to know.
+    fn is_fixed(self) -> bool {
+        !matches!(self, Screen::Peek | Screen::Music)
     }
 
-    /// The screen to the left, wrapping round to the last. Peek is passed
-    /// over, as by `next`.
+    /// The screen to the right, wrapping round to Home. Those that are not
+    /// always there are passed over.
+    pub fn next(self) -> Screen {
+        let next = Self::ALL[(self.index() + 1) % Self::ALL.len()];
+        if next.is_fixed() { next } else { next.next() }
+    }
+
+    /// The screen to the left, wrapping round to the last, passing over the
+    /// same ones as `next`.
     pub fn previous(self) -> Screen {
         let previous = Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()];
-        if previous == Screen::Peek {
-            previous.previous()
-        } else {
-            previous
-        }
+        if previous.is_fixed() { previous } else { previous.previous() }
     }
 
     /// The first screen.
@@ -283,6 +284,8 @@ pub struct Browse {
     /// True while Tiddy Peek is on, which puts its screen on the rail and
     /// among the screens the bumpers go through.
     pub peek: bool,
+    /// The same for Spotifast's screen, true while Spotifast is on this PC.
+    pub music: bool,
 }
 
 impl Default for Browse {
@@ -293,6 +296,7 @@ impl Default for Browse {
             apps: GridState::default(),
             power: None,
             peek: false,
+            music: false,
         }
     }
 }
@@ -333,16 +337,22 @@ impl Browse {
                 Screen::last()
             });
         }
-        match (forward, self.screen) {
-            // Peek sits between Sound and Desktop while it is on.
-            (true, Screen::Sound) if self.peek => Bumper::Go(Screen::Peek),
-            (false, Screen::Desktop) if self.peek => Bumper::Go(Screen::Peek),
-            (true, Screen::Peek) => Bumper::Go(Screen::Desktop),
-            (false, Screen::Peek) => Bumper::Go(Screen::Sound),
-            (true, screen) if screen == Screen::last() => Bumper::OpenPower,
-            (false, screen) if screen == Screen::first() => Bumper::OpenPower,
-            (true, screen) => Bumper::Go(screen.next()),
-            (false, screen) => Bumper::Go(screen.previous()),
+        let at = self.screen.index();
+        let mut there = Screen::ALL.into_iter().filter(|screen| self.has(*screen));
+        let next = if forward {
+            there.find(|screen| screen.index() > at)
+        } else {
+            there.rfind(|screen| screen.index() < at)
+        };
+        next.map_or(Bumper::OpenPower, Bumper::Go)
+    }
+
+    /// Whether `screen` is there to go to.
+    pub fn has(&self, screen: Screen) -> bool {
+        match screen {
+            Screen::Peek => self.peek,
+            Screen::Music => self.music,
+            _ => true,
         }
     }
 }
@@ -409,6 +419,14 @@ mod tests {
         assert_eq!(browse.bumper(false), Bumper::Go(Screen::Sound));
         browse.go(Screen::Desktop);
         assert_eq!(browse.bumper(false), Bumper::Go(Screen::Peek));
+        // Spotifast's screen comes before it.
+        browse.music = true;
+        browse.go(Screen::Sound);
+        assert_eq!(browse.bumper(true), Bumper::Go(Screen::Music));
+        browse.go(Screen::Music);
+        assert_eq!(browse.bumper(true), Bumper::Go(Screen::Peek));
+        browse.peek = false;
+        assert_eq!(browse.bumper(true), Bumper::Go(Screen::Desktop));
     }
 
     #[test]

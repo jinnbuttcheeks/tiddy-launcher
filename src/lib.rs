@@ -32,6 +32,7 @@ pub mod settings;
 pub mod setup;
 pub mod sound;
 pub mod spotifast;
+pub mod spotifast_window;
 pub mod steam;
 pub mod store;
 pub mod taskbar;

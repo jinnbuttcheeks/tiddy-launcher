@@ -977,7 +977,7 @@ fn set_no_activate(target: isize, on: bool) {
 }
 
 /// True while the primary mouse button is held down.
-fn mouse_button_down() -> bool {
+pub(crate) fn mouse_button_down() -> bool {
     // SAFETY: plain queries of the mouse's state.
     unsafe {
         let key = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
@@ -990,7 +990,7 @@ fn mouse_button_down() -> bool {
 }
 
 /// True when window `a` is above window `b` in the order of windows.
-fn is_above(a: isize, b: isize) -> bool {
+pub(crate) fn is_above(a: isize, b: isize) -> bool {
     let mut at = window::handle(b);
     for _ in 0..2048 {
         // SAFETY: walking up the order of windows from `b`.

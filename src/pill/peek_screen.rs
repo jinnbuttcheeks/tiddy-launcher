@@ -1355,7 +1355,7 @@ impl PeekUi {
 }
 
 /// Ink that reads on `ground`: dark on a light colour, light on a dark one.
-fn contrast_ink(ground: Color32) -> Color32 {
+pub(super) fn contrast_ink(ground: Color32) -> Color32 {
     let light = 0.299 * f32::from(ground.r())
         + 0.587 * f32::from(ground.g())
         + 0.114 * f32::from(ground.b());

@@ -106,6 +106,24 @@ fn program_of(shortcut: &Path) -> Option<PathBuf> {
     (named && program.is_absolute() && program.is_file()).then_some(program)
 }
 
+/// Whether the program at `path` is Spotifast's.
+pub fn is_program(path: &str) -> bool {
+    crate::peek::window::file_name(path) == PROGRAM
+}
+
+/// Has a running Spotifast open its window, or starts it if it is not
+/// running. Its window appears a while later.
+pub fn bring_up(shortcut: &Path) -> Result<(), String> {
+    let program = program_of(shortcut).ok_or("Spotifast's program was not found")?;
+    match run(&program, &Order::Show.arguments(), true)? {
+        Some(1) => {
+            let folder = program.parent().unwrap_or(Path::new("C:\\"));
+            crate::launch::start_program_as_user(&program, &[], folder)
+        }
+        code => outcome(code, &Order::Show).map(|_| ()),
+    }
+}
+
 /// Has Spotifast carry out `order`, and says how that went. Waits for the
 /// answer, so it is not for the thread that draws.
 pub fn ask(shortcut: &Path, order: &Order) -> Result<String, String> {
@@ -185,6 +203,7 @@ mod tests {
     fn the_player_is_known_by_its_id() {
         assert!(is_player("spotifast") && is_player(r"C:\Apps\Spotifast.exe"));
         assert!(!is_player("Spotify.exe") && !is_player(""));
+        assert!(is_program(r"C:\Apps\Spotifast.exe") && !is_program(r"C:\spotifast.exe\other.exe"));
     }
 
     #[test]

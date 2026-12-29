@@ -672,6 +672,7 @@ fn command_icon(command: &crate::commands::Command) -> Icon {
         Command::Sound(_) | Command::Type("vol ") => Icon::Sound,
         Command::Spotifast(_) | Command::Type("play ") => Icon::Sound,
         Command::Go(crate::ui::screens::Screen::Sound) => Icon::Sound,
+        Command::Go(crate::ui::screens::Screen::Music) => Icon::Music,
         Command::Readings => Icon::Optimize,
         Command::Tidy | Command::PutBack | Command::Taskbar => Icon::Desktop,
         Command::Folder(_) => Icon::Folder,
