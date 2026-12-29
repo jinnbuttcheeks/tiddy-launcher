@@ -286,6 +286,32 @@ impl Layout {
         self.root.insert("clock".into(), Value::from(clock));
     }
 
+    /// Gives the items on one display and mode the places they have in
+    /// `old`, and returns their cells. Items that have appeared since keep
+    /// theirs, items that have gone stay gone, and every other display, mode
+    /// and setting is left as it is.
+    fn take_places(&mut self, old: &Self, display: &str, mode: &str) -> Vec<(String, (u32, u32))> {
+        let (Some(places), Some(items)) = (
+            old.entry(display, mode),
+            self.root
+                .get_mut("layouts")
+                .and_then(|layouts| layouts.get_mut(display))
+                .and_then(|modes| modes.get_mut(mode))
+                .and_then(|entry| entry.get_mut("items"))
+                .and_then(Value::as_object_mut),
+        ) else {
+            return Vec::new();
+        };
+        for (key, slot) in items.iter_mut() {
+            if let Some(place) = places.get(key) {
+                *slot = place.clone();
+            }
+        }
+        let mut cells = old.cells(display, mode);
+        cells.retain(|(key, _)| items.contains_key(key));
+        cells
+    }
+
     /// The file's text, laid out the way RustyFiles writes it.
     pub fn text(&self) -> String {
         serde_json::to_string_pretty(&self.root).unwrap_or_default()
@@ -295,14 +321,54 @@ impl Layout {
 /// Whether every item of `wanted` on this display and mode is in the same
 /// cell in `found`: RustyFiles kept the layout Tiddy wrote.
 pub fn cells_kept(wanted: &Layout, found: &str, display: &str, mode: &str) -> bool {
+    placed_kept(&wanted.cells(display, mode), found, display, mode)
+}
+
+/// Whether the items of `placed` are still in those cells in `found`. Items
+/// Tiddy did not place do not count: RustyFiles may drop one whose file has
+/// gone.
+pub fn placed_kept(
+    placed: &[(String, (u32, u32))],
+    found: &str,
+    display: &str,
+    mode: &str,
+) -> bool {
     let Ok(found) = Layout::parse(found) else {
         return false;
     };
     let found = found.cells(display, mode);
-    wanted
-        .cells(display, mode)
-        .iter()
-        .all(|cell| found.contains(cell))
+    placed.iter().all(|cell| found.contains(cell))
+}
+
+/// The text that puts the icons of one display and mode back where they are
+/// in `old`, changing nothing else in `read`, and the cells it gives them.
+pub fn put_back_text(
+    read: &str,
+    old: &str,
+    display: &str,
+    mode: &str,
+) -> Result<(String, Vec<(String, (u32, u32))>), String> {
+    let mut layout = Layout::parse(read)?;
+    let old = Layout::parse(old)?;
+    if layout.auto_arrange() {
+        return Err(
+            "RustyFiles is arranging the icons itself. Turn off its Auto arrange first.".into(),
+        );
+    }
+    if !layout.has_entry(display, mode) || !old.has_entry(display, mode) {
+        return Err("The earlier layout is for another display or resolution.".into());
+    }
+    let before = layout.clone();
+    let cells = layout.take_places(&old, display, mode);
+    // The backup holds every display and mode, and the tidy-up it was made
+    // for may have been on another one. It is kept for that one then.
+    if layout == before && old.root.get("layouts") != before.root.get("layouts") {
+        return Err(
+            "The icons are already as they were here. The earlier layout is for another display or resolution."
+                .into(),
+        );
+    }
+    Ok((layout.text(), cells))
 }
 
 /// One desktop item as Tidy sees it.
@@ -443,10 +509,16 @@ pub trait Shell {
     fn host(&self) -> Result<Host, String>;
     /// The layout file's text.
     fn read(&self) -> Result<String, String>;
-    /// Keeps a copy of `text` in Tiddy's own folder, with the newest ten.
-    fn backup(&self, text: &str) -> Result<(), String>;
+    /// Keeps a copy of `text` in Tiddy's own folder, with the newest ten,
+    /// and returns the copy's name.
+    fn backup(&self, text: &str) -> Result<String, String>;
+    /// Deletes a copy that is not needed after all.
+    fn discard(&self, name: &str);
     /// Writes the layout file in one step.
     fn write(&self, text: &str) -> Result<(), String>;
+    /// Gets what [`Self::start_guard`] needs from the host while it is still
+    /// running.
+    fn prepare_guard(&self, host: &Host);
     /// Ends the host with the restart code.
     fn restart(&self, host: &Host) -> Result<(), String>;
     /// Waits for a host other than `old`. False if none came.
@@ -492,7 +564,9 @@ pub enum Applied {
 /// checks, backs up the file, writes the new one, restarts RustyFiles'
 /// desktop and checks that the new layout was kept. `kept` says whether a
 /// re-read file still has it. `wrote` is called once the file has been
-/// written, so the caller can note the time.
+/// written, so the caller can note the time. If RustyFiles could not be
+/// restarted, the file is put back as it was, so that the new layout does not
+/// turn up at some later start after a failure was reported.
 pub fn apply(
     shell: &dyn Shell,
     read: &str,
@@ -511,17 +585,33 @@ pub fn apply(
             "The desktop layout changed while Tidy was working, so nothing was changed.".into(),
         );
     }
-    shell.backup(read)?;
-    shell.write(new)?;
+    let backup = shell.backup(read)?;
+    if let Err(error) = shell.write(new) {
+        shell.discard(&backup);
+        return Err(error);
+    }
     wrote();
-    shell.restart(&host)?;
-    let applied = if shell.wait_for_new_host(&host) {
-        Applied::Done
-    } else {
+    shell.prepare_guard(&host);
+    let restarted = shell.restart(&host).and_then(|()| {
+        if shell.wait_for_new_host(&host) {
+            return Ok(Applied::Done);
+        }
         shell.start_guard(&host).map_err(|error| {
             format!("RustyFiles' desktop did not come back, and starting it failed: {error}")
         })?;
-        Applied::DoneAfterStartingGuard
+        Ok(Applied::DoneAfterStartingGuard)
+    });
+    let applied = match restarted {
+        Ok(applied) => applied,
+        Err(error) => {
+            // Anything else in the file by now was put there by RustyFiles.
+            let ours = shell.read().is_ok_and(|now| now == new);
+            // The backup stays if the file could not be put back.
+            if !ours || shell.write(read).is_ok() {
+                shell.discard(&backup);
+            }
+            return Err(error);
+        }
     };
     shell.settle();
     let now = shell.read()?;
@@ -733,6 +823,8 @@ pub struct Planned {
     pub read: String,
     /// The new layout.
     pub layout: Layout,
+    /// The items it places, with their cells.
+    pub cells: Vec<(String, (u32, u32))>,
     /// Each item with its group, when known.
     pub icons: Vec<Icon>,
 }
@@ -779,6 +871,7 @@ pub fn plan(games: &group::GameIndex) -> Result<Planned, String> {
         display,
         read,
         layout: new,
+        cells,
         icons,
     })
 }
@@ -809,6 +902,36 @@ pub fn newest_backup_in(data_dir: &Path) -> Option<PathBuf> {
 pub struct Live {
     pub layout: PathBuf,
     pub backups: PathBuf,
+    /// The ordinary rights of the host, copied before it was ended. Only
+    /// used when Tiddy has administrator rights.
+    token: std::cell::RefCell<Option<crate::as_user::Owned>>,
+}
+
+impl Live {
+    fn new(data_dir: &Path) -> Result<Self, String> {
+        Ok(Self {
+            layout: layout_path().ok_or("RustyFiles' layout file could not be found.")?,
+            backups: backup_folder(data_dir),
+            token: std::cell::RefCell::new(None),
+        })
+    }
+}
+
+/// Starts `program` with the rights of `token` through a copy of Tiddy, the
+/// way [`crate::as_user::open`] does with a token of the running shell.
+fn open_with_token(token: &crate::as_user::Owned, program: &Path) -> Result<(), String> {
+    use crate::as_user;
+    let tiddy = std::env::current_exe()
+        .map_err(|error| format!("Tiddy's own program could not be found: {error}"))?;
+    let target = program.to_string_lossy();
+    let line = as_user::command_line(
+        &tiddy.to_string_lossy(),
+        &as_user::opener_arguments(&target, None, None),
+    )
+    .ok_or("Tiddy's own path could not be used.")?;
+    let started = as_user::start_with_token(token.0, &tiddy, &line)?;
+    as_user::check_and_resume(&started)?;
+    as_user::opener_outcome(as_user::exit_code(started.process.0, NEW_HOST_WAIT))
 }
 
 /// A process's program path, read through a handle.
@@ -973,18 +1096,23 @@ impl Shell for Live {
             .map_err(|_| "RustyFiles' layout file could not be read.".to_owned())
     }
 
-    fn backup(&self, text: &str) -> Result<(), String> {
+    fn backup(&self, text: &str) -> Result<String, String> {
         std::fs::create_dir_all(&self.backups).map_err(|error| error.to_string())?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|since| since.as_millis())
             .unwrap_or(0);
-        std::fs::write(self.backups.join(format!("layout-{stamp}.json")), text)
+        let made = format!("layout-{stamp}.json");
+        std::fs::write(self.backups.join(&made), text)
             .map_err(|error| format!("The layout could not be backed up: {error}"))?;
         for name in stale_backups(&backup_names(&self.backups), BACKUPS_KEPT) {
             let _ = std::fs::remove_file(self.backups.join(name));
         }
-        Ok(())
+        Ok(made)
+    }
+
+    fn discard(&self, name: &str) {
+        let _ = std::fs::remove_file(self.backups.join(name));
     }
 
     fn write(&self, text: &str) -> Result<(), String> {
@@ -1006,6 +1134,15 @@ impl Shell for Live {
             return Err(format!("The new layout could not be written: {error}"));
         }
         Ok(())
+    }
+
+    fn prepare_guard(&self, _host: &Host) {
+        // The guard must get the owner's ordinary rights, and with
+        // administrator rights those can only be copied from the shell. Once
+        // the host has ended there is no shell to copy them from.
+        if crate::trimmer::windows::is_elevated() {
+            *self.token.borrow_mut() = crate::as_user::checked_shell_token().ok();
+        }
     }
 
     fn restart(&self, host: &Host) -> Result<(), String> {
@@ -1047,7 +1184,10 @@ impl Shell for Live {
         if !guard.is_file() {
             return Err("RustyFiles' guard was not found beside it.".into());
         }
-        crate::launch::open_as_user(guard.as_os_str())
+        match self.token.borrow().as_ref() {
+            Some(token) => open_with_token(token, &guard),
+            None => crate::launch::open_as_user(guard.as_os_str()),
+        }
     }
 
     fn settle(&self) {
@@ -1057,53 +1197,55 @@ impl Shell for Live {
 
 /// Applies a planned tidy-up to the real desktop.
 pub fn apply_planned(planned: &Planned, data_dir: &Path) -> Result<Applied, String> {
-    let live = Live {
-        layout: layout_path().ok_or("RustyFiles' layout file could not be found.")?,
-        backups: backup_folder(data_dir),
-    };
-    let display = planned.display.clone();
-    let wanted = planned.layout.clone();
+    let live = Live::new(data_dir)?;
+    let display = &planned.display;
     apply(
         &live,
         &planned.read,
         &planned.layout.text(),
         since_last_apply(),
-        &|now| cells_kept(&wanted, now, &display.key, &display.mode),
+        &|now| placed_kept(&planned.cells, now, &display.key, &display.mode),
         &mut note_apply,
     )
 }
 
-/// Puts back the newest layout Tidy backed up, the same way.
+/// The name of the copy of what the last Put back replaced. It is not one of
+/// the backups Put back goes to.
+const BEFORE_PUT_BACK: &str = "before-put-back.json";
+
+/// Puts the icons of the main display back where they were in the newest
+/// layout Tidy backed up, the same way.
 pub fn put_back(data_dir: &Path) -> Result<Applied, String> {
-    let live = Live {
-        layout: layout_path().ok_or("RustyFiles' layout file could not be found.")?,
-        backups: backup_folder(data_dir),
-    };
+    let live = Live::new(data_dir)?;
     let backup = newest_backup_in(data_dir).ok_or("Tidy has no earlier layout to put back.")?;
     let old = std::fs::read_to_string(&backup)
         .map_err(|_| "The earlier layout could not be read.".to_owned())?;
-    let wanted = Layout::parse(&old)?;
     let display = primary_display().ok_or("The main display could not be read.")?;
     let read = live.read()?;
-    Layout::parse(&read)?;
+    let (new, cells) = put_back_text(&read, &old, &display.key, &display.mode)?;
     let result = apply(
         &live,
         &read,
-        &old,
+        &new,
         since_last_apply(),
-        &|now| cells_kept(&wanted, now, &display.key, &display.mode),
+        &|now| placed_kept(&cells, now, &display.key, &display.mode),
         &mut note_apply,
     );
-    if result.is_ok() {
-        // The backup has been put back, and the one taken just now holds
-        // the tidy layout it replaced. Both are removed, so the next Put
-        // back goes to the layout before the tidy-up before this one.
-        let _ = std::fs::remove_file(&backup);
-        if let Some(newest) = newest_backup_in(data_dir) {
-            let _ = std::fs::remove_file(newest);
-        }
-    }
+    sort_backups(data_dir, &backup, result.is_ok());
     result
+}
+
+/// After a Put back of `chosen`: the backup taken just now holds the tidy
+/// layout that was replaced, which the next Put back must not go to, so it is
+/// kept under another name. `chosen` has done its work if the icons went
+/// back, and the next Put back goes to the one before it.
+fn sort_backups(data_dir: &Path, chosen: &Path, put_back: bool) {
+    if let Some(newest) = newest_backup_in(data_dir).filter(|newest| newest != chosen) {
+        let _ = std::fs::rename(&newest, newest.with_file_name(BEFORE_PUT_BACK));
+    }
+    if put_back {
+        let _ = std::fs::remove_file(chosen);
+    }
 }
 
 #[cfg(test)]
@@ -1429,6 +1571,11 @@ mod tests {
         comes_back: bool,
         /// What RustyFiles writes when it restarts, if anything.
         rewrites_to: Option<String>,
+        restart_fails: bool,
+        backups: RefCell<Vec<String>>,
+        /// What starting the guard needs was got while the host was alive.
+        prepared: std::cell::Cell<bool>,
+        ended: std::cell::Cell<bool>,
     }
 
     impl Fake {
@@ -1440,6 +1587,10 @@ mod tests {
                 game: false,
                 comes_back: true,
                 rewrites_to: None,
+                restart_fails: false,
+                backups: RefCell::default(),
+                prepared: std::cell::Cell::new(false),
+                ended: std::cell::Cell::new(false),
             }
         }
         fn steps(&self) -> Vec<String> {
@@ -1457,21 +1608,32 @@ mod tests {
         fn read(&self) -> Result<String, String> {
             Ok(self.file.borrow().clone())
         }
-        fn backup(&self, text: &str) -> Result<(), String> {
+        fn backup(&self, text: &str) -> Result<String, String> {
             self.steps
                 .borrow_mut()
                 .push(format!("backup {}", text.len()));
-            Ok(())
+            self.backups.borrow_mut().push("copy".into());
+            Ok("copy".into())
+        }
+        fn discard(&self, name: &str) {
+            self.backups.borrow_mut().retain(|kept| kept != name);
         }
         fn write(&self, text: &str) -> Result<(), String> {
             self.steps.borrow_mut().push("write".into());
             *self.file.borrow_mut() = text.into();
             Ok(())
         }
+        fn prepare_guard(&self, _host: &Host) {
+            self.prepared.set(!self.ended.get());
+        }
         fn restart(&self, host: &Host) -> Result<(), String> {
             self.steps
                 .borrow_mut()
                 .push(format!("end {} with {EXIT_RESTART}", host.id));
+            if self.restart_fails {
+                return Err("RustyFiles' desktop could not be restarted".into());
+            }
+            self.ended.set(true);
             if let Some(text) = &self.rewrites_to {
                 *self.file.borrow_mut() = text.clone();
             }
@@ -1483,7 +1645,11 @@ mod tests {
         }
         fn start_guard(&self, _old: &Host) -> Result<(), String> {
             self.steps.borrow_mut().push("start guard".into());
-            Ok(())
+            if self.prepared.get() {
+                Ok(())
+            } else {
+                Err("no shell is running to start it from".into())
+            }
         }
         fn settle(&self) {
             self.steps.borrow_mut().push("settle".into());
@@ -1550,6 +1716,93 @@ mod tests {
         fake.rewrites_to = Some(MADE.into());
         let (result, _) = run(&fake, MADE, &tidied(), None);
         assert!(result.unwrap_err().contains("replaced"));
+    }
+
+    #[test]
+    fn a_layout_that_could_not_be_applied_does_not_turn_up_later() {
+        let mut fake = Fake::new(MADE);
+        fake.restart_fails = true;
+        let (result, _) = run(&fake, MADE, &tidied(), None);
+        assert!(result.is_err());
+        assert_eq!(*fake.file.borrow(), MADE);
+        // A backup left here would be what the next Put back goes to.
+        assert!(fake.backups.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_item_rustyfiles_dropped_does_not_make_the_tidy_layout_a_failure() {
+        let new = tidied();
+        let mut found: Value = serde_json::from_str(&new).unwrap();
+        let items = &mut found["layouts"]["A"]["1000x500@100"]["items"];
+        items.as_object_mut().unwrap().remove("u:gone.lnk").unwrap();
+        let placed = |row| [("u:game.lnk".to_owned(), (0, row))];
+        let kept = |row| placed_kept(&placed(row), &found.to_string(), "A", "1000x500@100");
+        assert!(kept(2));
+        assert!(!kept(1));
+    }
+
+    #[test]
+    fn putting_back_changes_only_the_icons_of_this_display_and_mode() {
+        let mut now: Value = serde_json::from_str(&tidied()).unwrap();
+        now["icon_size"] = Value::from(64);
+        now["layouts"]["B"]["1920x1080@100"]["items"]["u:game.lnk"]["col"] = Value::from(8);
+        now["layouts"]["A"]["1280x720@125"]["items"]["u:game.lnk"]["col"] = Value::from(8);
+        let items = now["layouts"]["A"]["1000x500@100"]["items"]
+            .as_object_mut()
+            .unwrap();
+        items.remove("u:gone.lnk");
+        items.insert(
+            "u:new.txt".into(),
+            serde_json::json!({"col": 5, "row": 1, "dx": 0, "dy": 0, "at": 12}),
+        );
+        let (text, cells) = put_back_text(&now.to_string(), MADE, "A", "1000x500@100").unwrap();
+        let old: Value = serde_json::from_str(MADE).unwrap();
+        // Only this one place differs from the file as it was before.
+        now["layouts"]["A"]["1000x500@100"]["items"]["u:game.lnk"] =
+            old["layouts"]["A"]["1000x500@100"]["items"]["u:game.lnk"].clone();
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), now);
+        assert!(cells.contains(&("u:game.lnk".to_owned(), (3, 1))));
+        assert!(!cells.iter().any(|(key, _)| key == "u:gone.lnk"));
+        assert!(placed_kept(&cells, &text, "A", "1000x500@100"));
+    }
+
+    #[test]
+    fn an_earlier_layout_for_another_display_is_kept_for_it() {
+        let now = tidied();
+        // Tidied on display A, asked for on B, where nothing has changed.
+        assert!(put_back_text(&now, MADE, "B", "1920x1080@100").is_err());
+        assert!(put_back_text(&now, MADE, "C", "1920x1080@100").is_err());
+        assert!(put_back_text(&now, MADE, "A", "1000x500@100").is_ok());
+        // A tidy-up that moved nothing can still be undone and left behind.
+        assert!(put_back_text(MADE, MADE, "A", "1000x500@100").is_ok());
+        let arranged = now.replace("\"auto_arrange\": false", "\"auto_arrange\": true");
+        assert!(put_back_text(&arranged, MADE, "A", "1000x500@100").is_err());
+    }
+
+    #[test]
+    fn what_put_back_replaced_is_kept_but_never_put_back_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = backup_folder(dir.path());
+        std::fs::create_dir_all(&folder).unwrap();
+        let write = |name: &str| std::fs::write(folder.join(name), name).unwrap();
+        write("layout-1.json");
+        write("layout-2.json");
+        let chosen = newest_backup_in(dir.path()).unwrap();
+        // It failed before a backup was taken: nothing changes.
+        sort_backups(dir.path(), &chosen, false);
+        assert_eq!(newest_backup_in(dir.path()), Some(chosen.clone()));
+        // It failed after: the same one is tried again.
+        write("layout-3.json");
+        sort_backups(dir.path(), &chosen, false);
+        assert_eq!(newest_backup_in(dir.path()), Some(chosen.clone()));
+        write("layout-4.json");
+        sort_backups(dir.path(), &chosen, true);
+        assert_eq!(
+            newest_backup_in(dir.path()),
+            Some(folder.join("layout-1.json"))
+        );
+        let kept = std::fs::read_to_string(folder.join(BEFORE_PUT_BACK)).unwrap();
+        assert_eq!(kept, "layout-4.json");
     }
 
     #[test]
