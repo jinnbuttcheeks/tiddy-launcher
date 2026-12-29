@@ -338,6 +338,22 @@ title or process number, and click a column to sort by it.
 
 ### When a game hangs
 
+When a game, or anything else that fills the screen, has not answered for
+30 seconds, the pill grows and says so, with three buttons:
+
+- **Wait** puts the notice away. If the game still does not answer, it comes
+  back after twice as long.
+- **Close** asks the game to close, as its own close button does.
+- **End task** ends it by force, after a second press. What was not saved is
+  lost.
+
+The notice goes away by itself if the game answers again. Tiddy never closes
+a game by itself. Windows is asked whether the window answers; nothing is
+added to the game. A long loading screen can look the same, so
+**Say when a game hangs** in Settings sets the time, from 10 seconds to two
+minutes, or turns the notice off. It cannot be shown over a game in
+exclusive full screen.
+
 `Ctrl+Shift+F12` opens a page about the app that was in front: whether it
 responds, what it uses, and large buttons to go back, close it, end it,
 restart it or open Windows' own Task Manager. If Tiddy itself does not
@@ -359,7 +375,7 @@ not listed, because reading it takes a system-wide trace. **I/O** counts all
 that a program reads and writes, not only the disk.
 
 Settings turns the tab off, changes its two shortcuts and sets how often it
-looks. Nothing is read while the tab is not on screen.
+looks. The list is read only while the tab is on screen.
 
 ## Music
 

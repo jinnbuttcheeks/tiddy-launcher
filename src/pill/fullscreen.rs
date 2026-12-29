@@ -143,18 +143,42 @@ fn has_frame(style: u32) -> bool {
     style & WS_THICKFRAME.0 != 0 || style & WS_CAPTION.0 == WS_CAPTION.0
 }
 
-/// Reads the state of the window in front. `own` is Tiddy's window handle.
-pub fn read(own: isize) -> Foreground {
+/// Whether the window `at` covers the whole of the display it is on.
+pub fn fills_display(at: isize) -> bool {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let window = crate::peek::window::handle(at);
+    let mut rect = RECT::default();
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a stale window makes these fail, and they write only into
+    // locals of the correct type and size.
+    let read = unsafe {
+        GetWindowRect(window, &mut rect).is_ok()
+            && GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+    };
+    let px = |rect: RECT| RectPx {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+    read && covers(px(info.rcMonitor), px(rect))
+}
+
+/// Reads the state of the window in front. `own` is Tiddy's window handle.
+pub fn read(own: isize) -> Foreground {
     use windows::Win32::UI::Shell::{
         QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
         SHQueryUserNotificationState,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsZoomed,
+        GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, IsZoomed,
     };
 
     // SAFETY: every call takes a window handle that may be stale, which these
@@ -183,31 +207,7 @@ pub fn read(own: isize) -> Foreground {
         let class = String::from_utf16_lossy(&class[..length]);
         let is_shell_or_self = window.0 as isize == own || is_shell_class(&class);
 
-        let mut rect = RECT::default();
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let covers_display = GetWindowRect(window, &mut rect).is_ok()
-            && GetMonitorInfoW(
-                MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
-                &mut info,
-            )
-            .as_bool()
-            && covers(
-                RectPx {
-                    left: info.rcMonitor.left,
-                    top: info.rcMonitor.top,
-                    right: info.rcMonitor.right,
-                    bottom: info.rcMonitor.bottom,
-                },
-                RectPx {
-                    left: rect.left,
-                    top: rect.top,
-                    right: rect.right,
-                    bottom: rect.bottom,
-                },
-            );
+        let covers_display = fills_display(window.0 as isize);
         Foreground {
             shell_says_busy,
             exclusive,
@@ -378,7 +378,10 @@ pub fn on_exit() {
 /// shell saw a full-screen program open or close), a few times shortly
 /// after that, when Tiddy's own state changed, and otherwise every
 /// [`LOOK_AT_LEAST_EVERY`].
-pub fn watch(win: crate::win::Win) {
+///
+/// The same looks tell whether the game in front has stopped answering,
+/// which goes to `hangs`.
+pub(super) fn watch(win: crate::win::Win, hangs: std::sync::mpsc::Sender<super::hung::News>) {
     crate::quiet::spawn("tiddy-foreground", move || {
         use windows::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
@@ -389,6 +392,7 @@ pub fn watch(win: crate::win::Win) {
         let doorbell = crate::quiet::Doorbell::new();
         listen();
         let mut changed_at = Instant::now();
+        let mut vigil = super::hung::Vigil::default();
         loop {
             crate::quiet::count(crate::quiet::Source::ForegroundCheck);
             let looked_at = Instant::now();
@@ -405,7 +409,14 @@ pub fn watch(win: crate::win::Win) {
             // The taskbar's guard windows step aside for a full-screen
             // program, whether or not the panel happens to be open.
             crate::taskbar::set_full_screen_in_front(is_full_screen(foreground));
-            let over_games = HIDE_OVER_GAMES.load(std::sync::atomic::Ordering::Relaxed);
+            if let Some(news) = vigil.look() {
+                let _ = hangs.send(news);
+                win.request_repaint();
+            }
+            // A pill that is kept out of the way still says that a game
+            // hangs, unless nothing can be shown over the game.
+            let over_games =
+                !vigil.told() && HIDE_OVER_GAMES.load(std::sync::atomic::Ordering::Relaxed);
             let hide = !win.panel_open() && hides(foreground, over_games);
             if hide && !win.is_hidden() {
                 win.hide();
@@ -417,6 +428,10 @@ pub fn watch(win: crate::win::Win) {
             // or for the next look on the schedule.
             loop {
                 let wait = next_look(changed_at.elapsed(), looked_at.elapsed());
+                let wait = match vigil.next_look() {
+                    Some(look) => wait.min(look.saturating_sub(looked_at.elapsed())),
+                    None => wait,
+                };
                 // SAFETY: the doorbell's handle stays valid; the message is
                 // a local that Windows fills.
                 let woke = unsafe {

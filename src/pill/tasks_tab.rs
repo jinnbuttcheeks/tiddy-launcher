@@ -51,7 +51,7 @@ const PAUSE: usize = usize::MAX - 9;
 const HEADS: usize = usize::MAX - 24;
 
 /// Something needs a look: a program that does not respond.
-const AMBER: Color32 = Color32::from_rgb(240, 180, 70);
+pub(super) const AMBER: Color32 = Color32::from_rgb(240, 180, 70);
 /// What cannot be taken back.
 const RED: Color32 = Color32::from_rgb(236, 92, 92);
 
@@ -545,7 +545,7 @@ fn inside(app: &App, rows: &mut Vec<Row>) {
 }
 
 /// What closing an app asks: every window of it, or only `window`.
-fn closing(app: &App, window: Option<isize>) -> Closing {
+pub(super) fn closing(app: &App, window: Option<isize>) -> Closing {
     let windows = app
         .windows
         .iter()
@@ -608,7 +608,7 @@ fn is_in(path: &str, folder: &Path) -> bool {
 }
 
 /// The game a program belongs to.
-fn game_of<'a>(games: &'a [Game], path: &str) -> Option<&'a Game> {
+pub(super) fn game_of<'a>(games: &'a [Game], path: &str) -> Option<&'a Game> {
     let is = |exe: &Path| exe.to_string_lossy().eq_ignore_ascii_case(path);
     let exact = games.iter().find(|game| match &game.launch {
         LaunchSpec::SteamShortcut { exe, .. } => is(exe),
@@ -1479,6 +1479,7 @@ impl PillApp {
                     works[1],
                 ),
             ),
+            (DesktopAction::HangNotice, self.hang_row()),
             (
                 DesktopAction::TasksRefresh,
                 DesktopRow {
@@ -1496,6 +1497,7 @@ impl PillApp {
             DesktopAction::Tasks => {
                 self.settings.tasks = !self.settings.tasks;
                 self.browse.tasks = self.settings.tasks;
+                self.apply_hang_notice();
                 if self.settings.tasks {
                     self.say("Tasks has its own screen on the rail", now);
                 }
@@ -1507,6 +1509,7 @@ impl PillApp {
                 };
                 *chord = shortcut.next(chord);
             }
+            DesktopAction::HangNotice => self.step_hang_notice(),
             DesktopAction::TasksRefresh => {
                 let at = REFRESH
                     .iter()

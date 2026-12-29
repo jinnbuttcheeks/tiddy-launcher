@@ -22,6 +22,8 @@ pub const SLIVER: Vec2 = Vec2::new(72.0, 5.0);
 /// Size of the pill at rest while a game is drawing: a strip just tall
 /// enough for the temperatures and frame rate in small text.
 pub const READOUT: Vec2 = Vec2::new(150.0, 16.0);
+/// Size of the pill while it says that a game hangs, in points.
+pub const NOTICE: Vec2 = Vec2::new(600.0, 72.0);
 /// Size of the open panel, in points.
 pub const PANEL: Vec2 = Vec2::new(860.0, 600.0);
 
@@ -52,6 +54,11 @@ pub fn window_size(open: bool, form: Form) -> Vec2 {
 /// The open window's size for a panel of `panel` points.
 pub fn open_window_size(panel: Vec2, form: Form) -> Vec2 {
     panel + room(form)
+}
+
+/// Where the notice is in a closed window made for it: all of the capsule.
+pub fn notice_rect(window: Rect, form: Form) -> Rect {
+    capsule_rect(window, form, SLIVER, NOTICE, 1.0, 0.0)
 }
 
 /// The gap above the capsule and the margin at its sides and below.
@@ -185,8 +192,21 @@ pub fn amount(peek: f32, progress: f32) -> f32 {
 /// with the top edge; the pill under the pointer (`peek` 1); and from
 /// whichever of those it is, the panel as `progress` goes to 1. Always
 /// centred across the window, and as it grows it moves down by the gap.
+#[cfg(test)]
 pub fn shown_rect(window: Rect, form: Form, rest: Vec2, peek: f32, progress: f32) -> Rect {
-    let pill = pill_rect(window, form, 1.0).size();
+    capsule_rect(window, form, rest, PILL, peek, progress)
+}
+
+/// As [`shown_rect`], for a pill that is `pill` in size once it has grown.
+pub fn capsule_rect(
+    window: Rect,
+    form: Form,
+    rest: Vec2,
+    pill: Vec2,
+    peek: f32,
+    progress: f32,
+) -> Rect {
+    let pill = pill.min(card_rect(window, form).size());
     let sliver = Vec2::new(rest.x.min(pill.x), rest.y.min(pill.y));
     let base = sliver + (pill - sliver) * peek.clamp(0.0, 1.0);
     let size = base + (card_rect(window, form).size() - base) * progress.clamp(0.0, 1.0);

@@ -169,7 +169,8 @@ impl Order {
     }
 }
 
-fn hangs(at: isize) -> bool {
+/// Whether Windows says that a window has stopped answering.
+pub fn hangs(at: isize) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow;
     // SAFETY: a question about a window, which may already be gone.
     unsafe { IsHungAppWindow(window::handle(at)) }.as_bool()

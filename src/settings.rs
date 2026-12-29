@@ -66,6 +66,9 @@ pub struct Settings {
     pub recovery_hotkey: String,
     /// How often the Tasks tab looks while it is on screen.
     pub tasks_refresh_ms: u64,
+    /// After how many seconds without an answer the pill says that a game
+    /// hangs. 0 for never; then nothing looks for it either.
+    pub hang_notice_seconds: u64,
     /// Hide the pill whenever a full-screen program is in front, borderless
     /// ones included. The hotkey and the controller still bring it up.
     pub hide_over_games: bool,
@@ -224,6 +227,7 @@ impl Default for Settings {
             tasks_hotkey: "Ctrl+Shift+F10".to_owned(),
             recovery_hotkey: "Ctrl+Shift+F12".to_owned(),
             tasks_refresh_ms: 1000,
+            hang_notice_seconds: 30,
             hide_over_games: false,
             tray_icon: true,
             baseline_processes: 221,

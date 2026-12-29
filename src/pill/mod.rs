@@ -9,6 +9,7 @@ pub mod glass;
 pub mod ghost;
 pub mod hit;
 mod hidden;
+mod hung;
 mod item_menu;
 mod music_tab;
 mod others;
@@ -185,6 +186,8 @@ enum DesktopAction {
     TasksKey(tasks_tab::Shortcut),
     /// Settings: how often it looks.
     TasksRefresh,
+    /// After how long the pill says that a game hangs.
+    HangNotice,
     /// Settings: one of the readings, shown or not.
     ShowGpuTemp,
     ShowCpuTemp,
@@ -504,6 +507,8 @@ pub struct PillApp {
     sound: Option<sound_tab::SoundTab>,
     /// The Tasks tab, which reads nothing unless it is on screen.
     tasks: tasks_tab::TasksTab,
+    /// What the closed pill says about a game that hangs.
+    hang: hung::HangNotice,
     /// What the Tasks tab's hotkeys asked for.
     tasks_asked: Receiver<hotkeys::Asked>,
     /// What others hear: the Sound tab's other page, and the sending.
@@ -631,6 +636,7 @@ impl PillApp {
         }
         let mut pad_input = None;
         let (tasks_tx, tasks_asked) = channel();
+        let hang = hung::HangNotice::default();
         if let Some(win) = &win {
             // The exit hotkey closes Tiddy; the home hotkey and the
             // controller chord ask the pill to open or close.
@@ -644,7 +650,7 @@ impl PillApp {
             pad::spawn(win.clone(), tx, settings.chord_hold_ms);
             pad_input = Some(rx);
             fullscreen::set_hide_over_games(settings.hide_over_games);
-            fullscreen::watch(win.clone());
+            fullscreen::watch(win.clone(), hang.teller());
         }
         let monitor_shared = ghost::Current::default();
         let monitor = (launch.control.is_some() && launch.control_second)
@@ -743,6 +749,7 @@ impl PillApp {
             pointer_ignored: false,
             sound: None,
             tasks: tasks_tab::TasksTab::default(),
+            hang,
             tasks_asked,
             others: others::Others::default(),
             item_menu: None,
@@ -789,6 +796,7 @@ impl PillApp {
         app.place_tray_icon();
         let mut app = app;
         app.browse.tasks = app.settings.tasks;
+        app.apply_hang_notice();
         if app.settings.peek {
             app.start_peek(&cc.egui_ctx);
         }
@@ -1036,9 +1044,12 @@ impl PillApp {
     fn place_window(&mut self, ctx: &egui::Context) {
         let open = self.shell.window_open();
         let form = self.settings.look.theme().form;
-        let panel = self.panel_size(form);
+        let notice = !open && (self.hang.is_up() || self.hang.grown > 0.0);
+        let panel = if notice { geometry::NOTICE } else { self.panel_size(form) };
         let size = if open {
             geometry::open_window_size(panel, form)
+        } else if notice {
+            geometry::open_window_size(geometry::NOTICE, form)
         } else {
             geometry::window_size(false, form)
         };
@@ -2559,7 +2570,7 @@ impl PillApp {
                 self.save_settings();
                 self.peek.keys_changed(&self.settings);
             }
-            DesktopAction::Tasks | DesktopAction::TasksKey(_) | DesktopAction::TasksRefresh => {
+            DesktopAction::Tasks | DesktopAction::TasksKey(_) | DesktopAction::TasksRefresh | DesktopAction::HangNotice => {
                 self.change_tasks(action, now);
             }
             DesktopAction::Extras => match open_extras() {
@@ -3035,6 +3046,13 @@ impl PillApp {
                 self.dwell_armed = true;
             }
             if self.shell.phase() != Phase::Closed {
+                return;
+            }
+            if self.hang.is_up() || self.hang.grown > 0.0 {
+                // The notice has buttons of its own, and once it is gone
+                // the panel does not open under a pointer left there.
+                self.hover_since = None;
+                self.dwell_armed = false;
                 return;
             }
             if ctx.input(|i| i.pointer.primary_clicked()) {
@@ -3831,7 +3849,10 @@ impl PillApp {
         } else {
             geometry::SLIVER
         };
-        let panel_rect = geometry::shown_rect(window, form, rest, peek, progress);
+        // The clock and what is beside it give way to a notice.
+        let told = self.hang.grown;
+        let pill_size = geometry::PILL + (geometry::NOTICE - geometry::PILL) * told;
+        let panel_rect = geometry::capsule_rect(window, form, rest, pill_size, peek, progress);
 
         // The panel takes on the colour of the focused game's cover.
         let focused_cover = match self.browse.screen {
@@ -3956,7 +3977,7 @@ impl PillApp {
                 Align2::RIGHT_CENTER,
                 line,
                 widgets::font(13.0, Weight::Regular),
-                MUTED.gamma_multiply(((shown - 0.5) * 2.0) * (1.0 - progress * 2.0)),
+                MUTED.gamma_multiply(((shown - 0.5) * 2.0) * (1.0 - progress * 2.0) * (1.0 - told)),
             );
         }
 
@@ -3976,7 +3997,7 @@ impl PillApp {
             Pos2::new(widgets::lerp(pill.center().x, right, aside), pill.center().y)
         };
         if beside_song && reading {
-            let fade = ((shown - 0.5) * 2.0) * (1.0 - progress * 2.0) * aside;
+            let fade = ((shown - 0.5) * 2.0) * (1.0 - progress * 2.0) * aside * (1.0 - told);
             let right = pill.right() - 86.0;
             match &sending {
                 Some(sign) => Self::draw_pill_sign(painter, INK, pill, right, sign, fade),
@@ -3994,8 +4015,13 @@ impl PillApp {
                 Align2::CENTER_CENTER,
                 clock.time_text(),
                 widgets::font(widgets::lerp(15.0, 13.5, progress), Weight::Semibold),
-                INK.gamma_multiply((shown - 0.5) * 2.0),
+                INK.gamma_multiply((shown - 0.5) * 2.0 * (1.0 - told)),
             );
+        }
+        if told > 0.5 && progress < 0.5 {
+            let alpha = (told - 0.5) * 2.0 * (1.0 - progress * 2.0);
+            let pointer = ui.input(|i| i.pointer.hover_pos());
+            self.draw_hang(&painter.with_clip_rect(panel_rect), &theme, panel_rect, alpha, pointer);
         }
         self.hits.clear();
         // The contents fade in over the second half of the opening, once
@@ -4450,6 +4476,9 @@ impl PillApp {
                     // `tasks <window>`: the recovery one, with that window
                     // in front.
                     "tasks" => self.open_on_tasks(ctx, rest.trim().parse().ok()),
+                    // `hung <window>`: takes that window for the one in front
+                    // when looking for a game that hangs.
+                    "hung" => hung::pretend(rest.trim().parse().unwrap_or(0)),
                     "text" => self.control_events.push(egui::Event::Text(rest.to_owned())),
                     // `mouse move|down|up|right <x> <y>`, in points within the window: a
                     // pointer of the test's own. The real one is not moved.
@@ -4752,6 +4781,7 @@ impl PillApp {
             self.optimize.last_result,
         );
         let state = format!("{state}{}\n", self.updates_in_words());
+        let state = format!("{state}hang={}\n", self.hang.in_words());
         let state = format!("{state}panel={:?} | held={:?}\n", self.panel_area(), self.held_area);
         let pinned: Vec<&str> = c.apps.iter().map(|app| app.name.as_str()).collect();
         let state = format!(
@@ -4982,6 +5012,7 @@ impl eframe::App for PillApp {
             });
         }
         self.follow_tasks(&ctx, now);
+        self.follow_hang(&ctx, window, now);
         self.follow_others(&ctx, now);
         self.follow_song(&ctx, now);
         self.follow_admin(now);
@@ -5012,7 +5043,7 @@ impl eframe::App for PillApp {
 
         // The sliver grows into the pill under the pointer, and whenever
         // the panel is opening or open.
-        let peek_target = if self.hovering || self.shell.window_open() {
+        let peek_target = if self.hovering || self.shell.window_open() || self.hang.is_up() {
             1.0
         } else {
             0.0
@@ -5021,6 +5052,15 @@ impl eframe::App for PillApp {
             .springs
             .value(widgets::key("pill-peek", 0), peek_target, dt)
             .clamp(0.0, 1.0);
+
+        // It grows further to say that a game hangs, and is a small window
+        // again once that has shrunk away.
+        let told = if self.hang_shows() { 1.0 } else { 0.0 };
+        let grown = self.springs.value(widgets::key("pill-notice", 0), told, dt).clamp(0.0, 1.0);
+        if std::mem::replace(&mut self.hang.grown, grown) > 0.0 && grown == 0.0 {
+            self.place_window(&ctx);
+            ctx.request_repaint();
+        }
 
         let clock = Now::read();
         self.draw(ui, window, peek, progress, dt, clock, now);
