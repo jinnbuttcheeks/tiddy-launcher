@@ -229,6 +229,16 @@ pub fn never(process: &Handle, id: u32, path: &str, program: &str) -> Option<Why
         .or(nameless)
 }
 
+/// The text up to its closing zero. Some programs give its length in bytes,
+/// and what follows it is not part of it.
+fn words(units: &[u16]) -> String {
+    let end = units
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end]).trim().to_owned()
+}
+
 /// What a program's file says of itself: its name and its maker.
 fn signs(path: &str) -> Option<(String, String)> {
     use windows::Win32::Storage::FileSystem::{
@@ -262,8 +272,7 @@ fn signs(path: &str) -> Option<(String, String)> {
                 "\\StringFileInfo\\{language:04x}{letters:04x}\\{what}"
             ));
             let (at, length) = find(PCWSTR(what.as_ptr()))?;
-            let text = String::from_utf16_lossy(std::slice::from_raw_parts(at, length));
-            Some(text.trim_end_matches('\0').trim().to_owned())
+            Some(words(std::slice::from_raw_parts(at, length)))
         };
         Some((
             text("FileDescription").unwrap_or_default(),
@@ -472,10 +481,9 @@ pub fn windows() -> Vec<(u32, Window)> {
         if title.is_empty() {
             continue;
         }
-        let mut id = window::process_id(at);
-        let hosted = *frame_host
-            .entry(id)
-            .or_insert_with(|| window::file_name(&window::program_of(id)) == FRAME_HOST);
+        let holder = window::process_id(at);
+        let mut id = holder;
+        let hosted = *frame_host.entry(id).or_insert_with(|| is_frame_host(id));
         if hosted {
             id = inside_frame(at).unwrap_or(id);
         }
@@ -490,6 +498,7 @@ pub fn windows() -> Vec<(u32, Window)> {
             id,
             Window {
                 handle: at,
+                holder,
                 title,
                 hung,
                 minimized,
@@ -497,6 +506,20 @@ pub fn windows() -> Vec<(u32, Window)> {
         ));
     }
     found
+}
+
+fn is_frame_host(id: u32) -> bool {
+    window::file_name(&window::program_of(id)) == FRAME_HOST
+}
+
+/// The number of the process whose app is in the window `at`: for a Store
+/// app that is not the one that made the window, as long as Windows says.
+pub fn app_in(at: isize) -> u32 {
+    let id = window::process_id(at);
+    match is_frame_host(id) {
+        true => inside_frame(at).unwrap_or(id),
+        false => id,
+    }
 }
 
 /// Whether this is the picture that Windows lays over a window that hangs.
@@ -574,6 +597,14 @@ fn inside_frame(frame: isize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_ends_at_its_closing_zero() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(words(&units("Paint\0\u{4}Comp")), "Paint");
+        assert_eq!(words(&units(" Paint ")), "Paint");
+        assert_eq!(words(&[]), "");
+    }
 
     #[test]
     fn windows_own_processes_are_never_ended_whatever_their_name() {

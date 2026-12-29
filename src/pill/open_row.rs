@@ -59,6 +59,22 @@ pub(super) struct OpenRow {
     ready: bool,
     /// How often each app was opened from Tiddy.
     launches: HashMap<String, u32>,
+    /// The close button last pressed: whose, where and when.
+    pressed: Option<(Key, Pos2, f64)>,
+}
+
+/// How long after an app was closed the pointer, if it has not moved, is
+/// still taken to be on that app's button, in seconds.
+const SAME_PRESS: f64 = 1.5;
+/// How far the pointer moves in that time without being moved, in points.
+const STILL: f32 = 6.0;
+
+/// Whether a press at `at` on the close button of `key` was meant for the app
+/// that was there a moment ago, whose place it has taken.
+fn is_stray(pressed: Option<(Key, Pos2, f64)>, key: Key, at: Pos2, now: f64) -> bool {
+    pressed.is_some_and(|(before, place, when)| {
+        before != key && now - when < SAME_PRESS && place.distance(at) < STILL
+    })
 }
 
 impl OpenRow {
@@ -302,6 +318,12 @@ impl PillApp {
         self.home.open = index;
         self.enter_repeats = false;
         if middle || (clicked && on_close) {
+            if let (Some(app), Some(at)) = (self.open_row.apps.get(index), pos) {
+                if is_stray(self.open_row.pressed, app.key, at, now) {
+                    return true;
+                }
+                self.open_row.pressed = Some((app.key, at, now));
+            }
             self.act_in_open_row(Nav::Hide, ctx, now);
         } else if menu_click {
             self.open_row_menu(pos);
@@ -604,6 +626,7 @@ mod tests {
                 title: format!("{program} window"),
                 hung: false,
                 minimized: false,
+                holder: 0,
             }],
             processes: vec![Process {
                 key: Key {
@@ -629,6 +652,20 @@ mod tests {
             apps,
             ..View::default()
         }
+    }
+
+    #[test]
+    fn a_second_click_does_not_close_the_app_that_moved_up() {
+        let (first, second) = (Key { id: 1, born: 1 }, Key { id: 2, born: 2 });
+        let at = Pos2::new(100.0, 50.0);
+        let pressed = Some((first, at, 10.0));
+        assert!(is_stray(pressed, second, at + Vec2::new(1.0, 1.0), 10.4));
+        // The pointer was moved, or it is a good while later.
+        assert!(!is_stray(pressed, second, at + Vec2::new(48.0, 0.0), 10.4));
+        assert!(!is_stray(pressed, second, at, 12.0));
+        // The same app again, and the first press of all.
+        assert!(!is_stray(pressed, first, at, 10.4));
+        assert!(!is_stray(None, second, at, 10.4));
     }
 
     #[test]

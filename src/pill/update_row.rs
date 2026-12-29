@@ -295,7 +295,10 @@ impl PillApp {
                 button("   Look now".into(), looked),
             ),
         ];
-        if let Some(older) = state.older(Version::running()).filter(|_| crate::update::has_older()) {
+        if let Some(older) = state
+            .older(Version::running())
+            .filter(|_| crate::update::has_older())
+        {
             rows.push((
                 DesktopAction::GoBack,
                 button(

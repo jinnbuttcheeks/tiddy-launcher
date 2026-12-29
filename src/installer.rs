@@ -132,7 +132,12 @@ pub fn place(folder: &Path, programs: &[Program]) -> Result<(), String> {
         );
         // A program that is running can be moved, though not replaced.
         let moved = current.is_file();
-        let swapped = if moved { std::fs::rename(&current, &old) } else { Ok(()) }.and_then(|()| {
+        let swapped = if moved {
+            std::fs::rename(&current, &old)
+        } else {
+            Ok(())
+        }
+        .and_then(|()| {
             std::fs::rename(&fresh, &current).inspect_err(|_| {
                 if moved {
                     let _ = std::fs::rename(&old, &current);

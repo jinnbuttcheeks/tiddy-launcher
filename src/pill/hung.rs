@@ -13,6 +13,7 @@ use eframe::egui::{self, Align2, Color32, Pos2, Rect, Vec2};
 
 use super::{DesktopRow, PillApp, geometry, tasks_tab};
 use crate::peek::window;
+use crate::tasks::Key;
 use crate::tasks::act::{self, Chosen, Closing, Order, Outcome};
 use crate::tasks::read;
 use crate::ui::theme::Theme;
@@ -305,23 +306,24 @@ fn carry_out(hung: Hung, born: u64, name: &str, end: bool, rehearsal: bool) -> (
     let Some(app) = view.app_of(hung.process).filter(same) else {
         return order.say(name, &Outcome::AlreadyGone);
     };
+    let key = Key {
+        id: hung.process,
+        born,
+    };
     match &mut order {
         Order::End(chosen) => {
-            if let Some(why) = app.main().facts.never {
+            let ends = tasks_tab::concerned(app, key);
+            if let Some(why) = ends.first().and_then(|first| first.facts.never) {
                 return order.say(name, &Outcome::Refused(why));
             }
-            let own = app.own().into_iter();
-            *chosen = own
+            *chosen = ends
+                .into_iter()
                 .filter(|one| one.facts.never.is_none())
                 .map(Chosen::from)
                 .collect();
         }
         Order::Close(closing) => {
-            *closing = tasks_tab::closing(app, None);
-            let this = (hung.window, hung.process);
-            if !closing.windows.contains(&this) {
-                closing.windows.push(this);
-            }
+            *closing = tasks_tab::closing_with(app, key, (hung.window, hung.process));
         }
         _ => {}
     }

@@ -37,6 +37,8 @@ pub enum Why {
     AntiCheat,
     /// It draws the desktop.
     Shell,
+    /// It holds the windows of every Store app.
+    Frames,
     Tiddy,
     /// Windows does not let Tiddy see what it is.
     Unknown,
@@ -52,6 +54,7 @@ impl Why {
             Why::Security => "it keeps this PC secure",
             Why::AntiCheat => "a game's anti-cheat needs it",
             Why::Shell => "it draws your desktop",
+            Why::Frames => "the windows of all Store apps would go with it",
             Why::Tiddy => "it is part of Tiddy",
             Why::Unknown => "Windows does not say what it is",
         }
@@ -98,6 +101,9 @@ pub struct Process {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
     pub handle: isize,
+    /// The number of the process that made it. For a Store app's that is
+    /// not the app's own.
+    pub holder: u32,
     pub title: String,
     pub hung: bool,
     pub minimized: bool,
@@ -381,6 +387,8 @@ pub fn never_by_program(path: &str, program: &str) -> Option<Why> {
         Some(Why::Tiddy)
     } else if SHELLS.contains(&program) {
         Some(Why::Shell)
+    } else if program == FRAME_HOST {
+        Some(Why::Frames)
     } else if SECURITY.contains(&program) {
         Some(Why::Security)
     } else if ANTI_CHEAT.iter().any(|name| program.starts_with(name))
@@ -529,6 +537,7 @@ pub(crate) mod tests {
             title: format!("window {handle}"),
             hung: false,
             minimized: false,
+            holder: 0,
         }
     }
 
@@ -656,6 +665,10 @@ pub(crate) mod tests {
         assert_eq!(why(r"C:\Program Files\Tiddy\tiddy.exe"), Some(Why::Tiddy));
         assert_eq!(why(r"C:\x\rustyfiles.exe"), Some(Why::Shell));
         assert_eq!(why(r"C:\x\MsMpEng.exe"), Some(Why::Security));
+        assert_eq!(
+            why(r"C:\Windows\System32\ApplicationFrameHost.exe"),
+            Some(Why::Frames)
+        );
         assert_eq!(why(r"C:\x\EasyAntiCheat_EOS.exe"), Some(Why::AntiCheat));
         assert_eq!(
             why(r"C:\Common Files\BattlEye\anything.exe"),

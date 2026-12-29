@@ -161,6 +161,9 @@ enum Choice {
 
 struct Menu {
     id: Id,
+    /// The program of an entry that Tiddy closed: its place in the list can
+    /// go to another one while the menu is open.
+    closed: Option<String>,
     rows: Vec<(Choice, String)>,
     focus: usize,
     at: Pos2,
@@ -190,6 +193,8 @@ enum Way {
 /// The app that was in front when the recovery shortcut was pressed.
 struct Recovery {
     window: isize,
+    /// The process that made the window, and the one whose app is in it.
+    holder: u32,
     process: u32,
     /// The process itself, once it has been seen: its number alone could
     /// go to another one later.
@@ -353,6 +358,30 @@ impl TasksTab {
             Spot::Row(id) => self.rows.iter().find(|row| row.id == id),
             _ => None,
         }
+    }
+
+    /// Marks the apps that `order` is about as having it under way, and
+    /// returns them, to be let go once it is done. `key` is the app of an
+    /// order for one. `None` if that one has an order under way already.
+    fn mark(&mut self, key: Option<Key>, order: &Order) -> Option<Vec<Key>> {
+        let (what, keys): (_, Vec<Key>) = match order {
+            // Whatever has the focus, it is about those chosen.
+            Order::CloseAll(all) => {
+                let first = |(_, closing): &(String, Closing)| Some(closing.app.first()?.key);
+                ("Closing\u{2026}", all.iter().filter_map(first).collect())
+            }
+            Order::Close(_) => ("Closing\u{2026}", key.into_iter().collect()),
+            Order::End(_) => ("Ending\u{2026}", key.into_iter().collect()),
+            Order::Restart(..) => ("Restarting\u{2026}", key.into_iter().collect()),
+            _ => return Some(Vec::new()),
+        };
+        let one = matches!(order, Order::Close(_) | Order::Restart(..));
+        if one && keys.iter().any(|key| self.busy.contains_key(key)) {
+            return None;
+        }
+        self.busy.extend(keys.iter().map(|key| (*key, what)));
+        self.fill();
+        Some(keys)
     }
 
     /// The app that the recovery page is about, while it runs.
@@ -828,15 +857,51 @@ fn tick_box(painter: &egui::Painter, at: Pos2, on: bool, frame: &Frame<'_>) {
     painter.add(egui::Shape::line(points, stroke));
 }
 
+/// The processes of `app` that `key` stands for: all that are the app itself
+/// if it is one of them. A program that `app` started, such as a game among
+/// a launcher's processes, stands for itself and its like, and never for
+/// what started it.
+pub(super) fn concerned(app: &App, key: Key) -> Vec<&Process> {
+    let own = app.own();
+    if own.iter().any(|one| one.key == key) {
+        return own;
+    }
+    let Some(first) = app.processes.iter().find(|one| one.key == key) else {
+        return Vec::new();
+    };
+    let like = |one: &&Process| {
+        one.key != key && !first.facts.path.is_empty() && one.facts.path == first.facts.path
+    };
+    std::iter::once(first)
+        .chain(app.processes.iter().filter(like))
+        .collect()
+}
+
+/// What closing the program `key` stands for asks: the windows of the app if
+/// it is that, and always `window`, seen with the process beside it.
+pub(super) fn closing_with(app: &App, key: Key, window: (isize, u32)) -> Closing {
+    let itself = app.own().iter().any(|one| one.key == key);
+    let mut asked = match itself {
+        true => closing(app, None),
+        false => Closing {
+            app: concerned(app, key).into_iter().map(Chosen::from).collect(),
+            ..Closing::default()
+        },
+    };
+    if !asked.windows.contains(&window) {
+        asked.windows.push(window);
+    }
+    asked
+}
+
 /// What closing an app asks: every window of it, or only `window`.
 pub(super) fn closing(app: &App, window: Option<isize>) -> Closing {
     let windows = app
         .windows
         .iter()
-        .map(|one| one.handle)
-        .filter(|at| window.is_none_or(|only| only == *at));
+        .filter(|one| window.is_none_or(|only| only == one.handle));
     Closing {
-        windows: windows.map(|at| (at, window::process_id(at))).collect(),
+        windows: windows.map(|one| (one.handle, one.holder)).collect(),
         app: app.own().into_iter().map(Chosen::from).collect(),
         one_window: window.is_some() && app.windows.len() > 1,
     }
@@ -1180,32 +1245,9 @@ impl PillApp {
 
     /// Gives an order for `name` to a thread of its own.
     fn give(&mut self, ctx: &egui::Context, key: Option<Key>, name: String, mut order: Order) {
-        let under_way = match order {
-            Order::Close(_) | Order::CloseAll(_) => Some("Closing\u{2026}"),
-            Order::End(_) => Some("Ending\u{2026}"),
-            Order::Restart(..) => Some("Restarting\u{2026}"),
-            _ => None,
+        let Some(marked) = self.tasks.mark(key, &order) else {
+            return;
         };
-        // Several apps are each marked, and all are let go together.
-        let several: Vec<Key> = match &order {
-            Order::CloseAll(all) => {
-                let first = |(_, closing): &(String, Closing)| Some(closing.app.first()?.key);
-                all.iter().filter_map(first).collect()
-            }
-            _ => Vec::new(),
-        };
-        if !several.is_empty() {
-            let closing = several.iter().map(|key| (*key, "Closing\u{2026}"));
-            self.tasks.busy.extend(closing);
-            self.tasks.fill();
-        }
-        if let (Some(key), Some(what)) = (key, under_way) {
-            if self.tasks.busy.contains_key(&key) && !matches!(order, Order::End(_)) {
-                return;
-            }
-            self.tasks.busy.insert(key, what);
-            self.tasks.fill();
-        }
         let tell = self.tasks.done.0.clone();
         let wake = ctx.clone();
         let closed = self.tasks.closed_news.0.clone();
@@ -1216,10 +1258,10 @@ impl PillApp {
             let at = crate::clock::Now::read().time_text();
             let _ = closed.send(reopen::after(apps, &outcome, &at));
             let (text, well) = order.say(&name, &outcome);
-            for key in several {
+            for key in marked {
                 let _ = tell.send((Some(key), String::new(), true));
             }
-            let _ = tell.send((key, text, well));
+            let _ = tell.send((None, text, well));
             wake.request_repaint();
         });
     }
@@ -1360,7 +1402,7 @@ impl PillApp {
             Id::Window(_, at) => Some(at),
             _ => None,
         };
-        if window.is_none() && app.main().facts.never == Some(Why::Tiddy) {
+        if app.main().facts.never == Some(Why::Tiddy) {
             return self.say("Tiddy closes from the Power menu", now);
         }
         if app.windows.is_empty() {
@@ -1538,6 +1580,10 @@ impl PillApp {
         if matches!(id, Id::Closed(_)) {
             self.tasks.menu = Some(Menu {
                 id,
+                closed: match id {
+                    Id::Closed(place) => self.tasks.closed.get(place).map(Closed::program),
+                    _ => None,
+                },
                 rows: vec![(Choice::Forget, "Take off this list".to_owned())],
                 focus: 0,
                 at,
@@ -1557,6 +1603,7 @@ impl PillApp {
             let rows = guard.into_iter().collect();
             self.tasks.menu = Some(Menu {
                 id,
+                closed: None,
                 rows,
                 focus: 0,
                 at,
@@ -1646,6 +1693,7 @@ impl PillApp {
         }
         self.tasks.menu = Some(Menu {
             id,
+            closed: None,
             rows,
             focus: 0,
             at,
@@ -1663,11 +1711,8 @@ impl PillApp {
         if matches!(choice, Choice::Protect | Choice::Unprotect) {
             return self.protect_task(menu.id, now);
         }
-        if let (Choice::Forget, Id::Closed(place)) = (choice, menu.id) {
-            // The list stood still while the menu was open.
-            if place < self.tasks.closed.len() {
-                self.tasks.closed.remove(place);
-            }
+        if let (Choice::Forget, Some(program)) = (choice, &menu.closed) {
+            self.tasks.closed.retain(|one| one.program() != *program);
             return self.tasks.fill();
         }
         if *choice == Choice::OnHome {
@@ -2261,7 +2306,7 @@ impl PillApp {
             true => self.win.as_ref().map_or(0, |win| win.previous_foreground()),
             false => front,
         };
-        let process = window::process_id(front);
+        let (holder, process) = (window::process_id(front), tasks::read::app_in(front));
         let nothing = process == 0
             || process == std::process::id()
             || super::fullscreen::is_shell_class(&window::class_name(front));
@@ -2278,6 +2323,7 @@ impl PillApp {
         };
         self.tasks.recovery = Some(Recovery {
             window: front,
+            holder,
             process,
             key: None,
             name,
@@ -2307,6 +2353,7 @@ impl PillApp {
             return;
         };
         let (at, name) = (recovery.window, recovery.name.clone());
+        let (seen, holder) = (recovery.key, recovery.holder);
         match nav {
             Nav::Up => {
                 recovery.focus = recovery.focus.saturating_sub(1);
@@ -2334,22 +2381,22 @@ impl PillApp {
                     _ => {}
                 }
                 let path = recovery.path.clone();
-                let Some(app) = self.tasks.recovered().cloned() else {
+                let app = self.tasks.recovered().cloned();
+                let Some((app, seen)) = app.zip(seen) else {
                     return self.complain(format!("{name} is no longer running"), now);
                 };
-                let key = Some(app.main().key);
+                let key = Some(seen);
+                let closing = closing_with(&app, seen, (at, holder));
                 match way {
-                    Way::Close if app.windows.is_empty() => {
-                        self.complain(format!("{name} has no window to close"), now);
-                    }
-                    Way::Close => self.give(ctx, key, name, Order::Close(closing(&app, None))),
+                    Way::Close => self.give(ctx, key, name, Order::Close(closing)),
                     Way::Restart => {
                         if let Some(start) = self.way_to_start(&path) {
-                            self.give(ctx, key, name, Order::Restart(closing(&app, None), start));
+                            self.give(ctx, key, name, Order::Restart(closing, start));
                         }
                     }
                     Way::End => {
-                        if let Some(why) = app.main().facts.never {
+                        let ends = concerned(&app, seen);
+                        if let Some(why) = ends.first().and_then(|first| first.facts.never) {
                             return self.complain(
                                 format!("Tiddy does not end {name}: {}", why.text()),
                                 now,
@@ -2362,10 +2409,7 @@ impl PillApp {
                             return;
                         }
                         recovery.asked = false;
-                        let ends = app
-                            .own()
-                            .into_iter()
-                            .filter(|one| one.facts.never.is_none());
+                        let ends = ends.into_iter().filter(|one| one.facts.never.is_none());
                         let ends = ends.map(Chosen::from).collect();
                         self.give(ctx, key, name, Order::End(ends));
                     }
@@ -3225,6 +3269,7 @@ mod tests {
         let window = |(handle, title): &(isize, &str)| Window {
             handle: *handle,
             title: (*title).to_owned(),
+            holder: 0,
             hung: false,
             minimized: false,
         };
@@ -3295,6 +3340,52 @@ mod tests {
         let entry = tab.entry(tab.rows[place].id).expect("a program");
         tab.lists.as_mut().expect("the lists").choose(entry);
         tab.fill();
+    }
+
+    #[test]
+    fn closing_the_chosen_goes_ahead_wherever_the_focus_is() {
+        let mut tab = to_prepare();
+        choose(&mut tab, 1);
+        let app = tab.chosen()[0].clone();
+        let key = app.main().key;
+        let all = vec![(app.name().to_owned(), closing(&app, None))];
+        // The focus is still on the row that was ticked.
+        assert_eq!(tab.mark(Some(key), &Order::CloseAll(all)), Some(vec![key]));
+        assert!(tab.busy.contains_key(&key));
+        // One that is being closed is not asked twice, but can be ended.
+        let again = Order::Close(closing(&app, None));
+        assert_eq!(tab.mark(Some(key), &again), None);
+        assert_eq!(
+            tab.mark(Some(key), &Order::End(Vec::new())),
+            Some(vec![key])
+        );
+    }
+
+    #[test]
+    fn a_game_among_a_launchers_processes_stands_for_itself() {
+        let launcher = app(
+            &[(1, "Launcher")],
+            vec![
+                one(10, 1, 5, r"C:\l\launcher.exe"),
+                one(11, 10, 6, r"C:\l\launcher.exe"),
+                one(12, 10, 7, r"C:\g\game.exe"),
+                one(13, 12, 8, r"C:\g\game.exe"),
+            ],
+        );
+        let ids = |key: Key| -> Vec<u32> {
+            concerned(&launcher, key)
+                .iter()
+                .map(|one| one.key.id)
+                .collect()
+        };
+        assert_eq!(ids(Key { id: 12, born: 7 }), [12, 13]);
+        assert_eq!(ids(Key { id: 10, born: 5 }), [10, 11]);
+        assert!(ids(Key { id: 12, born: 9 }).is_empty());
+        let game = closing_with(&launcher, Key { id: 12, born: 7 }, (99, 12));
+        assert_eq!(game.windows, [(99, 12)]);
+        assert_eq!(game.app[0].key.id, 12);
+        let itself = closing_with(&launcher, Key { id: 10, born: 5 }, (99, 10));
+        assert_eq!(itself.windows, [(1, 0), (99, 10)]);
     }
 
     #[test]

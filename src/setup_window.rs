@@ -109,7 +109,13 @@ fn is_open_elsewhere() -> bool {
     use windows::core::w;
     // SAFETY: the name is a static null-terminated string, and the handle is
     // closed again at once.
-    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("Local\\TiddySetupWindow")) } {
+    match unsafe {
+        OpenMutexW(
+            SYNCHRONIZATION_SYNCHRONIZE,
+            false,
+            w!("Local\\TiddySetupWindow"),
+        )
+    } {
         Ok(mutex) => {
             // SAFETY: as above.
             let _ = unsafe { CloseHandle(mutex) };

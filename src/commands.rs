@@ -38,7 +38,8 @@ pub enum Command {
     /// Has Spotifast do something.
     Spotifast(Order),
     /// Asks an app's windows to close.
-    Close(Vec<isize>),
+    /// Asks these windows to close, each seen with the process beside it.
+    Close(Vec<(isize, u32)>),
     Power(PowerAction),
     CloseTiddy,
 }
@@ -72,7 +73,8 @@ pub struct Matches {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Running {
     pub name: String,
-    pub windows: Vec<isize>,
+    /// Each with the number of the process that made it.
+    pub windows: Vec<(isize, u32)>,
 }
 
 type Entry = (&'static [&'static str], &'static str, Command);
@@ -316,7 +318,8 @@ pub fn running() -> Vec<Running> {
     use windows::Win32::UI::WindowsAndMessaging::{
         GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, WS_EX_TOOLWINDOW,
     };
-    let mut apps: Vec<Running> = Vec::new();
+    // Each with its program's path.
+    let mut apps: Vec<(String, Running)> = Vec::new();
     for at in window::top_level() {
         if !window::is_visible(at) {
             continue;
@@ -340,19 +343,23 @@ pub fn running() -> Vec<Running> {
         if aside || title.is_empty() {
             continue;
         }
-        let path = window::program_of(window::process_id(at));
+        let id = window::process_id(at);
+        let path = window::program_of(id);
         let program = window::file_name(&path);
         if program.is_empty() || NEVER_CLOSE.contains(&program.as_str()) {
             continue;
         }
         // Store apps all sit in windows of the same Windows program.
         let name = if program == "applicationframehost.exe" { title } else { name_of(&path) };
-        match apps.iter_mut().find(|app| app.name == name) {
-            Some(app) => app.windows.push(at),
-            None => apps.push(Running { name, windows: vec![at] }),
+        // Two programs can go by one name, and each is an app of its own;
+        // so is every window of a Store app.
+        let hosted = program == "applicationframehost.exe";
+        match apps.iter_mut().find(|(known, _)| *known == path && !hosted) {
+            Some((_, app)) => app.windows.push((at, id)),
+            None => apps.push((path, Running { name, windows: vec![(at, id)] })),
         }
     }
-    apps
+    apps.into_iter().map(|(_, app)| app).collect()
 }
 
 /// A program's name from its path: `C:\a\notepad.exe` is Notepad.
@@ -369,11 +376,15 @@ fn name_of(path: &str) -> String {
 /// Asks each window to close, as its own close button does. An app with
 /// unsaved work can still ask about it, and nothing is ended by force.
 /// Returns whether any window took the request.
-pub fn close(windows: &[isize]) -> bool {
+pub fn close(windows: &[(isize, u32)]) -> bool {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
     let mut asked = false;
-    for &window in windows {
+    for &(window, process) in windows {
+        // Its number may have gone to another program's window meanwhile.
+        if crate::peek::window::process_id(window) != process {
+            continue;
+        }
         // SAFETY: posting to a window that is gone fails and does nothing.
         asked |= unsafe { PostMessageW(Some(HWND(window as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok();
     }
@@ -424,7 +435,7 @@ mod tests {
             let ends = ["sleep", "restart", "shutdown", "sign out", "quit"].contains(&names[0]);
             assert_eq!(command.asks(), ends, "{}", names[0]);
         }
-        assert!(Command::Close(vec![1]).asks());
+        assert!(Command::Close(vec![(1, 1)]).asks());
     }
 
     #[test]
@@ -439,8 +450,8 @@ mod tests {
     #[test]
     fn close_finds_open_apps_by_their_short_names() {
         let running = [
-            Running { name: "Discord".into(), windows: vec![7, 8] },
-            Running { name: "Notepad".into(), windows: vec![9] },
+            Running { name: "Discord".into(), windows: vec![(7, 1), (8, 1)] },
+            Running { name: "Notepad".into(), windows: vec![(9, 2)] },
         ];
         let titles = |query: &str| -> Vec<String> {
             matching(query, &[], &running, false).first.into_iter().map(|row| row.title).collect()

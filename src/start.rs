@@ -91,7 +91,12 @@ mod tests {
         assert!(!is_skipped(&[], false, false));
         // A restart Tiddy itself asked for, through the same task.
         assert!(!is_skipped(&[], true, true));
-        for other in ["--after-update 1234", "--control C:/test", "--welcome", "--start"] {
+        for other in [
+            "--after-update 1234",
+            "--control C:/test",
+            "--welcome",
+            "--start",
+        ] {
             assert!(!is_skipped(&words(other), true, false), "{other}");
         }
     }
@@ -99,7 +104,10 @@ mod tests {
     #[test]
     fn a_test_copy_keeps_away_from_the_owners_settings() {
         let owner = Path::new(r"C:\Users\Jo\AppData\Local");
-        assert!(is_owners(Some(Path::new(r"c:\users\jo\appdata\local")), Some(owner)));
+        assert!(is_owners(
+            Some(Path::new(r"c:\users\jo\appdata\local")),
+            Some(owner)
+        ));
         assert!(is_owners(None, Some(owner)));
         assert!(!is_owners(Some(Path::new(r"D:\test\data")), Some(owner)));
     }

@@ -295,10 +295,25 @@ fn close_all(all: &[(String, Closing)]) -> Vec<(String, Outcome)> {
 /// Asks the windows to close, and watches what they do for up to `wait`.
 fn close(closing: &Closing, wait: Duration) -> Outcome {
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-    let there = |(at, id): &(isize, u32)| window::exists(*at) && window::process_id(*at) == *id;
+    // Many an app hides its window when asked to close it, and goes on.
+    let there = |(at, id): &(isize, u32)| {
+        window::exists(*at) && window::process_id(*at) == *id && window::is_visible(*at)
+    };
     let open: Vec<_> = closing.windows.iter().copied().filter(there).collect();
     if open.is_empty() {
-        return Outcome::AlreadyGone;
+        // The app may have made itself another window since it was looked
+        // at: it is only gone if its process is.
+        let runs = closing.app.first().is_some_and(|first| {
+            let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+            match the_same(first.key, rights) {
+                Ok(process) => !has_ended(&process),
+                Err(outcome) => outcome != Outcome::AlreadyGone,
+            }
+        });
+        return match runs && !closing.one_window {
+            true => Outcome::InBackground,
+            false => Outcome::AlreadyGone,
+        };
     }
     // Held open, so that no other process can take their numbers.
     let app: Vec<Handle> = closing
@@ -498,6 +513,28 @@ mod tests {
         assert_eq!(each[1].1, Outcome::Refused(Why::Unknown));
         assert!(child.try_wait().expect("its state").is_none());
         child.kill().expect("it ends");
+    }
+
+    #[test]
+    fn what_still_runs_without_its_window_is_not_started_again() {
+        let mut child = idler();
+        let closing = Closing {
+            app: vec![chosen(&child)],
+            ..Closing::default()
+        };
+        assert_eq!(close(&closing, CLOSE_WAIT), Outcome::InBackground);
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tell = started.clone();
+        let launch: Launch = Box::new(move || {
+            tell.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        });
+        let mut order = Order::Restart(closing.clone(), launch);
+        assert_eq!(carry_out(&mut order, false), Outcome::InBackground);
+        assert!(!started.load(std::sync::atomic::Ordering::Relaxed));
+        child.kill().expect("our own child");
+        let _ = child.wait();
+        assert_eq!(close(&closing, CLOSE_WAIT), Outcome::AlreadyGone);
     }
 
     #[test]

@@ -153,7 +153,7 @@ impl Stays {
             Stays::Never(Why::Security) => "It keeps this PC secure",
             Stays::Never(Why::AntiCheat) => "A game's anti-cheat needs it",
             Stays::Never(Why::Shell) => "It draws your desktop",
-            Stays::Never(Why::Unknown) => "Windows does not say what it is",
+            Stays::Never(Why::Unknown | Why::Frames) => "Windows does not say what it is",
             Stays::Never(Why::Critical | Why::System | Why::Protected) => "It belongs to Windows",
         }
     }
@@ -164,7 +164,8 @@ impl Stays {
 pub fn stays(app: &App, lists: &Lists, game: bool) -> Option<Stays> {
     let facts = &app.main().facts;
     let never = app.own().into_iter().find_map(|one| one.facts.never);
-    if let Some(why) = never {
+    // Which Store app is in the window is not known.
+    if let Some(why) = never.filter(|why| *why != Why::Frames) {
         return Some(Stays::Never(why));
     }
     let program = identity(&facts.path);

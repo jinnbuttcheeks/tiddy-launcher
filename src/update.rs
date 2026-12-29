@@ -307,7 +307,10 @@ pub fn install(source: &Source, version: Version, data_dir: &Path) -> Result<(),
     let ordinary = crate::autostart::install_path().filter(|program| elevated && program.is_file());
     if let Some(ordinary) = ordinary.as_deref().and_then(Path::parent) {
         let there = programs_in(ordinary);
-        let files: Vec<_> = files.into_iter().filter(|(name, _)| there.contains(name)).collect();
+        let files: Vec<_> = files
+            .into_iter()
+            .filter(|(name, _)| there.contains(name))
+            .collect();
         let _ = crate::installer::place(ordinary, &files);
     }
     let mut state: State = crate::store::load(data_dir, FILE);
