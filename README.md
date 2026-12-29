@@ -85,7 +85,10 @@ run it.** That is the whole setup. The first run:
   games and the game folders on your drives
 - opens once to say it is ready
 
-No administrator rights, no settings to fill in. Or from PowerShell:
+No administrator rights, no settings to fill in. The programs are not
+signed, so Windows SmartScreen may warn about an unknown publisher; the
+release's `SHA256SUMS` lets you check that the download is the one GitHub
+built from this code. Or from PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/jinnbuttcheeks/tiddy-launcher/main/install.ps1 | iex
