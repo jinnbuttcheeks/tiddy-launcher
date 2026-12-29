@@ -98,6 +98,11 @@ fn gone(name: &str) -> String {
 fn worker() -> Sender<Job> {
     let (sender, jobs) = channel::<Job>();
     crate::quiet::spawn("tiddy-open", move || {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        // What Windows opens some files with needs it. The thread lives as
+        // long as Tiddy does.
+        // SAFETY: the first call on a thread that is new.
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         for job in jobs {
             job();
         }

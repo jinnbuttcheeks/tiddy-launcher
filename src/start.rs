@@ -35,10 +35,124 @@ pub fn is_skipped(args: &[String], shift: bool, restarting: bool) -> bool {
 }
 
 /// Runs Tiddy, and with it every program it starts, at the ordinary
-/// priority. Task Scheduler starts programs below it unless told otherwise,
-/// and a game started by Steam started by Tiddy would inherit that. Returns
-/// whether anything had to be changed.
+/// priority for the processor, the disk and memory. Task Scheduler starts
+/// programs below all three unless told otherwise, and a game started by
+/// Steam started by Tiddy would inherit that. Returns whether anything had
+/// to be changed.
 pub fn at_ordinary_priority() -> bool {
+    let processor = ordinary_processor_priority();
+    let disk = ordinary_disk_priority();
+    let memory = ordinary_memory_priority();
+    processor || disk || memory
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(
+        process: windows::Win32::Foundation::HANDLE,
+        class: u32,
+        information: *mut core::ffi::c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+    fn NtSetInformationProcess(
+        process: windows::Win32::Foundation::HANDLE,
+        class: u32,
+        information: *const core::ffi::c_void,
+        length: u32,
+    ) -> i32;
+}
+
+/// `ProcessIoPriority`, and the ordinary one of its values.
+const IO_PRIORITY: u32 = 33;
+const IO_NORMAL: u32 = 2;
+
+/// How soon this process gets its turn at the disk: 2 is ordinary, and what
+/// is less waits for everybody else.
+fn disk_priority() -> Option<u32> {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut now = 0_u32;
+    // SAFETY: about this process only; the number is a local of the size
+    // given.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            GetCurrentProcess(),
+            IO_PRIORITY,
+            (&raw mut now).cast(),
+            size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    (status >= 0).then_some(now)
+}
+
+fn set_disk_priority(priority: u32) -> bool {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: as above.
+    let status = unsafe {
+        NtSetInformationProcess(
+            GetCurrentProcess(),
+            IO_PRIORITY,
+            (&raw const priority).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    status >= 0
+}
+
+fn ordinary_disk_priority() -> bool {
+    disk_priority().is_some_and(|now| now < IO_NORMAL) && set_disk_priority(IO_NORMAL)
+}
+
+/// How long what this process has in memory is kept there when it runs
+/// short: 5 is ordinary, and what is less goes first.
+fn memory_priority() -> Option<u32> {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessInformation, MEMORY_PRIORITY_INFORMATION,
+        ProcessMemoryPriority,
+    };
+    let mut now = MEMORY_PRIORITY_INFORMATION::default();
+    // SAFETY: about this process only; the structure is a local of the size
+    // given.
+    unsafe {
+        GetProcessInformation(
+            GetCurrentProcess(),
+            ProcessMemoryPriority,
+            (&raw mut now).cast(),
+            size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+        )
+    }
+    .is_ok()
+    .then_some(now.MemoryPriority.0)
+}
+
+fn set_memory_priority(priority: u32) -> bool {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, MEMORY_PRIORITY, MEMORY_PRIORITY_INFORMATION, ProcessMemoryPriority,
+        SetProcessInformation,
+    };
+    let new = MEMORY_PRIORITY_INFORMATION {
+        MemoryPriority: MEMORY_PRIORITY(priority),
+    };
+    // SAFETY: as above.
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessMemoryPriority,
+            (&raw const new).cast(),
+            size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+        )
+    }
+    .is_ok()
+}
+
+fn ordinary_memory_priority() -> bool {
+    use windows::Win32::System::Threading::MEMORY_PRIORITY_NORMAL;
+    memory_priority().is_some_and(|now| now < MEMORY_PRIORITY_NORMAL.0)
+        && set_memory_priority(MEMORY_PRIORITY_NORMAL.0)
+}
+
+fn ordinary_processor_priority() -> bool {
     use windows::Win32::System::Threading::{
         BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, IDLE_PRIORITY_CLASS,
         NORMAL_PRIORITY_CLASS, SetPriorityClass,
@@ -65,6 +179,16 @@ pub fn is_owners(local: Option<&Path>, owner: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As Task Scheduler starts it.
+    #[test]
+    fn a_low_priority_for_disk_and_memory_is_made_ordinary() {
+        assert!(set_disk_priority(1) && set_memory_priority(2));
+        assert_eq!((disk_priority(), memory_priority()), (Some(1), Some(2)));
+        assert!(at_ordinary_priority());
+        assert_eq!((disk_priority(), memory_priority()), (Some(2), Some(5)));
+        assert!(!at_ordinary_priority());
+    }
 
     fn words(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_owned).collect()

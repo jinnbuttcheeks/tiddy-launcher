@@ -607,10 +607,11 @@ pub fn apply(
     let applied = match restarted {
         Ok(applied) => applied,
         Err(error) => {
-            // Anything else in the file by now was put there by RustyFiles.
-            let ours = shell.read().is_ok_and(|now| now == new);
-            // The backup stays if the file could not be put back.
-            if !ours || shell.write(read).is_ok() {
+            // Anything else in the file by now was put there by RustyFiles,
+            // which may have made it from the new layout. The backup goes
+            // only if the file is as it was.
+            let now = shell.read().unwrap_or_default();
+            if now == read || (now == new && shell.write(read).is_ok()) {
                 shell.discard(&backup);
             }
             return Err(error);
@@ -1575,6 +1576,7 @@ mod tests {
         /// What RustyFiles writes when it restarts, if anything.
         rewrites_to: Option<String>,
         restart_fails: bool,
+        guard_fails: bool,
         backups: RefCell<Vec<String>>,
         /// What starting the guard needs was got while the host was alive.
         prepared: std::cell::Cell<bool>,
@@ -1591,6 +1593,7 @@ mod tests {
                 comes_back: true,
                 rewrites_to: None,
                 restart_fails: false,
+                guard_fails: false,
                 backups: RefCell::default(),
                 prepared: std::cell::Cell::new(false),
                 ended: std::cell::Cell::new(false),
@@ -1648,7 +1651,7 @@ mod tests {
         }
         fn start_guard(&self, _old: &Host) -> Result<(), String> {
             self.steps.borrow_mut().push("start guard".into());
-            if self.prepared.get() {
+            if self.prepared.get() && !self.guard_fails {
                 Ok(())
             } else {
                 Err("no shell is running to start it from".into())
@@ -1730,6 +1733,16 @@ mod tests {
         assert_eq!(*fake.file.borrow(), MADE);
         // A backup left here would be what the next Put back goes to.
         assert!(fake.backups.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_backup_stays_when_a_late_desktop_kept_the_new_layout() {
+        let mut fake = Fake::new(MADE);
+        (fake.comes_back, fake.guard_fails) = (false, true);
+        fake.rewrites_to = Some(tidied() + " ");
+        let (result, _) = run(&fake, MADE, &tidied(), None);
+        assert!(result.is_err());
+        assert_eq!(*fake.backups.borrow(), ["copy"]);
     }
 
     #[test]

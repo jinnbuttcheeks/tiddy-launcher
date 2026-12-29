@@ -309,7 +309,9 @@ unsafe extern "system" fn tray_proc(
     // own thread.
     unsafe {
         if !WANTED.load(Ordering::Relaxed) {
-            // The icon was taken away: take this procedure away too.
+            // The icon was taken away: take this procedure away too, and the
+            // timer nobody would stop after it.
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), TIMER);
             let _ = RemoveWindowSubclass(hwnd, Some(tray_proc), id);
             return DefSubclassProc(hwnd, message, wparam, lparam);
         }

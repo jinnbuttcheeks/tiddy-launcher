@@ -296,6 +296,16 @@ pub fn today() -> String {
     format!("{:04}-{:02}-{:02}", now.wYear, now.wMonth, now.wDay)
 }
 
+/// What was asked of the registry, or `None` if there is no such thing. That
+/// it could not be read is something else: the item may well be there.
+fn there<T>(asked: std::io::Result<T>) -> Result<Option<T>, String> {
+    match asked {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("the registry could not be read: {error}")),
+    }
+}
+
 fn hive(hive: Hive) -> RegKey {
     RegKey::predef(match hive {
         Hive::User => HKEY_CURRENT_USER,
@@ -395,18 +405,22 @@ impl System for Windows {
                     .map(|value| value.bytes.to_vec());
                 Ok(Some(Value::Startup { flag }))
             }
-            Target::Packaged { family, task } => Ok(hive(Hive::User)
-                .open_subkey_with_flags(packaged_path(family, task), KEY_READ)
-                .ok()
-                .and_then(|key| key.get_value::<u32, _>("State").ok())
-                .map(|state| Value::Packaged { state })),
-            Target::Service { name, .. } => {
-                let Ok(key) = hive(Hive::Machine)
-                    .open_subkey_with_flags(format!(r"{SERVICES}\{name}"), KEY_READ)
-                else {
+            Target::Packaged { family, task } => {
+                let key = hive(Hive::User)
+                    .open_subkey_with_flags(packaged_path(family, task), KEY_READ);
+                let Some(key) = there(key)? else {
                     return Ok(None);
                 };
-                let Ok(start) = key.get_value::<u32, _>("Start") else {
+                let state = there(key.get_value::<u32, _>("State"))?;
+                Ok(state.map(|state| Value::Packaged { state }))
+            }
+            Target::Service { name, .. } => {
+                let key = hive(Hive::Machine)
+                    .open_subkey_with_flags(format!(r"{SERVICES}\{name}"), KEY_READ);
+                let Some(key) = there(key)? else {
+                    return Ok(None);
+                };
+                let Some(start) = there(key.get_value::<u32, _>("Start"))? else {
                     return Ok(None);
                 };
                 let delayed = start == START_AUTOMATIC
@@ -572,6 +586,15 @@ impl System for Windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_cannot_be_read_does_not_count_as_gone() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(there(Ok(1)), Ok(Some(1)));
+        let failed = |kind| there::<u32>(Err(Error::from(kind)));
+        assert_eq!(failed(ErrorKind::NotFound), Ok(None));
+        assert!(failed(ErrorKind::PermissionDenied).is_err());
+    }
 
     #[test]
     fn a_task_is_enabled_unless_its_settings_say_otherwise() {

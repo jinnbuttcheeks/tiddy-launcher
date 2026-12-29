@@ -14,9 +14,11 @@
 //! It asks who is calling, but any program of the owner's can start the
 //! launcher and act through it, so the four requests are taken to be open
 //! to all of them. The worst that can come of one is that a catalog item is
-//! turned off or on. Every value the helper writes comes from the catalog
-//! built into it, from its own record, or from an older record that says
-//! what is usual for the item. It writes files only in [`records_folder`],
+//! turned off or on. Every value the helper writes for the whole PC comes
+//! from the catalog built into it, from its own record, or from an older
+//! record that says what is usual for the item; one for the owner's account,
+//! which any program of theirs could write itself, may come from a record in
+//! the owner's folder. It writes files only in [`records_folder`],
 //! which other programs cannot change, and nothing a caller sent goes into
 //! them.
 

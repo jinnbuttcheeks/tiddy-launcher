@@ -173,6 +173,8 @@ pub fn enable(exe: &Path, admin: bool) -> Result<Method, String> {
     if reg(&[
         "add", RUN_KEY, "/v", name(), "/t", "REG_SZ", "/d", &command, "/f",
     ]) {
+        // One that is still there would start another copy.
+        schtasks(&["/Delete", "/TN", name(), "/F"]);
         Ok(Method::RunKey)
     } else {
         Err("Windows would not register Tiddy to start at sign-in.".to_owned())

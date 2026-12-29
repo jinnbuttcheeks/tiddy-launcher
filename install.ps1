@@ -38,6 +38,10 @@ $entry = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Unins
 $target = if ($entry.InstallLocation) { $entry.InstallLocation } else { Join-Path $env:LOCALAPPDATA 'Programs\Tiddy' }
 $installed = Join-Path $target 'tiddy.exe'
 if (-not (Test-Path $installed)) { throw 'Tiddy was not installed.' }
+# Releases before 0.8 leave the copy that is running as it is.
+Get-Process tiddy -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -and (Split-Path $_.Path) -eq $target } |
+    Stop-Process -Force
 Start-Process -FilePath $installed -ArgumentList '--start', '--welcome'
 Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue
 "Tiddy $($release.tag_name) is installed. Rest the pointer on the bar at the top of the screen."

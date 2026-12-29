@@ -157,10 +157,15 @@ fn lock_within<T>(mutex: &Mutex<T>, patience: Duration) -> Option<MutexGuard<'_,
 struct Cycles(Vec<Instant>);
 
 impl Cycles {
+    fn is_free(&self, now: Instant) -> bool {
+        let recent = |then: &&Instant| now.saturating_duration_since(**then) < CYCLE_TIME;
+        self.0.iter().filter(recent).count() < CYCLES
+    }
+
     fn may(&mut self, now: Instant) -> bool {
         self.0
             .retain(|&then| now.saturating_duration_since(then) < CYCLE_TIME);
-        let may = self.0.len() < CYCLES;
+        let may = self.is_free(now);
         if may {
             self.0.push(now);
         }
@@ -277,6 +282,9 @@ struct Docked {
     page: Rect,
     button_down: bool,
     corrected: Instant,
+    /// Its styles were put right without hiding it, so that the taskbar may
+    /// still show a button for it.
+    button: bool,
     /// The window that had the keyboard before Spotifast opened its own,
     /// and when that was.
     keyboard_of: Option<(isize, Instant)>,
@@ -318,7 +326,13 @@ impl Worker {
                 }
             } else if let Some((page, shortcut)) = self.postponed.take() {
                 match self.receiver.recv_timeout(CORRECT) {
-                    Ok(command) => command,
+                    Ok(command) => {
+                        // These say nothing about whether it is wanted.
+                        if matches!(command, Command::Keyboard | Command::Stirred) {
+                            self.postponed = Some((page, shortcut));
+                        }
+                        command
+                    }
                     Err(RecvTimeoutError::Timeout) => Command::Show { page, shortcut },
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
@@ -417,10 +431,21 @@ impl Worker {
         }
         self.watch = None;
         self.unfinished = false;
-        if !lay(target, page, self.own, new) {
+        // In the panel already, it may have got its button back since the
+        // last look.
+        let left = !new && self.docked.as_ref().is_some_and(|docked| docked.button);
+        let button = !new && (left || on_taskbar(extended_style(target)));
+        let unseen = new || (button && self.cycles.may(Instant::now()));
+        let had_keyboard = !new && unseen && window::front_as(target) == target;
+        if !lay(target, page, self.own, unseen, left) {
             return;
         }
+        if had_keyboard {
+            window::bring_forward(target);
+            order_below(target, self.own);
+        }
         self.docked = Some(Docked {
+            button: button && !unseen,
             window: target,
             page,
             button_down: mouse_button_down(),
@@ -566,11 +591,18 @@ impl Worker {
         // Minimized, say by a key for the whole desktop, it comes back: it
         // has nowhere else to be found.
         let minimized = is_minimized(target);
-        if (minimized || !is_laid(target, page, own)) && docked.corrected.elapsed() >= CORRECT {
+        let left = docked.button;
+        // One that is where it should be, but for its button, waits until it
+        // may be hidden for that again.
+        let wrong = minimized || !is_laid(target, page, own);
+        if (wrong || (left && self.cycles.is_free(Instant::now())))
+            && docked.corrected.elapsed() >= CORRECT
+        {
             docked.corrected = Instant::now();
             let extended = extended_style(target);
-            let button = on_taskbar(extended);
+            let button = left || on_taskbar(extended);
             let unseen = minimized || (button && self.cycles.may(Instant::now()));
+            docked.button = button && !unseen;
             let had_keyboard = window::front_as(target) == target;
             let say = || {
                 format!(
@@ -584,7 +616,7 @@ impl Worker {
             } else {
                 diagnostics::note(Kind::Spotifast, say);
             }
-            lay(target, page, own, unseen);
+            lay(target, page, own, unseen, left);
             // Hidden, it lost the keyboard.
             if unseen && had_keyboard && !minimized {
                 window::bring_forward(target);
@@ -726,9 +758,9 @@ fn is_laid(target: isize, page: Rect, own: isize) -> bool {
 /// Lays the window on `page` without its frame, just below Tiddy's window,
 /// which has a hole there. It never gets the keyboard by this, and a click
 /// on it does not give it the keyboard either. With `unseen` it is out of
-/// sight until it is in place, and a button it has on the taskbar goes.
-/// Returns whether it was laid: not any more once Tiddy is closing.
-fn lay(target: isize, page: Rect, own: isize, unseen: bool) -> bool {
+/// sight until it is in place, and a button it has on the taskbar goes, even
+/// one `left` there from before its styles were last put right. Returns whether it was laid: not any more once Tiddy is closing.
+fn lay(target: isize, page: Rect, own: isize, unseen: bool, left: bool) -> bool {
     let _place = held();
     if ENDING.load(Ordering::Acquire) {
         return false;
@@ -740,6 +772,10 @@ fn lay(target: isize, page: Rect, own: isize, unseen: bool) -> bool {
         // Before the styles: a taskbar is told that a window went only if it
         // was one with a button when it was hidden.
         if unseen {
+            if left {
+                let with_button = (extended_style(target) & !CHANGED) | WS_EX_APPWINDOW.0;
+                set_styles(target, style(target), with_button);
+            }
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
         set_styles(
@@ -1187,7 +1223,7 @@ mod tests {
             let held = look(target).unwrap();
 
             // Into the panel: the button goes.
-            assert!(lay(target, page, own_raw, true));
+            assert!(lay(target, page, own_raw, true, false));
             let news = told(shell, target);
             assert_eq!(news.last(), Some(&GONE), "{news:?}");
             assert!(is_laid(target, page, own_raw));
@@ -1204,15 +1240,21 @@ mod tests {
             let before = told(shell, target);
             // As it was put right before: nobody hears that the button is to
             // go.
-            lay(target, page, own_raw, false);
+            lay(target, page, own_raw, false, false);
             let quiet = told(shell, target);
             println!("after the rewrite {before:?}, put right without hiding {quiet:?}");
             assert!(!quiet.contains(&GONE), "{quiet:?}");
 
+            // The button that was left goes later.
+            lay(target, page, own_raw, true, true);
+            let news = told(shell, target);
+            assert_eq!(news.last(), Some(&GONE), "{news:?}");
+            assert!(is_laid(target, page, own_raw));
+
             rewrite();
             told(shell, target);
             assert!(on_taskbar(extended_style(target)));
-            lay(target, page, own_raw, true);
+            lay(target, page, own_raw, true, false);
             let news = told(shell, target);
             assert_eq!(news.last(), Some(&GONE), "{news:?}");
             assert!(is_laid(target, page, own_raw));

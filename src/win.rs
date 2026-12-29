@@ -367,9 +367,11 @@ impl Win {
         self.show_as(SW_HIDE);
         note(Kind::Window, || "hidden for a full-screen program".to_owned());
         crate::quiet::ring();
-        // Whoever asked just before saw a window that was not hidden yet.
+        // Whoever asked just before saw a window that was not hidden yet, or
+        // had it shown before it was hidden. Asked for last, showing wins.
         if self.is_summoned() {
-            self.show_quietly();
+            self.shared.hidden.store(false, Ordering::SeqCst);
+            self.show_as(SW_SHOWNOACTIVATE);
         }
     }
 

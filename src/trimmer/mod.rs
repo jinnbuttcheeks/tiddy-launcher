@@ -334,10 +334,18 @@ impl<'a, S: System> Trimmer<'a, S> {
         }
         self.ensure_restore_point()?;
         let after = now.turned_off_for(&item.target, self.system.filetime());
+        // What an older version recorded where the helper trusts it only
+        // partly is still what the owner had, and not the value now.
+        let earlier = item
+            .target
+            .needs_admin()
+            .then(|| self.original(item).ok())
+            .flatten();
+        let before = earlier.unwrap_or_else(|| now.clone());
         // An item turned off earlier that came on again still has its first
         // original on record, which a change that fails must not close.
         let open_before = self.journal.original(id).is_some();
-        self.record(item, Action::Apply, &now, &after)?;
+        self.record(item, Action::Apply, &before, &after)?;
         self.write(item, &after).inspect_err(|_| {
             // A change that did not happen must not stay on record as one
             // to undo. If the item is exactly as it was, say so.
@@ -971,6 +979,29 @@ mod tests {
         trimmer.revert("setting.telemetry").unwrap();
         assert_eq!(trimmer.system.value(&telemetry), Some(odd));
         assert!(trimmer.journal.outstanding().is_empty());
+    }
+
+    #[test]
+    fn turning_an_item_off_again_keeps_what_an_older_version_recorded() {
+        let catalog = Catalog::shipped();
+        let telemetry = target(&catalog, "setting.telemetry");
+        let (own, protected) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let first = Value::Setting { data: Some(3) };
+        Journal::open(&folders(&own))
+            .append(applied("setting.telemetry", first.clone()))
+            .unwrap();
+        // Something else turned it on again, a little differently.
+        let system = FakeSystem {
+            elevated: true,
+            ..FakeSystem::default()
+        }
+        .with(&telemetry, Value::Setting { data: Some(1) });
+        let journal = || Journal::with_protected(&folders(&own), protected.path(), true);
+        let mut trimmer = Trimmer::new(&catalog, system, journal());
+        trimmer.apply("setting.telemetry").unwrap();
+        let mut trimmer = Trimmer::new(&catalog, trimmer.system, journal());
+        trimmer.revert("setting.telemetry").unwrap();
+        assert_eq!(trimmer.system.value(&telemetry), Some(first));
     }
 
     #[test]

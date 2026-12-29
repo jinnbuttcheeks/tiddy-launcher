@@ -184,8 +184,11 @@ impl Desk for Windows {
     }
 
     fn is_minimized(&self) -> bool {
-        // SAFETY: a question about Tiddy's own window.
-        unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(self.0) }.as_bool()
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+        // One that is hidden for a full-screen program is not brought back:
+        // it is put right when it is shown again.
+        // SAFETY: questions about Tiddy's own window.
+        unsafe { IsIconic(self.0).as_bool() && IsWindowVisible(self.0).as_bool() }
     }
 
     fn bring_back(&self) {

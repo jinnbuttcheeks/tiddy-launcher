@@ -124,8 +124,8 @@ fn note(own: isize, foreground: Foreground) {
     // SAFETY: GetForegroundWindow takes no arguments.
     let front = unsafe { GetForegroundWindow() }.0 as isize;
     let full = if front == own {
-        // Unless that game has gone meanwhile, or no longer fills its
-        // display: nothing says so while Tiddy stays in front.
+        // Unless that game has gone meanwhile or was minimized: nothing
+        // says so while Tiddy stays in front.
         let game = FULL_SCREEN_WINDOW.load(std::sync::atomic::Ordering::Relaxed);
         full_screen_in_front() && still_draws(game)
     } else {
