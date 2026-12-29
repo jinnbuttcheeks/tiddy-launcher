@@ -69,6 +69,9 @@ pub struct Settings {
     /// After how many seconds without an answer the pill says that a game
     /// hangs. 0 for never; then nothing looks for it either.
     pub hang_notice_seconds: u64,
+    /// Once a game is over, the pill offers to open the apps again that
+    /// Tiddy closed. Nothing is opened without a press.
+    pub offer_reopen: bool,
     /// Hide the pill whenever a full-screen program is in front, borderless
     /// ones included. The hotkey and the controller still bring it up.
     pub hide_over_games: bool,
@@ -228,6 +231,7 @@ impl Default for Settings {
             recovery_hotkey: "Ctrl+Shift+F12".to_owned(),
             tasks_refresh_ms: 1000,
             hang_notice_seconds: 30,
+            offer_reopen: true,
             hide_over_games: false,
             tray_icon: true,
             baseline_processes: 221,

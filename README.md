@@ -354,6 +354,29 @@ anti-cheat programs, and anything that Windows does not identify always stay
 open. An app without a window is not listed, since it cannot be asked to
 close.
 
+### Open them again afterwards
+
+When a game, or anything else that filled the screen, has ended, the pill
+grows and offers to open the apps again that **Close Selected** closed:
+
+- **Reopen** opens them. One that is open already is left alone.
+- **Choose** shows the list, to tick which ones to open.
+- **Not now** puts the offer away. It also goes by itself after 20 seconds.
+
+The list stays under **Reopen** on the Prepare page until Tiddy exits; it is
+never written to disk. An app you closed on its own from Tasks is on it too,
+but not ticked. Nothing is opened without a press, and Tiddy says so if an
+app does not open.
+
+Only the app is opened: unsaved work cannot come back, and neither can the
+documents that were open unless the app brings them back itself. Tiddy starts
+an app as it does from its own list, so one that it does not know how to
+start is named and stays closed. An app that took more than a few seconds to
+close, because it asked about unsaved work, is not on the list. A game played
+in a window does not bring the offer up.
+
+**Offer to reopen apps after a game** in Settings turns the offer off.
+
 ### When a game hangs
 
 When a game, or anything else that fills the screen, has not answered for

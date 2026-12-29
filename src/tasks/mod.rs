@@ -9,6 +9,7 @@ pub mod act;
 pub mod gpu;
 pub mod prepare;
 pub mod read;
+pub mod reopen;
 pub mod service;
 
 use std::collections::{HashMap, HashSet};

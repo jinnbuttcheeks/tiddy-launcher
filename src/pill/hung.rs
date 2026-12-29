@@ -64,6 +64,19 @@ pub(super) fn pretend(at: isize) {
     crate::quiet::ring();
 }
 
+/// The window in front.
+pub(super) fn front() -> isize {
+    match PRETEND.load(Relaxed) {
+        0 => window::foreground(),
+        at => at,
+    }
+}
+
+/// Whether that is the real one, and not the test hook's.
+pub(super) fn front_is_real() -> bool {
+    PRETEND.load(Relaxed) == 0
+}
+
 /// A window that does not answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Hung {
@@ -76,10 +89,7 @@ pub(super) struct Hung {
 impl Hung {
     /// The window in front, if it hangs.
     fn in_front() -> Option<Self> {
-        let front = match PRETEND.load(Relaxed) {
-            0 => window::foreground(),
-            at => at,
-        };
+        let front = front();
         if front == 0 {
             return None;
         }
@@ -209,10 +219,18 @@ const WAYS: [(Way, &str, f32); 3] = [
 
 /// The buttons on the pill's `card`, from left to right.
 fn buttons(card: Rect) -> [(Way, &'static str, Rect); 3] {
+    lay(card, &WAYS)
+}
+
+/// Lays buttons of these widths out at the end of a notice's `card`.
+pub(super) fn lay<W: Copy, const N: usize>(
+    card: Rect,
+    ways: &[(W, &'static str, f32); N],
+) -> [(W, &'static str, Rect); N] {
     let gap = 8.0;
-    let all = WAYS.iter().map(|(.., width)| width + gap).sum::<f32>() - gap;
+    let all = ways.iter().map(|(.., width)| width + gap).sum::<f32>() - gap;
     let mut left = card.right() - 16.0 - all;
-    WAYS.map(|(way, label, width)| {
+    ways.map(|(way, label, width)| {
         let min = Pos2::new(left, card.center().y - 17.0);
         left += width + gap;
         (way, label, Rect::from_min_size(min, Vec2::new(width, 34.0)))
@@ -481,13 +499,11 @@ impl PillApp {
         let Some(notice) = &self.hang.now else {
             return;
         };
-        let c = |colour: Color32| colour.gamma_multiply(alpha);
-        let choices = buttons(card);
-        let has_buttons = notice.busy.is_none() && notice.until.is_none();
-        let left = card.left() + 22.0;
-        let right = match has_buttons {
-            true => choices[0].2.left() - 14.0,
-            false => card.right() - 22.0,
+        let buttons = match notice.busy.is_none() && notice.until.is_none() {
+            true => buttons(card)
+                .map(|(way, label, rect)| (label, rect, way == Way::End && notice.asked.is_some()))
+                .to_vec(),
+            false => Vec::new(),
         };
         let (text, colour) = match (notice.busy, &notice.said) {
             (Some(busy), _) => (busy, theme.ink),
@@ -497,6 +513,42 @@ impl PillApp {
             ),
             (None, Some(said)) => (said.as_str(), theme.mid),
             (None, None) => ("Not responding. It may still be loading.", tasks_tab::AMBER),
+        };
+        let card = Card {
+            rect: card,
+            title: &notice.name,
+            text,
+            colour,
+            buttons: &buttons,
+        };
+        card.draw(painter, theme, alpha, pointer);
+    }
+}
+
+/// What a notice shows on the grown pill.
+pub(super) struct Card<'a> {
+    pub(super) rect: Rect,
+    pub(super) title: &'a str,
+    pub(super) text: &'a str,
+    pub(super) colour: Color32,
+    /// Each with its label, and whether it waits for a second press.
+    pub(super) buttons: &'a [(&'static str, Rect, bool)],
+}
+
+impl Card<'_> {
+    pub(super) fn draw(
+        &self,
+        painter: &egui::Painter,
+        theme: &Theme,
+        alpha: f32,
+        pointer: Option<Pos2>,
+    ) {
+        let c = |colour: Color32| colour.gamma_multiply(alpha);
+        let (card, text, colour) = (self.rect, self.text, self.colour);
+        let left = card.left() + 22.0;
+        let right = match self.buttons.first() {
+            Some((_, first, _)) => first.left() - 14.0,
+            None => card.right() - 22.0,
         };
         let mut job = egui::text::LayoutJob::simple(
             text.to_owned(),
@@ -512,17 +564,13 @@ impl PillApp {
             painter,
             Pos2::new(left, top + 9.0),
             right - left,
-            &notice.name,
+            self.title,
             w::font(14.0, Weight::Semibold),
             c(theme.ink),
         );
         painter.galley(Pos2::new(left, top + 21.0), galley, c(colour));
-        if !has_buttons {
-            return;
-        }
-        for (way, label, rect) in choices {
+        for &(label, rect, sure) in self.buttons {
             let under = pointer.is_some_and(|at| rect.contains(at));
-            let sure = way == Way::End && notice.asked.is_some();
             let (fill, ink) = match (sure, under) {
                 (true, _) => (tasks_tab::AMBER, Color32::from_rgb(20, 16, 8)),
                 (false, true) => (theme.selected.lerp_to_gamma(theme.ink, 0.16), theme.ink),

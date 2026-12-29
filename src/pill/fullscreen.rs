@@ -171,6 +171,15 @@ pub fn fills_display(at: isize) -> bool {
     read && covers(px(info.rcMonitor), px(rect))
 }
 
+/// Whether the window `at` fills its display as a game does, and not as the
+/// desktop or a maximized window.
+pub(super) fn is_like_a_game(at: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+    // SAFETY: a question about a window, which may already be gone.
+    let maximized = unsafe { IsZoomed(crate::peek::window::handle(at)) }.as_bool();
+    !maximized && fills_display(at) && !is_shell_class(&crate::peek::window::class_name(at))
+}
+
 /// Reads the state of the window in front. `own` is Tiddy's window handle.
 pub fn read(own: isize) -> Foreground {
     use windows::Win32::UI::Shell::{
@@ -380,8 +389,12 @@ pub fn on_exit() {
 /// [`LOOK_AT_LEAST_EVERY`].
 ///
 /// The same looks tell whether the game in front has stopped answering,
-/// which goes to `hangs`.
-pub(super) fn watch(win: crate::win::Win, hangs: std::sync::mpsc::Sender<super::hung::News>) {
+/// which goes to `hangs`, and whether it is over, which goes to `over`.
+pub(super) fn watch(
+    win: crate::win::Win,
+    hangs: std::sync::mpsc::Sender<super::hung::News>,
+    over: std::sync::mpsc::Sender<()>,
+) {
     crate::quiet::spawn("tiddy-foreground", move || {
         use windows::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
@@ -393,6 +406,7 @@ pub(super) fn watch(win: crate::win::Win, hangs: std::sync::mpsc::Sender<super::
         listen();
         let mut changed_at = Instant::now();
         let mut vigil = super::hung::Vigil::default();
+        let mut finish = super::reopen::Finish::default();
         loop {
             crate::quiet::count(crate::quiet::Source::ForegroundCheck);
             let looked_at = Instant::now();
@@ -413,6 +427,10 @@ pub(super) fn watch(win: crate::win::Win, hangs: std::sync::mpsc::Sender<super::
                 let _ = hangs.send(news);
                 win.request_repaint();
             }
+            if finish.look() {
+                let _ = over.send(());
+                win.request_repaint();
+            }
             // A pill that is kept out of the way still says that a game
             // hangs, unless nothing can be shown over the game.
             let over_games =
@@ -428,10 +446,10 @@ pub(super) fn watch(win: crate::win::Win, hangs: std::sync::mpsc::Sender<super::
             // or for the next look on the schedule.
             loop {
                 let wait = next_look(changed_at.elapsed(), looked_at.elapsed());
-                let wait = match vigil.next_look() {
-                    Some(look) => wait.min(look.saturating_sub(looked_at.elapsed())),
-                    None => wait,
-                };
+                let sooner = [vigil.next_look(), finish.next_look()];
+                let wait = sooner.into_iter().flatten().fold(wait, |wait, look| {
+                    wait.min(look.saturating_sub(looked_at.elapsed()))
+                });
                 // SAFETY: the doorbell's handle stays valid; the message is
                 // a local that Windows fills.
                 let woke = unsafe {

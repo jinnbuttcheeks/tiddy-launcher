@@ -22,6 +22,7 @@ use crate::peek::window;
 use crate::settings::Settings;
 use crate::tasks::act::{self, Chosen, Closing, Launch, Order};
 use crate::tasks::prepare::{self, Entry, List, Lists, Stays};
+use crate::tasks::reopen::{self, Came, Closed, Known, Seen};
 use crate::tasks::service::Service;
 use crate::tasks::{self, App, Key, Load, Process, Sort, View, Why};
 use crate::ui::screens::Screen;
@@ -101,6 +102,8 @@ enum Id {
     /// An app of the owner's lists that is not running, by its place among
     /// those: first the list in use, then the protected ones.
     Absent(usize),
+    /// An app that Tiddy closed, by its place among those.
+    Closed(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +151,8 @@ enum Choice {
     Pin,
     Protect,
     Unprotect,
+    /// Takes an app off the list of what Tiddy closed.
+    Forget,
 }
 
 struct Menu {
@@ -193,6 +198,8 @@ struct Recovery {
 }
 
 type Said = (Option<Key>, String, bool);
+/// What came of opening each of several apps again.
+pub(super) type Reopened = Vec<(Closed, Came)>;
 
 pub(super) struct TasksTab {
     service: Option<Service>,
@@ -221,9 +228,17 @@ pub(super) struct TasksTab {
     busy: HashMap<Key, &'static str>,
     /// The apps Tiddy knows how to start, by their program, and how many
     /// there were when that was worked out.
-    known: HashMap<String, Tile>,
+    known: Known,
     known_of: Option<usize>,
-    known_news: Option<Receiver<HashMap<String, Tile>>>,
+    known_news: Option<Receiver<Known>>,
+    /// The apps Tiddy has closed since it started, the last one first.
+    closed: Vec<Closed>,
+    closed_news: (Sender<Vec<Closed>>, Receiver<Vec<Closed>>),
+    /// The Prepare page shows those instead of the lists.
+    reopening: bool,
+    /// Some of them are being opened, and what came of it.
+    pub(super) opening: bool,
+    pub(super) came: (Sender<Reopened>, Receiver<Reopened>),
     /// Where the rows' close buttons were last drawn.
     closes: Vec<(Id, Rect)>,
     /// The owner's lists for the Prepare page, once they have been read.
@@ -257,6 +272,11 @@ impl Default for TasksTab {
             known: HashMap::new(),
             known_of: None,
             known_news: None,
+            closed: Vec::new(),
+            closed_news: channel(),
+            reopening: false,
+            opening: false,
+            came: channel(),
             closes: Vec::new(),
             lists: None,
             games: HashSet::new(),
@@ -333,7 +353,7 @@ impl TasksTab {
     fn app(&self, id: Id) -> Option<&App> {
         let key = match id {
             Id::App(key) | Id::Window(key, _) | Id::Process(key, _) => key,
-            Id::System | Id::Absent(_) => return None,
+            Id::System | Id::Absent(_) | Id::Closed(_) => return None,
         };
         self.view.as_ref()?.all().find(|app| app.main().key == key)
     }
@@ -400,6 +420,7 @@ impl TasksTab {
                     }
                 }
             }
+            Page::Prepare if self.reopening => rows = self.rows_to_reopen(view, &query),
             Page::Prepare => rows = self.rows_to_prepare(view, &query),
             Page::Overview => {}
         }
@@ -410,7 +431,7 @@ impl TasksTab {
         {
             let app = match id {
                 Id::App(key) | Id::Window(key, _) | Id::Process(key, _) => Some(Id::App(key)),
-                Id::System | Id::Absent(_) => None,
+                Id::System | Id::Absent(_) | Id::Closed(_) => None,
             };
             let at = self.first.min(self.rows.len().saturating_sub(1));
             let near = self
@@ -576,6 +597,81 @@ impl TasksTab {
             });
         }
         rows
+    }
+
+    /// The closed apps that are chosen, with how each is started.
+    pub(super) fn can_reopen(&self) -> impl Iterator<Item = (&Closed, &Tile)> {
+        let ticked = self.closed.iter().filter(|one| one.ticked);
+        ticked.filter_map(|one| Some((one, reopen::way_to_start(&self.known, &one.seen)?)))
+    }
+
+    /// Those of them that are not open again, by what they are remembered by.
+    fn to_reopen(&self) -> Vec<String> {
+        let open = |one: &Closed| {
+            let view = self.view.as_ref();
+            view.is_some_and(|view| one.seen.is_open(view))
+        };
+        self.can_reopen()
+            .filter(|(one, _)| !open(one))
+            .map(|(one, _)| one.program())
+            .collect()
+    }
+
+    /// The rows of what Tiddy closed: when, and whether it can be opened.
+    fn rows_to_reopen(&self, view: &View, query: &str) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for (place, one) in self.closed.iter().enumerate() {
+            if !one.name.to_lowercase().contains(query) {
+                continue;
+            }
+            let known = reopen::way_to_start(&self.known, &one.seen).is_some();
+            let (note, tick) = if one.seen.is_open(view) {
+                ("Open again".to_owned(), None)
+            } else if !known {
+                let why = "Tiddy does not know how to start it";
+                (format!("Closed {} \u{b7} {why}", one.at), None)
+            } else if self.opening && one.ticked {
+                ("Opening\u{2026}".to_owned(), None)
+            } else {
+                (format!("Closed {}", one.at), Some(one.ticked))
+            };
+            rows.push(Row {
+                id: Id::Closed(place),
+                name: one.name.clone(),
+                note,
+                icon: PathBuf::from(&one.seen.path),
+                load: Load::default(),
+                born: 0,
+                hung: false,
+                open: None,
+                tick,
+            });
+        }
+        rows
+    }
+
+    /// Shows what Tiddy closed, on the Prepare page.
+    pub(super) fn show_closed(&mut self) {
+        self.reopening = true;
+        self.query.clear();
+        self.focus = Spot::Lists;
+        self.show(Page::Prepare);
+    }
+
+    /// The names above the Prepare page's rows: the lists, and what Tiddy
+    /// closed once there is something. Each with whether it is shown.
+    fn tabs(&self) -> Vec<(Option<List>, String, bool)> {
+        let list = self.lists.as_ref().map(|lists| lists.list);
+        let on = |one| !self.reopening && list == Some(one);
+        let mut tabs: Vec<_> = List::ALL
+            .into_iter()
+            .map(|one| (Some(one), one.title().to_owned(), on(one)))
+            .collect();
+        if self.reopening || !self.closed.is_empty() {
+            let title = format!("Reopen ({})", self.closed.len());
+            tabs.push((None, title, self.reopening));
+        }
+        tabs
     }
 
     /// What a row's app is remembered by, and what it is called.
@@ -878,6 +974,7 @@ impl PillApp {
             }
             self.tasks.fill();
         }
+        self.follow_closed(now);
         let showing = self.browse.screen == Screen::Tasks
             && self.shell.phase() != Phase::Closed
             && self.shell.wants_open();
@@ -903,15 +1000,6 @@ impl PillApp {
             if self.tasks.lists.is_none() {
                 self.tasks.lists = Some(crate::store::load(&self.data_dir, prepare::FILE));
             }
-        }
-        if let Some(known) = self
-            .tasks
-            .known_news
-            .as_ref()
-            .and_then(|news| news.try_recv().ok())
-        {
-            self.tasks.known = known;
-            self.tasks.known_news = None;
         }
         let tab = &mut self.tasks;
         if let Some(view) = tab
@@ -959,6 +1047,62 @@ impl PillApp {
         }
     }
 
+    /// Remembers what was closed, and what came of opening it again.
+    fn follow_closed(&mut self, now: f64) {
+        let known = self.tasks.known_news.as_ref();
+        if let Some(known) = known.and_then(|news| news.try_recv().ok()) {
+            self.tasks.known = known;
+            self.tasks.known_news = None;
+            self.tasks.fill();
+        }
+        while let Ok(closed) = self.tasks.closed_news.1.try_recv() {
+            for mut one in closed {
+                // A game that was closed is not in the way of the next.
+                if game_of(&self.content.all_games, &one.seen.path).is_some() {
+                    continue;
+                }
+                if let Some(app) = reopen::way_to_start(&self.tasks.known, &one.seen) {
+                    one.name = app.name.clone();
+                }
+                reopen::remember(&mut self.tasks.closed, one);
+            }
+            self.tasks.fill();
+        }
+        while let Ok(each) = self.tasks.came.1.try_recv() {
+            self.tasks.opening = false;
+            let open: Vec<String> = each
+                .iter()
+                .filter(|(_, came)| came.is_open())
+                .map(|(one, _)| one.program())
+                .collect();
+            self.tasks
+                .closed
+                .retain(|one| !open.contains(&one.program()));
+            self.tasks.fill();
+            let each: Vec<_> = each
+                .into_iter()
+                .map(|(one, came)| (one.name, came))
+                .collect();
+            let (text, well) = reopen::say(&each);
+            if !self.offer.has_come(&text, now) {
+                let _ = self.tasks.done.0.send((None, text, well));
+            }
+        }
+    }
+
+    /// Opens the chosen ones of what Tiddy closed.
+    fn reopen_chosen(&mut self, ctx: &egui::Context, now: f64) {
+        if self.tasks.opening {
+            return;
+        }
+        let programs = self.tasks.to_reopen();
+        if programs.is_empty() {
+            return self.say("Choose the apps to open first", now);
+        }
+        self.reopen(ctx, &programs);
+        self.tasks.fill();
+    }
+
     /// Works out which programs the apps in Tiddy's list start, on another
     /// thread, unless that is known.
     fn learn_programs(&mut self, ctx: &egui::Context) {
@@ -972,11 +1116,8 @@ impl PillApp {
         let wake = ctx.clone();
         crate::quiet::spawn("tiddy-tasks-apps", move || {
             crate::quiet::background_work();
-            let known = apps.into_iter().filter_map(|app| {
-                let program = crate::admin::plan_app(&app).ok()?;
-                Some((program.exe.to_string_lossy().to_lowercase(), app))
-            });
-            let _ = tell.send(known.collect());
+            let known = reopen::learn(apps, |app| crate::admin::plan_app(app).ok());
+            let _ = tell.send(known);
             wake.request_repaint();
         });
     }
@@ -988,7 +1129,11 @@ impl PillApp {
         if let Some(game) = game_of(&self.content.all_games, path).cloned() {
             return Some(Box::new(move || launch::game(&game, &data).map(drop)));
         }
-        let app = self.tasks.known.get(&path.to_lowercase()).cloned()?;
+        let seen = Seen {
+            path: path.to_owned(),
+            package: None,
+        };
+        let app = reopen::way_to_start(&self.tasks.known, &seen)?.clone();
         Some(Box::new(move || launch::app(&app, &data)))
     }
 
@@ -1022,9 +1167,13 @@ impl PillApp {
         }
         let tell = self.tasks.done.0.clone();
         let wake = ctx.clone();
+        let closed = self.tasks.closed_news.0.clone();
         let rehearsal = self.launch.control.is_some();
         crate::quiet::spawn("tiddy-tasks-act", move || {
+            let apps = reopen::before(&order, &name);
             let outcome = act::carry_out(&mut order, rehearsal);
+            let at = crate::clock::Now::read().time_text();
+            let _ = closed.send(reopen::after(apps, &outcome, &at));
             let (text, well) = order.say(&name, &outcome);
             for key in several {
                 let _ = tell.send((Some(key), String::new(), true));
@@ -1051,9 +1200,15 @@ impl PillApp {
         let (id, note) = (row.id, row.note.clone());
         if row.tick.is_none() {
             return match id {
-                Id::Absent(_) => self.open_task_menu(None),
+                Id::Absent(_) | Id::Closed(_) => self.open_task_menu(None),
                 _ => self.say(note, now),
             };
+        }
+        if let Id::Closed(place) = id {
+            if let Some(one) = self.tasks.closed.get_mut(place) {
+                one.ticked = !one.ticked;
+            }
+            return self.tasks.fill();
         }
         let entry = self.tasks.entry(id);
         if let (Some(entry), Some(lists)) = (entry, &mut self.tasks.lists) {
@@ -1062,7 +1217,16 @@ impl PillApp {
         }
     }
 
-    fn use_list(&mut self, list: List, now: f64) {
+    /// Shows one of the lists, or without one what Tiddy closed.
+    fn use_list(&mut self, list: Option<List>, now: f64) {
+        let turned = std::mem::replace(&mut self.tasks.reopening, list.is_none());
+        if turned != self.tasks.reopening {
+            // What a search leaves out would be chosen unseen.
+            self.tasks.query.clear();
+            self.tasks.first = 0;
+            self.tasks.fill();
+        }
+        let Some(list) = list else { return };
         if let Some(lists) = &mut self.tasks.lists
             && lists.list != list
         {
@@ -1319,6 +1483,15 @@ impl PillApp {
         let Some(at) = at.or(drawn.map(|hit| hit.rect.center())) else {
             return;
         };
+        if matches!(id, Id::Closed(_)) {
+            self.tasks.menu = Some(Menu {
+                id,
+                rows: vec![(Choice::Forget, "Take off this list".to_owned())],
+                focus: 0,
+                at,
+            });
+            return;
+        }
         let guards = |tab: &TasksTab| {
             let lists = tab.lists.as_ref()?;
             let entry = tab.entry(id)?;
@@ -1415,6 +1588,13 @@ impl PillApp {
         if matches!(choice, Choice::Protect | Choice::Unprotect) {
             return self.protect_task(menu.id, now);
         }
+        if let (Choice::Forget, Id::Closed(place)) = (choice, menu.id) {
+            // The list stood still while the menu was open.
+            if place < self.tasks.closed.len() {
+                self.tasks.closed.remove(place);
+            }
+            return self.tasks.fill();
+        }
         let Some(app) = self.tasks.app(menu.id) else {
             return;
         };
@@ -1445,7 +1625,7 @@ impl PillApp {
             Choice::Properties => self.about_task(),
             Choice::CopyId => self.copy(&number.to_string(), "Copied the process ID", now),
             Choice::CopyPath => self.copy(&path, "Copied the program's path", now),
-            Choice::Protect | Choice::Unprotect => {}
+            Choice::Protect | Choice::Unprotect | Choice::Forget => {}
             Choice::Pin => {
                 if let Some(app) = self.tasks.known.get(&path.to_lowercase()).cloned() {
                     usage::set_pin(&self.data_dir, &app.id, true);
@@ -1526,19 +1706,18 @@ impl PillApp {
                 self.tasks.show(to);
             }
             (Nav::Left | Nav::Right | Nav::Accept, Spot::Lists) => {
-                let now_on = self.tasks.lists.as_ref().map(|lists| lists.list);
-                let other = List::ALL.into_iter().find(|list| Some(*list) != now_on);
-                if let Some(other) = other {
-                    self.use_list(other, now);
-                }
+                let tabs = self.tasks.tabs();
+                let at = tabs.iter().position(|(.., on)| *on).unwrap_or(0);
+                let step = if nav == Nav::Left { tabs.len() - 1 } else { 1 };
+                self.use_list(tabs[(at + step) % tabs.len()].0, now);
             }
-            (Nav::Accept, Spot::Go) if !self.enter_repeats => self.ask_to_close_chosen(now),
+            (Nav::Accept, Spot::Go) if !self.enter_repeats => self.press_go(ctx, now),
             (Nav::Accept, Spot::Row(_))
                 if self.tasks.page == Page::Prepare && !self.enter_repeats =>
             {
                 self.tick_task(now);
             }
-            (Nav::Hide, _) if self.tasks.page == Page::Prepare => self.ask_to_close_chosen(now),
+            (Nav::Hide, _) if self.tasks.page == Page::Prepare => self.press_go(ctx, now),
             // Nothing is ended from the page that closes several.
             (Nav::AlwaysAdmin, _) if self.tasks.page == Page::Prepare => {}
             (Nav::Right, _) => drop(self.tasks.unfold(Some(true))),
@@ -1572,6 +1751,14 @@ impl PillApp {
             (Nav::Hide, Spot::Row(_)) => self.close_task(ctx, now),
             (Nav::AlwaysAdmin, Spot::Row(_)) => self.ask_to_end(false, now),
             _ => {}
+        }
+    }
+
+    /// The button of the Prepare page.
+    fn press_go(&mut self, ctx: &egui::Context, now: f64) {
+        match self.tasks.reopening {
+            true => self.reopen_chosen(ctx, now),
+            false => self.ask_to_close_chosen(now),
         }
     }
 
@@ -1703,7 +1890,8 @@ impl PillApp {
             }
             return;
         }
-        if let Some(list) = index.checked_sub(LISTS).and_then(|at| List::ALL.get(at)) {
+        let tabs = self.tasks.tabs();
+        if let Some((list, ..)) = index.checked_sub(LISTS).and_then(|at| tabs.get(at)) {
             if clicked {
                 self.tasks.focus = Spot::Lists;
                 self.use_list(*list, now);
@@ -1713,7 +1901,7 @@ impl PillApp {
         if index == GO {
             if clicked {
                 self.tasks.focus = Spot::Go;
-                self.ask_to_close_chosen(now);
+                self.press_go(ctx, now);
             }
             return;
         }
@@ -1777,7 +1965,11 @@ impl PillApp {
         }
         let sort = ("L3", "F3", "Sort");
         if self.tasks.page == Page::Prepare {
-            let go = ("X", "Del", "Close Selected");
+            let does = match self.tasks.reopening {
+                true => "Reopen Selected",
+                false => "Close Selected",
+            };
+            let go = ("X", "Del", does);
             return match self.tasks.focus {
                 Spot::Row(_) => vec![
                     ("A", "Enter", "Choose"),
@@ -1786,7 +1978,7 @@ impl PillApp {
                     sort,
                     close,
                 ],
-                Spot::Go => vec![("A", "Enter", "Close Selected"), close],
+                Spot::Go => vec![("A", "Enter", does), close],
                 Spot::Lists => vec![("D-pad", "\u{2190} \u{2192}", "List"), go, close],
                 Spot::Pages => vec![("D-pad", "\u{2190} \u{2192}", "Page"), go, close],
             };
@@ -1838,7 +2030,11 @@ impl PillApp {
         }
         let Some(row) = tab.row() else {
             return Some(match tab.focus {
-                Spot::Lists => format!("List {}", tab.lists.as_ref()?.list.title()),
+                Spot::Lists => {
+                    let on = tab.tabs().into_iter().find(|(.., on)| *on);
+                    format!("List {}", on.map_or(String::new(), |(_, title, _)| title))
+                }
+                Spot::Go if tab.reopening => format!("Reopen Selected: {}", tab.to_reopen().len()),
                 Spot::Go => format!("Close Selected: {}", tab.chosen().len()),
                 _ => format!("Page {}", tab.page.title()),
             });
@@ -1890,6 +2086,7 @@ impl PillApp {
                 ),
             ),
             (DesktopAction::HangNotice, self.hang_row()),
+            (DesktopAction::OfferReopen, self.offer_row()),
             (
                 DesktopAction::TasksRefresh,
                 DesktopRow {
@@ -1920,6 +2117,7 @@ impl PillApp {
                 *chord = shortcut.next(chord);
             }
             DesktopAction::HangNotice => self.step_hang_notice(),
+            DesktopAction::OfferReopen => self.settings.offer_reopen = !self.settings.offer_reopen,
             DesktopAction::TasksRefresh => {
                 let at = REFRESH
                     .iter()
@@ -2225,7 +2423,8 @@ impl PillApp {
             &name,
             Sort::Name,
         );
-        for (sort, name, from_end) in COLUMNS {
+        let closed = tab.reopening && tab.page == Page::Prepare;
+        for (sort, name, from_end) in COLUMNS.into_iter().filter(|_| !closed) {
             head(
                 Pos2::new(area.right() - from_end, y),
                 Align2::RIGHT_CENTER,
@@ -2235,7 +2434,9 @@ impl PillApp {
         }
 
         if tab.rows.is_empty() {
-            let text = if tab.query.is_empty() {
+            let text = if tab.reopening && tab.page == Page::Prepare {
+                "Nothing that Tiddy closed is left to open."
+            } else if tab.query.is_empty() {
                 "No app has a window open."
             } else {
                 "Nothing that runs has that name."
@@ -2385,10 +2586,11 @@ impl PillApp {
         let theme = frame.theme;
         let area = frame.area;
         let small = || w::font(type_size::SMALL, Weight::Regular);
-        let list = self.tasks.lists.as_ref().map(|lists| lists.list);
+        let reopening = self.tasks.reopening;
+        let tabs = self.tasks.tabs();
         let mut left = area.left();
-        for (place, one) in List::ALL.into_iter().enumerate() {
-            let on = list == Some(one);
+        for (place, (_, title, on)) in tabs.iter().enumerate() {
+            let on = *on;
             let rect =
                 Rect::from_min_size(Pos2::new(left, area.top() + 36.0), Vec2::new(118.0, 30.0));
             left = rect.right() + 6.0;
@@ -2400,7 +2602,7 @@ impl PillApp {
                 &painter,
                 rect.center(),
                 Align2::CENTER_CENTER,
-                one.title(),
+                title,
                 w::font(type_size::NOTE, Weight::Semibold),
                 frame.c(if on { theme.ink } else { theme.mid }),
             );
@@ -2413,17 +2615,29 @@ impl PillApp {
             &painter,
             Pos2::new(left + 10.0, area.top() + 51.0),
             Align2::LEFT_CENTER,
-            "Tick the apps to close before a game. Each list is remembered.",
+            match (reopening, tabs.len()) {
+                (true, _) => "Opens the app only: unsaved work cannot come back.",
+                (false, 2) => "Tick the apps to close before a game. Each list is remembered.",
+                (false, _) => "Tick the apps to close before a game.",
+            },
             small(),
             frame.c(theme.mid),
         );
-        let chosen = self.tasks.chosen();
-        let load = Load::of(chosen.iter().flat_map(|app| &app.processes));
-        let text = match chosen.len() {
-            0 => "Nothing chosen".to_owned(),
-            some => format!("{some} chosen   \u{b7}   they use {} now", uses(&load)),
+        let (some, uses) = match reopening {
+            true => (self.tasks.to_reopen().len(), None),
+            false => {
+                let chosen = self.tasks.chosen();
+                let load = Load::of(chosen.iter().flat_map(|app| &app.processes));
+                (chosen.len(), Some(uses(&load)))
+            }
         };
-        let any = !chosen.is_empty();
+        let text = match (some, uses) {
+            _ if reopening && self.tasks.opening => "Opening\u{2026}".to_owned(),
+            (0, _) => "Nothing chosen".to_owned(),
+            (some, Some(uses)) => format!("{some} chosen   \u{b7}   they use {uses} now"),
+            (some, None) => format!("{some} chosen"),
+        };
+        let any = some > 0 && !(reopening && self.tasks.opening);
         let size = Vec2::new(148.0, 34.0);
         let rect = Rect::from_min_size(area.right_bottom() - size, size);
         w::text(
@@ -2442,7 +2656,10 @@ impl PillApp {
             &painter,
             rect.center(),
             Align2::CENTER_CENTER,
-            "Close Selected\u{2026}",
+            match reopening {
+                true => "Reopen Selected",
+                false => "Close Selected\u{2026}",
+            },
             w::font(type_size::NOTE, Weight::Semibold),
             frame.c(if any { theme.ink } else { theme.low }),
         );
@@ -3032,6 +3249,45 @@ mod tests {
         assert!(tab.chosen().is_empty());
         choose(&mut tab, 1);
         assert_eq!(names(&tab), ["browser.exe"]);
+    }
+
+    #[test]
+    fn what_tiddy_closed_is_listed_until_it_is_open_again() {
+        let mut tab = to_prepare();
+        assert_eq!(tab.tabs().len(), 2, "nothing was closed yet");
+        let closed = |path: &str| Closed {
+            seen: Seen {
+                path: path.to_owned(),
+                package: None,
+            },
+            name: window::file_name(path),
+            at: "7:42 PM".to_owned(),
+            ticked: true,
+        };
+        tab.closed = [r"C:\n\notes.exe", r"C:\p\paint.exe", r"C:\q\odd.exe"]
+            .map(closed)
+            .to_vec();
+        for name in ["notes", "paint"] {
+            let path = format!(r"c:\{}\{name}.exe", &name[..1]);
+            let app = Tile {
+                id: name.to_owned(),
+                name: name.to_owned(),
+                shortcut: PathBuf::new(),
+                pinned: false,
+                launches: 0,
+            };
+            tab.known.insert(path, app);
+        }
+        tab.show_closed();
+        assert_eq!(tab.tabs()[2].1, "Reopen (3)");
+        assert_eq!(tab.rows[0].note, "Open again");
+        assert_eq!(tab.rows[1].tick, Some(true));
+        // One that Tiddy cannot start says so, and cannot be chosen.
+        assert_eq!(tab.rows[2].tick, None);
+        assert!(tab.rows[2].note.contains("does not know how"));
+        assert_eq!(tab.to_reopen(), [r"c:\p\paint.exe"]);
+        tab.closed[1].ticked = false;
+        assert!(tab.to_reopen().is_empty());
     }
 
     #[test]
