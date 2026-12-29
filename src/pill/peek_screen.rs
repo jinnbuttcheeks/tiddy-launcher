@@ -1,7 +1,7 @@
 //! The Peek tab: a slim strip of the web references kept for the game in
 //! front and for every game, and under it the chosen reference itself, as
-//! the real Brave window placed exactly where Tiddy leaves a hole in its own
-//! window. The owner uses the page directly; Tiddy draws no web content.
+//! the window of Peek's browser placed exactly where Tiddy leaves a hole in
+//! its own. The owner uses the page directly; Tiddy draws no web content.
 
 use std::path::Path;
 use std::time::Duration;
@@ -17,7 +17,7 @@ use crate::peek::games::{self, GameMatch};
 use crate::peek::keys::Action;
 use crate::peek::service::{Command, Service, Status};
 use crate::peek::store::{self, Placement, References, Scope};
-use crate::peek::{brave, window};
+use crate::peek::{browser, window};
 use crate::settings::Settings;
 use crate::ui::theme::type_size;
 use crate::ui::widgets::{self as w, Springs, Weight};
@@ -123,12 +123,12 @@ pub struct PeekUi {
     pub game: Option<(String, String)>,
     /// The game whose own choice of reference was last put first.
     chosen_for: Option<String>,
-    /// Whether Brave is installed, as last checked.
+    /// Whether Windows has the web engine pages need, as last checked.
     pub installed: bool,
     /// The game, not Tiddy or the page, has the keyboard while the page is
     /// shown, so the strip offers Type.
     pub offer_typing: bool,
-    /// The owner asked for a page they closed to be opened again.
+    /// The owner asked for a page that stopped to be opened again.
     reopen: bool,
     /// What Peek's thread was last asked to show.
     sent: Option<Placed>,
@@ -191,7 +191,7 @@ impl PeekUi {
             return true;
         }
         self.references = store::load(data_dir);
-        self.installed = brave::program().is_some();
+        self.installed = browser::available();
         let Some(service) = Service::start(ctx.clone(), own, data_dir.to_path_buf()) else {
             return false;
         };
@@ -205,8 +205,7 @@ impl PeekUi {
         true
     }
 
-    /// Puts every window back, closes the reference window, lets go of the
-    /// shortcuts and ends the thread.
+    /// Ends the browser, lets go of the shortcuts and ends the thread.
     pub fn stop(&mut self) {
         self.editing = None;
         self.menu = None;
@@ -331,30 +330,17 @@ impl PeekUi {
     }
 
     /// Whether the panel stays open although Tiddy lost the keyboard: the
-    /// page in it took the keyboard, or a reference window being opened
-    /// took it for a moment.
+    /// page in it, or a menu of the page, has it.
     pub fn keeps_panel_open(&self) -> bool {
-        if self.service.is_none() {
-            return false;
-        }
         let status = self.status();
-        let front = window::foreground();
-        let page = if status.docked.is_some() {
-            status.window
-        } else {
-            0
-        };
-        dock::keeps_panel_open(
-            front,
-            page,
-            status.opening.is_some(),
-            brave::is_brave_window(front),
-        )
+        status.docked.is_some()
+            && status.window != 0
+            && window::front_as(status.window) == status.window
     }
 
     // ----- what the tab lists ----------------------------------------------------
 
-    /// Reads which game is in front and whether Brave is installed, and
+    /// Reads which game is in front and whether pages can be shown, and
     /// chooses the reference to show. Called when the tab is shown, not on
     /// every frame.
     pub fn refresh(&mut self, front: isize, all_games: &[Game], profiles: &crate::profiles::Profiles) {
@@ -366,7 +352,7 @@ impl PeekUi {
                 .find(|game| game.id == found.id)
                 .map(|game| (game.id.clone(), game.name.clone()))
         });
-        self.installed = brave::program().is_some();
+        self.installed = browser::available();
         self.choose_for_game(profiles);
         self.choose_current();
         self.focus = self
@@ -566,6 +552,11 @@ impl PeekUi {
             Entry::Reference(id) => {
                 if self.current == Some(id) && self.status().closed == Some(id) {
                     self.reopen = true;
+                }
+                if self.current == Some(id) && self.hole().is_some() {
+                    // The tab that is already showing leads back to its
+                    // saved page.
+                    self.send(Command::Home);
                 }
                 self.current = Some(id);
             }
@@ -914,23 +905,23 @@ impl PeekUi {
             .unwrap_or_default();
         let (title, line) = if !self.installed {
             (
-                "Brave is not installed".to_owned(),
-                "Peek opens your references in Brave. Install Brave to use it.".to_owned(),
+                "Pages cannot be shown".to_owned(),
+                "Peek needs Microsoft Edge WebView2, which is missing from this PC.".to_owned(),
             )
         } else if self.shown().is_empty() {
             (
                 "No references yet".to_owned(),
-                "Pages open in your own Brave, right here in this panel.".to_owned(),
+                "Save a guide, wiki or map and it opens right here in this panel.".to_owned(),
             )
         } else if status.opening.is_some() {
             (
                 format!("Opening {name}\u{2026}"),
-                "Brave is opening the page.".to_owned(),
+                "Starting the browser.".to_owned(),
             )
         } else if status.closed == self.current && !self.reopen {
             (
-                format!("{name} was closed"),
-                "Its window was closed outside Tiddy.".to_owned(),
+                format!("{name} stopped"),
+                "The browser stopped while showing it.".to_owned(),
             )
         } else {
             (String::new(), String::new())
@@ -1207,7 +1198,7 @@ impl PeekUi {
         }
         if let Some(index) = at(&Entry::Type) {
             chip(
-                "\u{2328}  Type in page",
+                "Type in page",
                 TAB_WIDEST,
                 false,
                 false,
@@ -1450,7 +1441,7 @@ mod tests {
         let dir = temp("empty");
         ui.act(Nav::Accept, &dir);
         assert_eq!(ui.editing, Some(Editing::Address(Scope::Global)));
-        // Without Brave there is nothing to add it to.
+        // Without the web engine there is nothing to add it to.
         let ui = PeekUi::default();
         assert_eq!(ui.content_button(), None);
     }

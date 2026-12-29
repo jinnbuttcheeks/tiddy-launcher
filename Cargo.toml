@@ -69,6 +69,11 @@ windows = { version = "0.101", features = [
 windows-core = "0.101"
 windows-numerics = "0.101"
 rfd = "0.18.0"
+# Peek's pages are drawn by the web engine that comes with Windows 11, in a
+# process of their own. These bindings are built on an older `windows`, so
+# the few types they share with Tiddy come from that version.
+webview2-com = "0.39.1"
+webview-windows = { package = "windows", version = "0.62", features = ["Win32_Foundation"] }
 
 [build-dependencies]
 winresource = "0.1"

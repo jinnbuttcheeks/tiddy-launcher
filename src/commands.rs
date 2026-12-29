@@ -244,7 +244,7 @@ impl Picks {
 
 /// Programs that are never offered for closing: Windows' own shell, the
 /// file manager, Tiddy, and tools the owner keeps running. Brave is left
-/// out because Tiddy never touches a Brave window it did not open.
+/// out because closing it would close the owner's other pages too.
 const NEVER_CLOSE: [&str; 17] = [
     "tiddy.exe",
     "tiddy-helper.exe",

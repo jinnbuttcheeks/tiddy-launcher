@@ -20,6 +20,14 @@ fn main() -> eframe::Result {
     {
         std::process::exit(tiddy::as_user::serve_open(&raw[1..]) as i32);
     }
+    // Peek's browser: a process of its own, without administrator rights,
+    // that holds one web page and nothing of Tiddy's interface.
+    if raw
+        .first()
+        .is_some_and(|flag| flag == tiddy::peek::browser::FLAG)
+    {
+        std::process::exit(tiddy::peek::host::run(&raw[1..]));
+    }
     // Measure the screen in real pixels from the start. The desktop's icon
     // positions are in real pixels, and so is everything Tiddy compares
     // them with.

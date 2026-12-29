@@ -8,7 +8,7 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW,
+    EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
 };
 use windows::core::{BOOL, PWSTR};
@@ -191,38 +191,23 @@ pub fn top_level() -> Vec<isize> {
     found
 }
 
-/// The first child window of `window` with class `class`.
-pub fn child_of_class(window: isize, class: &str) -> Option<isize> {
-    struct Search<'a> {
-        class: &'a str,
-        found: Option<isize>,
-    }
-    unsafe extern "system" fn each(child: HWND, search: LPARAM) -> BOOL {
-        // SAFETY: `search` is the local below, alive for the call.
-        let search = unsafe { &mut *(search.0 as *mut Search<'_>) };
-        if class_name(raw(child)) == search.class {
-            search.found = Some(raw(child));
-            return false.into();
-        }
-        true.into()
-    }
-    let mut search = Search { class, found: None };
-    // SAFETY: as above; the callback stops at the first match.
-    unsafe {
-        let _ = EnumChildWindows(
-            Some(handle(window)),
-            Some(each),
-            LPARAM(std::ptr::from_mut(&mut search) as isize),
-        );
-    }
-    search.found
-}
-
 /// The window in front, or 0.
 pub fn foreground() -> isize {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     // SAFETY: takes no arguments.
     raw(unsafe { GetForegroundWindow() })
+}
+
+/// The window in front, taking a menu or box opened by `page` for `page`
+/// itself.
+pub fn front_as(page: isize) -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor};
+    let front = foreground();
+    // SAFETY: GetAncestor accepts any handle.
+    if front != 0 && raw(unsafe { GetAncestor(handle(front), GA_ROOTOWNER) }) == page {
+        return page;
+    }
+    front
 }
 
 /// Asks Windows to put `window` in front. Windows allows it only while

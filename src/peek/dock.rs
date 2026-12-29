@@ -1,55 +1,26 @@
-//! Where the reference window goes when it is shown in Tiddy's panel and
-//! when it is put away, and what happens to the keyboard when it is put
-//! away. Pure decisions, so they can be tested without windows.
+//! Where the page goes when it is shown in Tiddy's panel and when it is put
+//! away, and what happens to the keyboard when it is put away. Pure
+//! decisions, so they can be tested without windows.
 //!
-//! The page is shown by moving the real window so that its page area lies
-//! exactly over a hole Tiddy cuts in its own window, just below Tiddy in
-//! the order of windows: Tiddy's own drawing covers the window's title bar
-//! and frame, and only the page shows through the hole. Put away, the
-//! window waits below every display at the same size, so showing it again
-//! is only a move.
+//! The page is shown by placing the browser's window, which is nothing but
+//! the page, exactly over a hole Tiddy cuts in its own window, just below
+//! Tiddy in the order of windows.
 
-use super::brave::Display;
 use super::window::Rect;
 
-/// How far the page area of a window lies inside its outer edges, in
-/// pixels: the title bar and the frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Frame {
-    pub left: i32,
-    pub top: i32,
-    pub right: i32,
-    pub bottom: i32,
-}
-
-impl Frame {
-    /// The frame of a window `outer` on the desktop whose page area is
-    /// `page`, given relative to the window's corner.
-    pub fn of(outer: Rect, page: Rect) -> Frame {
-        Frame {
-            left: page.left,
-            top: page.top,
-            right: outer.width() - page.right,
-            bottom: outer.height() - page.bottom,
-        }
-    }
-
-    /// The window rectangle that puts the page area exactly on `page`.
-    pub fn outer_for(self, page: Rect) -> Rect {
-        Rect::new(
-            page.left - self.left,
-            page.top - self.top,
-            page.right + self.right,
-            page.bottom + self.bottom,
-        )
-    }
+/// A display, as far as placing the page is concerned.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Display {
+    pub rect: Rect,
+    pub scale: f32,
+    pub primary: bool,
 }
 
 /// How far below the lowest display the put-away window waits, in pixels.
 const AWAY_GAP: i32 = 200;
 
-/// Where the window waits while it is not shown: below every display, so
-/// nothing of it can be seen and Chromium stops drawing it, and straight
+/// Where the window waits while only its picture is shown, pinned over the
+/// game: below every display, so the window itself is not seen, and straight
 /// under `near` (the display the panel is on), so Windows keeps giving it
 /// that display's scale and its size does not change. `size` is the size
 /// it has while shown.
@@ -112,18 +83,6 @@ pub fn click_takes_keyboard(
     pressed_now && !pressed_before && on_page && foreground == own && own != 0
 }
 
-/// Whether the panel should stay open although Tiddy no longer has the
-/// keyboard: the page shown in it has it, or a window Peek is opening has
-/// taken it for a moment.
-pub fn keeps_panel_open(
-    foreground: isize,
-    page: isize,
-    opening: bool,
-    foreground_is_brave: bool,
-) -> bool {
-    (page != 0 && foreground == page) || (opening && foreground_is_brave)
-}
-
 /// What the interface asked for last, and what it wants now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Placed {
@@ -156,8 +115,8 @@ pub struct View {
     pub settled: bool,
     /// The reference the tab is showing.
     pub reference: Option<u64>,
-    /// The owner closed that reference's window, so it waits to be asked
-    /// for again.
+    /// The browser stopped while showing it, so it waits to be asked for
+    /// again.
     pub closed: bool,
     /// The page's rectangle on the desktop, once the window has its new
     /// size.
@@ -185,29 +144,6 @@ mod tests {
             scale: 1.0,
             primary: left == 0 && top == 0,
         }
-    }
-
-    #[test]
-    fn the_window_is_placed_so_its_page_lands_on_the_hole() {
-        // A 900 by 700 app window at (100, 50) whose page starts 8 in and
-        // 31 down and leaves 8 at the other edges.
-        let outer = Rect::from_size(100, 50, 900, 700);
-        let frame = Frame::of(outer, Rect::new(8, 31, 892, 692));
-        assert_eq!(
-            frame,
-            Frame {
-                left: 8,
-                top: 31,
-                right: 8,
-                bottom: 8
-            }
-        );
-        let page = Rect::new(500, 110, 1800, 900);
-        let placed = frame.outer_for(page);
-        assert_eq!(placed, Rect::new(492, 79, 1808, 908));
-        // Measured again in its new place, the page is where it was asked.
-        let inner = Rect::new(8, 31, placed.width() - 8, placed.height() - 8);
-        assert_eq!(inner.offset(placed.left, placed.top), page);
     }
 
     #[test]
@@ -261,15 +197,6 @@ mod tests {
         assert!(!click_takes_keyboard(true, true, true, own, own));
         assert!(!click_takes_keyboard(true, false, false, own, own));
         assert!(!click_takes_keyboard(false, false, true, own, own));
-    }
-
-    #[test]
-    fn the_panel_stays_open_while_its_page_or_a_launch_has_the_keyboard() {
-        assert!(keeps_panel_open(30, 30, false, true));
-        assert!(keeps_panel_open(40, 30, true, true));
-        assert!(!keeps_panel_open(40, 30, false, true));
-        assert!(!keeps_panel_open(40, 30, true, false));
-        assert!(!keeps_panel_open(0, 0, false, false));
     }
 
     #[test]

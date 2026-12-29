@@ -547,9 +547,9 @@ impl PillApp {
         let settings: Settings = store::load(&data_dir, "settings.json");
         crate::afterburner::set_shown(settings.readings);
         crate::afterburner::set_enabled(settings.show_readings);
-        // A reference window that a crash left moved is put back first.
-        crate::peek::put_everything_back();
-        // So is the sound a game's profile changed.
+        // A Brave window left behind by an older Tiddy is closed.
+        crate::peek::close_old_window(&data_dir);
+        // The sound a game's profile changed before a crash is put back.
         crate::profiles::keeper::start(&data_dir);
 
         let (toggle_tx, toggles) = channel();
@@ -3926,9 +3926,12 @@ impl PillApp {
             self.peek.sync(view, return_to);
             let own = self.win.as_ref().map_or(0, Win::raw);
             let front = crate::peek::window::foreground();
+            // Pressing the button puts Tiddy in front before the press is
+            // over; the button stays until then.
+            let pressing = self.peek.offer_typing && ui.input(|input| input.pointer.any_down());
             self.peek.offer_typing = self.peek.hole().is_some()
-                && front != own
-                && front != status.window;
+                && front != status.window
+                && (front != own || pressing);
             self.peek.draw(
                 &frame,
                 card,

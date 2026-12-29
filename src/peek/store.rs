@@ -283,8 +283,8 @@ impl AddressError {
 
 /// Checks an address typed or pasted by the owner and returns it tidied:
 /// trimmed, with its scheme in lower case. Only `https://`, `http://` and
-/// `file:///` are accepted. The address is passed to Brave as a single
-/// argument, so it may not hold spaces, quotes, control characters or
+/// `file:///` are accepted. The address is handed to
+/// Peek's browser as it is, so it may not hold spaces, quotes, control characters or
 /// characters a command line treats specially, and may not start with a
 /// dash.
 pub fn validate_address(text: &str) -> Result<String, AddressError> {

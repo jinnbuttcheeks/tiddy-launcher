@@ -1,27 +1,28 @@
 //! Peek's own thread, which exists only while Peek is on.
 //!
 //! It registers Peek's shortcuts, owns the pinned view-only panel and the
-//! notice, and is the only code that moves the reference window: into
-//! Tiddy's panel when the Peek tab shows it, below every display when it
-//! does not, and to a place where it keeps drawing while it is pinned.
+//! notice, and is the only code that starts Peek's browser and moves its
+//! window: into Tiddy's panel when the Peek tab shows it, hidden and paused
+//! when it does not, and below every display, still drawing, while it is
+//! pinned.
 //!
 //! It waits in its message loop. It wakes for a shortcut, for a request
 //! from the interface thread, when Windows asks one of its windows to
 //! paint, and, only while the page is shown in the panel, on a short timer
-//! that follows the pointer and notices a page closed by hand.
+//! that follows the pointer and notices a browser that has stopped.
 //!
 //! The keyboard changes hands only while the owner's own input is being
 //! handled (a shortcut, a click in Tiddy or on the page while Tiddy has the
 //! keyboard), or to give it back to the window that had it.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use serde::{Deserialize, Serialize};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
@@ -30,15 +31,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GW_HWNDPREV, GWL_EXSTYLE, GetCursorPos, GetMessageW, GetSystemMetrics,
     GetWindow, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, KillTimer, MSG, PM_NOREMOVE,
-    PeekMessageW, PostMessageW, PostThreadMessageW, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_APP,
-    WM_CLOSE, WM_HOTKEY, WM_TIMER, WS_EX_NOACTIVATE,
+    PeekMessageW, PostThreadMessageW, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_APP,
+    WM_HOTKEY, WM_TIMER, WS_EX_NOACTIVATE,
 };
 
-use super::brave::{self, Display, Found};
-use super::dock::{self, Keyboard};
+use super::browser;
+use super::dock::{self, Display, Keyboard};
 use super::games::{self, GameMatch};
-use super::journal;
 use super::keys::{self, Action, Problem};
 use super::overlay::{self, ViewPanel};
 use super::store::{Corner, Placement, References};
@@ -46,18 +45,19 @@ use super::window::{self, Rect};
 
 /// The message that tells the thread a request is waiting.
 const WAKE: u32 = WM_APP + 0x50;
-/// How long a launch may take before Peek gives up looking for its window.
+/// How long the browser may take to start before Peek gives up on it.
 const LAUNCH_WAIT: Duration = Duration::from_secs(15);
-/// How often the desktop is looked at while waiting for a launch's window.
-const LAUNCH_LOOK: Duration = Duration::from_millis(100);
+/// How often its window is looked for meanwhile.
+const LAUNCH_LOOK: Duration = Duration::from_millis(10);
+/// The size of a page that is pinned before the panel has shown it.
+const FIRST_SIZE: (i32, i32) = (1280, 800);
+/// The browser's window, or 0, for closing it as Tiddy exits.
+static OPEN: AtomicIsize = AtomicIsize::new(0);
 /// How often the pointer is looked at while the page is in the panel, in
 /// milliseconds. Shorter than the panel's own wait before it closes, so a
 /// pointer moving from Tiddy's part of the panel onto the page is seen in
 /// time.
 const FOLLOW_MS: u32 = 25;
-/// The file that remembers which reference window Tiddy opened, so a
-/// restarted Tiddy can use it again.
-pub const SESSION_FILE: &str = "peek-window.json";
 /// The space between a pinned panel and the display's edges, in points.
 const MARGIN: f32 = 24.0;
 
@@ -91,7 +91,7 @@ pub struct Status {
     pub page_keyboard: bool,
     /// How many times the Peek shortcut has been pressed.
     pub opens: u64,
-    /// The reference whose window the owner closed by hand, until it is
+    /// The reference that was showing when the browser stopped, until it is
     /// asked for again.
     pub closed: Option<u64>,
 }
@@ -111,7 +111,7 @@ pub enum Command {
     /// The Library's games, to tell which one is in front.
     Games(Vec<GameMatch>),
     /// Shows reference `id` in Tiddy's panel with its page exactly on
-    /// `page` (desktop pixels), opening its window first if needed.
+    /// `page` (desktop pixels), starting the browser first if needed.
     Show { id: u64, page: Rect },
     /// Puts the page away. If the page had the keyboard, it goes back to
     /// `return_to`.
@@ -129,13 +129,13 @@ pub enum Command {
     Shortcut(Action),
     /// A reference's pinned panel placement changed.
     Placement { id: u64, placement: Placement },
-    /// A reference was removed: if its window is open, it is put back and
-    /// closed.
+    /// Goes back to the saved address of the reference that is open.
+    Home,
+    /// A reference was removed: if the browser holds it, the browser ends.
     Removed { id: u64 },
     /// Answers once every request before it has been carried out.
     Sync(Sender<()>),
-    /// Puts everything back, closes the reference window and ends the
-    /// thread.
+    /// Lets everything go, ends the browser and ends the thread.
     Stop,
 }
 
@@ -186,7 +186,7 @@ impl Service {
 
     /// Hands a request to the thread and waits up to `limit` for it to be
     /// carried out. Returns whether it was. The thread answers at once
-    /// unless it is waiting for Brave to open a window.
+    /// unless it is waiting for the browser to start.
     pub fn send_and_wait(&self, command: Command, limit: Duration) -> bool {
         let (done, answer) = channel();
         self.send(command);
@@ -202,7 +202,7 @@ impl Service {
             .unwrap_or_default()
     }
 
-    /// Puts everything back and waits for the thread to end.
+    /// Lets everything go and waits for the thread to end.
     pub fn stop(mut self) {
         self.send(Command::Stop);
         if let Some(joined) = self.joined.take() {
@@ -211,20 +211,12 @@ impl Service {
     }
 }
 
-/// Which reference window Tiddy opened, kept on disk.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Session {
-    window: isize,
-    process: u32,
-    reference: u64,
-    address: String,
-}
-
-/// The reference window Tiddy opened.
+/// The browser Tiddy started and the reference it holds.
 #[derive(Debug, Clone)]
 struct Opened {
     window: isize,
     process: u32,
+    class: String,
     reference: u64,
     address: String,
 }
@@ -296,7 +288,6 @@ fn run(
         opens: 0,
         closed: None,
     };
-    state.adopt();
     state.publish();
     // SAFETY: `message` is a valid MSG for the whole loop.
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
@@ -409,6 +400,11 @@ impl State {
             Command::Show { id, page } => self.show(id, page),
             Command::Park { return_to } => self.park(return_to),
             Command::Keyboard => self.give_keyboard(),
+            Command::Home => {
+                if let Some(opened) = &self.opened {
+                    browser::go(opened.window, &opened.address);
+                }
+            }
             Command::Pin { id, game } => self.toggle_pin(id, game.as_deref()),
             Command::Shortcut(action) => self.shortcut(action),
             Command::Placement { id, placement } => {
@@ -515,148 +511,102 @@ impl State {
         }
     }
 
-    // ----- the reference window ----------------------------------------------
+    // ----- the browser ---------------------------------------------------------
 
-    /// Takes over the reference window a previous run of Tiddy opened, if
-    /// it is still that window, and puts it away.
-    fn adopt(&mut self) {
-        let path = self.data_dir.join(SESSION_FILE);
-        let Some(session) = read_session(&self.data_dir) else {
-            return;
-        };
-        if brave::is_same(session.window, session.process) {
-            self.opened = Some(Opened {
-                window: session.window,
-                process: session.process,
-                reference: session.reference,
-                address: session.address,
-            });
-            self.put_away();
-        } else {
-            let _ = std::fs::remove_file(path);
-        }
+    fn set_opened(&mut self, opened: Option<Opened>) {
+        OPEN.store(
+            opened.as_ref().map_or(0, |opened| opened.window),
+            Ordering::Release,
+        );
+        self.opened = opened;
     }
 
-    fn save_session(&self) {
-        let path = self.data_dir.join(SESSION_FILE);
-        match &self.opened {
-            Some(opened) => {
-                let session = Session {
-                    window: opened.window,
-                    process: opened.process,
-                    reference: opened.reference,
-                    address: opened.address.clone(),
-                };
-                if let Ok(text) = serde_json::to_string_pretty(&session) {
-                    let _ = std::fs::create_dir_all(&self.data_dir);
-                    let _ = std::fs::write(path, text);
-                }
-            }
-            None => {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-
-    /// Forgets a reference window that has closed. Returns whether it had.
+    /// Forgets a browser that has ended. One that ended unseen, because it
+    /// was not used for a while, simply starts again when it is next
+    /// wanted; one that stopped while it was showing is reported. Returns
+    /// whether it had ended.
     fn check_opened(&mut self) -> bool {
         if let Some(opened) = &self.opened
-            && !brave::is_same(opened.window, opened.process)
+            && !browser::is_same(opened.window, opened.process, &opened.class)
         {
-            journal::forget(&self.data_dir, opened.window);
-            self.closed = Some(opened.reference);
-            self.opened = None;
+            if self.docked.is_some() {
+                self.closed = Some(opened.reference);
+            }
+            self.set_opened(None);
             self.panel = None;
+            self.pinned = None;
             self.docked = None;
             self.stop_following();
-            self.save_session();
             return true;
         }
         false
     }
 
-    /// Puts the reference window back as it was before Peek touched it and
-    /// closes it with an ordinary close request. Only ever the window Tiddy
-    /// opened.
+    /// Ends the browser.
     fn close_opened(&mut self) {
         self.check_opened();
-        if let Some(opened) = self.opened.take() {
+        if let Some(opened) = self.opened.clone() {
             self.docked = None;
             self.stop_following();
-            close_window(&self.data_dir, opened.window);
-            self.save_session();
+            browser::close(opened.window);
+            self.set_opened(None);
         }
     }
 
-    /// Makes sure the window for reference `id` is open, opening it if
-    /// needed. A new window is put away at once. Returns whether it is open.
-    fn ensure_open(&mut self, id: u64, return_to: isize) -> bool {
+    /// Makes sure the browser runs and holds reference `id`, starting it if
+    /// needed. It starts hidden. Returns whether it does.
+    fn ensure_open(&mut self, id: u64) -> bool {
         self.check_opened();
         let Some((_, entry)) = self.references.find(id) else {
             self.tell("That reference no longer exists");
             return false;
         };
         let address = entry.address.clone();
-        if let Some(opened) = &self.opened {
-            if opened.reference == id && opened.address == address {
-                return true;
-            }
-            // Another reference, or this one with a new address: its window
-            // goes, so no stale page is ever shown for it.
-            self.park(0);
-            self.close_opened();
-        }
-        let Some(program) = brave::program() else {
-            self.tell("Brave is not installed");
-            return false;
-        };
         self.closed = None;
-        self.set_opening(Some(id));
-        let before = brave::windows_now();
-        let started = Instant::now();
-        if let Err(error) = brave::start(&program, Some(&address)) {
-            self.set_opening(None);
-            self.tell(error);
-            return false;
+        if let Some(opened) = &mut self.opened {
+            if opened.reference != id || opened.address != address {
+                browser::go(opened.window, &address);
+                opened.reference = id;
+                opened.address = address;
+            }
+            return true;
         }
-        let mut found = Found::None;
+        self.set_opening(Some(id));
+        let made = self.start_browser();
+        self.set_opening(None);
+        match made {
+            Ok((window, class)) => {
+                browser::go(window, &address);
+                self.set_opened(Some(Opened {
+                    window,
+                    process: window::process_id(window),
+                    class,
+                    reference: id,
+                    address,
+                }));
+                true
+            }
+            Err(error) => {
+                self.tell(error);
+                false
+            }
+        }
+    }
+
+    /// Starts the browser and waits for its window.
+    fn start_browser(&self) -> Result<(isize, String), String> {
+        let class = browser::start(self.own, &self.data_dir)?;
+        let started = Instant::now();
         while started.elapsed() < LAUNCH_WAIT {
-            found = brave::pick_new(&before, &brave::candidates(&before));
-            if found != Found::None {
-                break;
+            if let Some(window) = browser::find(&class) {
+                return Ok((window, class));
             }
             std::thread::sleep(LAUNCH_LOOK);
         }
-        let made = match found {
-            Found::One(made) => made,
-            Found::None => {
-                self.set_opening(None);
-                self.hand_back(return_to, started);
-                self.tell("Brave did not open the reference in time");
-                return false;
-            }
-            Found::Several => {
-                self.set_opening(None);
-                self.hand_back(return_to, started);
-                self.tell("Several Brave windows opened at once, so Peek left them all alone");
-                return false;
-            }
-        };
-        self.opened = Some(Opened {
-            window: made,
-            process: window::process_id(made),
-            reference: id,
-            address,
-        });
-        self.save_session();
-        let away = self.put_away();
-        // Opening an app window takes the keyboard: it goes straight back.
-        self.hand_back(return_to, started);
-        self.set_opening(None);
-        away
+        Err("Peek's browser did not start in time".to_owned())
     }
 
-    /// Hands the keyboard back to `to` after Brave took it, and says so if
+    /// Hands the keyboard back to `to` after the page had it, and says so if
     /// Windows did not allow it.
     fn hand_back(&mut self, to: isize, since: Instant) {
         if to == 0 || !window::exists(to) {
@@ -677,67 +627,35 @@ impl State {
         self.tell(text);
     }
 
-    /// The size the window has now, in pixels.
-    fn window_size(&self) -> Option<(i32, i32)> {
-        let opened = self.opened.as_ref()?;
-        window::rect(opened.window).map(|rect| (rect.width(), rect.height()))
-    }
-
-    /// Records the window's state before Peek changes it. False, after
-    /// telling the owner, if the record could not be written: the window
-    /// must then be left alone.
-    fn remember(&mut self, target: isize) -> bool {
-        match journal::remember(&self.data_dir, target) {
-            Ok(()) => true,
-            Err(error) => {
-                self.tell(format!(
-                    "Peek could not keep its record, so the window was left alone: {error}"
-                ));
-                false
-            }
-        }
-    }
-
-    /// Puts the window where it waits: where it keeps drawing for the pin
-    /// while one is wanted, otherwise below every display, out of sight.
-    /// It keeps its size, so showing it again is only a move. Returns false
-    /// if it could not be moved.
-    fn put_away(&mut self) -> bool {
+    /// Takes the page out of sight: hidden and paused, or, while it is
+    /// pinned, below every display where it keeps drawing for the picture
+    /// over the game. It keeps its size.
+    fn put_away(&mut self) {
         let Some(target) = self.opened.as_ref().map(|opened| opened.window) else {
-            return false;
+            return;
         };
-        let Some(size) = self.window_size() else {
-            return false;
-        };
-        if !self.remember(target) {
-            return false;
+        if self.pinned.is_none() {
+            browser::show(target, false);
+            return;
         }
-        set_no_activate(target, false);
-        clip_window(target, None);
-        let displays = brave::displays();
-        if self.pinned.is_some() {
-            let Some(place) = brave::park_rect(&displays, size) else {
-                return false;
-            };
-            place_window(target, place, true);
-        } else {
-            let near = window::rect(self.own).unwrap_or_else(|| self.display_for(0).rect);
-            let place = dock::away_rect(&displays, size, near);
-            // SAFETY: the reference window Tiddy opened, checked by the
-            // caller; one move out of the topmost band and out of sight.
-            unsafe {
-                let _ = SetWindowPos(
-                    window::handle(target),
-                    Some(HWND_NOTOPMOST),
-                    place.left,
-                    place.top,
-                    place.width(),
-                    place.height(),
-                    SWP_NOACTIVATE,
-                );
-            }
+        let size = window::rect(target)
+            .map(|rect| (rect.width(), rect.height()))
+            .unwrap_or(FIRST_SIZE);
+        let near = window::rect(self.own).unwrap_or_else(|| self.display_for(0).rect);
+        let place = dock::away_rect(&browser::displays(), size, near);
+        // SAFETY: the browser's window, checked by the caller.
+        unsafe {
+            let _ = SetWindowPos(
+                window::handle(target),
+                Some(HWND_NOTOPMOST),
+                place.left,
+                place.top,
+                place.width(),
+                place.height(),
+                SWP_NOACTIVATE,
+            );
         }
-        true
+        browser::show(target, true);
     }
 
     // ----- the page in the panel ---------------------------------------------
@@ -749,17 +667,11 @@ impl State {
         if crate::pill::fullscreen::should_hide(crate::pill::fullscreen::read(self.own)) {
             return;
         }
-        let front = window::foreground();
-        let return_to = if brave::is_brave_window(front) {
-            0
-        } else {
-            front
-        };
         let opening = self
             .opened
             .as_ref()
-            .is_none_or(|opened| opened.reference != id);
-        if !self.ensure_open(id, return_to) {
+            .is_none();
+        if !self.ensure_open(id) {
             self.publish();
             return;
         }
@@ -771,31 +683,9 @@ impl State {
         let Some(target) = self.opened.as_ref().map(|opened| opened.window) else {
             return;
         };
-        let (Some(outer), Some(inner)) = (window::rect(target), brave::page_area(target)) else {
-            self.tell("The reference window has nothing to show yet");
-            return;
-        };
-        if !self.remember(target) {
-            return;
-        }
-        let frame = dock::Frame::of(outer, inner);
-        let place = frame.outer_for(page);
         set_no_activate(target, true);
-        // Only the page itself is left of the window: its title bar, frame
-        // and shadow could otherwise show through a see-through look or
-        // past the panel's edge.
-        clip_window(
-            target,
-            Some(Rect::from_size(
-                frame.left,
-                frame.top,
-                page.width(),
-                page.height(),
-            )),
-        );
-        // SAFETY: the reference window Tiddy opened, checked above. Into the
-        // topmost band first, then just below Tiddy at the page's place, so
-        // Tiddy's drawing covers its title bar and frame.
+        // SAFETY: the browser's window, checked above. Into the topmost band
+        // first, then just below Tiddy at the page's place.
         unsafe {
             let hwnd = window::handle(target);
             let still = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
@@ -803,13 +693,14 @@ impl State {
             let _ = SetWindowPos(
                 hwnd,
                 Some(window::handle(self.own)),
-                place.left,
-                place.top,
-                place.width(),
-                place.height(),
+                page.left,
+                page.top,
+                page.width(),
+                page.height(),
                 SWP_NOACTIVATE,
             );
         }
+        browser::show(target, true);
         // The pinned panel would show the same page twice; it waits.
         self.panel = None;
         self.docked = Some(Docked { page });
@@ -831,13 +722,17 @@ impl State {
             return;
         };
         let started = Instant::now();
-        let keyboard = dock::keyboard_after_park(window::foreground(), target, return_to, self.own);
-        self.put_away();
+        let front = window::front_as(target);
+        let keyboard = dock::keyboard_after_park(front, target, return_to, self.own);
         match keyboard {
             Keyboard::Stays => {}
-            Keyboard::Back(to) => self.hand_back(to, started),
+            Keyboard::Back(to) => {
+                browser::ask_to_yield(target);
+                self.hand_back(to, started);
+            }
             Keyboard::Nowhere => self.notice("Click the game to continue"),
         }
+        self.put_away();
         if self.pinned.is_some() {
             self.show_pin();
         }
@@ -857,9 +752,9 @@ impl State {
     }
 
     /// A window that takes the keyboard comes to the top of the order; the
-    /// page goes back below Tiddy so its title bar stays covered.
+    /// page goes back below Tiddy, whose rounded edge covers its corners.
     fn keep_below_tiddy(&self, target: isize) {
-        // SAFETY: the reference window Tiddy opened.
+        // SAFETY: the browser's window.
         unsafe {
             let _ = SetWindowPos(
                 window::handle(target),
@@ -916,7 +811,7 @@ impl State {
             self.give_keyboard();
         }
         self.button_down = down;
-        let keyboard = window::foreground() == target;
+        let keyboard = window::front_as(target) == target;
         if keyboard && is_above(target, self.own) {
             self.keep_below_tiddy(target);
         }
@@ -935,7 +830,7 @@ impl State {
 
     /// The display a window is on, or the primary one.
     fn display_for(&self, front: isize) -> Display {
-        let displays = brave::displays();
+        let displays = browser::displays();
         let centre = window::rect(front)
             .map(|rect| ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2));
         centre
@@ -973,8 +868,7 @@ impl State {
             self.tell("Add a reference on Tiddy's Peek tab first");
             return;
         };
-        let front = window::foreground();
-        if !self.ensure_open(chosen, front) {
+        if !self.ensure_open(chosen) {
             return;
         }
         self.pinned = Some(chosen);
@@ -1007,8 +901,11 @@ impl State {
             .find(id)
             .map(|(_, entry)| entry.placement)
             .unwrap_or_default();
-        let Some(page) = brave::page_area(opened.window) else {
-            self.tell("The reference window has nothing to show yet");
+        let Some(page) = window::rect(opened.window)
+            .map(|rect| Rect::new(0, 0, rect.width(), rect.height()))
+            .filter(|page| !page.is_empty())
+        else {
+            self.tell("The page has nothing to show yet");
             return;
         };
         // The old panel goes before the new one is made, so only one
@@ -1030,8 +927,8 @@ impl State {
         }
     }
 
-    /// Peek is being turned off: everything is put back, every shortcut let
-    /// go, and the reference window Tiddy opened is closed.
+    /// Peek is being turned off: every shortcut is let go and the browser
+    /// ends.
     fn shut_down(&mut self) {
         self.park(0);
         self.pinned = None;
@@ -1043,52 +940,24 @@ impl State {
             }
         }
         self.close_opened();
-        let _ = journal::replay_file(&self.data_dir);
         self.publish();
     }
 }
 
-fn read_session(data_dir: &Path) -> Option<Session> {
-    std::fs::read_to_string(data_dir.join(SESSION_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Session>(&text).ok())
-}
-
-/// Puts `target` back as the journal recorded it and asks it to close.
-fn close_window(data_dir: &Path, target: isize) {
-    journal::restore(data_dir, target);
-    // SAFETY: an ordinary close request to the window Tiddy opened, whose
-    // identity the caller has checked.
-    unsafe {
-        let _ = PostMessageW(
-            Some(window::handle(target)),
-            WM_CLOSE,
-            windows::Win32::Foundation::WPARAM(0),
-            windows::Win32::Foundation::LPARAM(0),
-        );
+/// Ends the browser as Tiddy closes, from any thread.
+pub fn close_browser() {
+    let target = OPEN.swap(0, Ordering::AcqRel);
+    if target != 0 {
+        browser::close(target);
     }
-}
-
-/// Closes the reference window the session file names, if it is still the
-/// window Tiddy opened, after putting it back as it was. Called as Tiddy
-/// closes, from any thread.
-pub fn close_session_window(data_dir: &Path) {
-    let Some(session) = read_session(data_dir) else {
-        return;
-    };
-    if brave::is_same(session.window, session.process) {
-        close_window(data_dir, session.window);
-    }
-    let _ = std::fs::remove_file(data_dir.join(SESSION_FILE));
 }
 
 /// Sets or clears `WS_EX_NOACTIVATE`, which keeps a click on the page from
-/// taking the keyboard from the game. The journal holds the original style
-/// and puts it back.
+/// taking the keyboard from the game.
 fn set_no_activate(target: isize, on: bool) {
     let hwnd = window::handle(target);
-    // SAFETY: reading and writing the extended style of the reference
-    // window Tiddy opened, after the journal recorded it.
+    // SAFETY: reading and writing the extended style of the browser's
+    // window.
     unsafe {
         let now = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let wanted = if on {
@@ -1099,18 +968,6 @@ fn set_no_activate(target: isize, on: bool) {
         if wanted != now {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted as isize);
         }
-    }
-}
-
-/// Cuts the reference window down to `keep`, given relative to its own
-/// corner, or gives it back its whole shape with `None`.
-fn clip_window(target: isize, keep: Option<Rect>) {
-    use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
-    // SAFETY: the reference window Tiddy opened; a region handed to the
-    // window belongs to it from then on.
-    unsafe {
-        let region = keep.map(|keep| CreateRectRgn(keep.left, keep.top, keep.right, keep.bottom));
-        SetWindowRgn(window::handle(target), region, true);
     }
 }
 
@@ -1143,38 +1000,6 @@ fn is_above(a: isize, b: isize) -> bool {
         }
     }
     false
-}
-
-/// Moves `target` to `place` without taking the keyboard, raised above
-/// ordinary windows when `raise`, then one pixel and back: Chromium decides
-/// whether its window can be seen only when the window moves, and it stops
-/// drawing a window it thinks is hidden.
-fn place_window(target: isize, place: Rect, raise: bool) {
-    let hwnd = window::handle(target);
-    // SAFETY: the reference window Tiddy opened, checked by the caller.
-    unsafe {
-        if raise {
-            // Windows does not let a program in the background raise another
-            // program's window with HWND_TOP. Making it topmost and then not
-            // topmost again leaves it at the top of the ordinary windows,
-            // without taking the keyboard.
-            let still = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, still);
-            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, still);
-        }
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            place.left,
-            place.top,
-            place.width(),
-            place.height(),
-            SWP_NOACTIVATE | SWP_NOZORDER,
-        );
-        let nudge = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE;
-        let _ = SetWindowPos(hwnd, None, place.left + 1, place.top, 0, 0, nudge);
-        let _ = SetWindowPos(hwnd, None, place.left, place.top, 0, 0, nudge);
-    }
 }
 
 /// A pinned panel's rectangle on `display` for `placement`.
