@@ -3,6 +3,7 @@
 //! there only while the tab is on screen. Windows calls it when something
 //! changes, so nothing is looked at on a clock.
 
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -12,16 +13,17 @@ use windows::Win32::Media::Audio::Endpoints::{
 };
 use windows::Win32::Media::Audio::{
     AUDIO_VOLUME_NOTIFICATION_DATA, AudioSessionDisconnectReason, AudioSessionState, DEVICE_STATE,
-    EDataFlow, ERole, IAudioSessionControl, IAudioSessionEvents, IAudioSessionEvents_Impl,
-    IAudioSessionManager2, IAudioSessionNotification, IAudioSessionNotification_Impl,
-    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    eCapture, eConsole, eMultimedia, eRender,
+    EDataFlow, ERole, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents,
+    IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification,
+    IAudioSessionNotification_Impl, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, eCapture, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
-use windows::core::{BOOL, GUID, PCWSTR, Ref, implement};
+use windows::core::{BOOL, GUID, Interface, PCWSTR, Ref, implement};
 
+use crate::diagnostics::{Kind, note, unexpected};
 use crate::profiles::Output;
 use crate::profiles::undo::ROLES;
 use crate::sound::{self, Level};
@@ -29,6 +31,10 @@ use crate::sound::{self, Level};
 /// How long to wait after a change before looking, so that a slider dragged
 /// in another program is not read at every step.
 const GATHER: Duration = Duration::from_millis(40);
+
+/// Told at once, by the call from Windows itself, that a program has a new
+/// volume. It must not wait nor use any sound interface.
+pub type OnVolume = Arc<dyn Fn(&str, Level) + Send + Sync>;
 
 /// Something with a volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +61,7 @@ impl Mix {
         // What cannot be read is not there: a PC may have no microphone.
         let mut lines = Vec::new();
         lines.extend(sound::level().ok().map(|level| (Line::Everything, level)));
-        let programs = sound::programs().unwrap_or_default().into_iter();
+        let programs = known("The apps' volumes", sound::programs()).into_iter();
         lines.extend(programs.map(|(program, level)| (Line::App(program), level)));
         lines.extend(
             sound::microphone()
@@ -63,10 +69,21 @@ impl Mix {
                 .map(|level| (Line::Microphone, level)),
         );
         Self {
-            outputs: sound::outputs().unwrap_or_default(),
-            in_use: sound::defaults().unwrap_or_default(),
+            outputs: known("The sound outputs", sound::outputs()),
+            in_use: known("The output in use", sound::defaults()),
             lines,
         }
+    }
+
+    /// What became of the outputs since `before`, in a few words and without
+    /// their names.
+    fn news_of_outputs(&self, before: &Self) -> Option<String> {
+        let other = self.in_use != before.in_use;
+        (other || self.outputs != before.outputs).then(|| {
+            let count = self.outputs.len();
+            let which = if other { "another" } else { "the same" };
+            format!("sound outputs changed: {count} now, {which} in use")
+        })
     }
 
     pub fn level(&self, line: &Line) -> Option<Level> {
@@ -88,6 +105,14 @@ impl Mix {
             Order::Look | Order::Listen | Order::Stop => {}
         }
     }
+}
+
+/// `answer`, or nothing if Windows had none, which is noted.
+fn known<T: Default>(what: &str, answer: Result<T, String>) -> T {
+    answer.unwrap_or_else(|error| {
+        note(Kind::Sound, || format!("{what} could not be read: {error}"));
+        T::default()
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +143,25 @@ impl Mixer {
     /// Starts the thread, which calls `wake` whenever it has news. With
     /// `pretend` it reads this PC's sound once and changes only its own copy.
     pub fn start(pretend: bool, wake: impl Fn() + Send + 'static) -> Self {
+        Self::begin(pretend, None, wake)
+    }
+
+    /// Starts the thread for real, with `heard` told of every new volume of
+    /// an app before anything else is done about it.
+    pub fn listen(heard: OnVolume, wake: impl Fn() + Send + 'static) -> Self {
+        Self::begin(false, Some(heard), wake)
+    }
+
+    /// One without a thread, which never has news.
+    #[cfg(test)]
+    pub fn silent() -> Self {
+        Self {
+            orders: channel().0,
+            news: channel().1,
+        }
+    }
+
+    fn begin(pretend: bool, heard: Option<OnVolume>, wake: impl Fn() + Send + 'static) -> Self {
         let (orders, taken) = channel();
         let (tell, news) = channel();
         let bell = orders.clone();
@@ -129,7 +173,7 @@ impl Mixer {
             if pretend {
                 rehearse(&taken, say);
             } else {
-                run(&taken, &bell, say);
+                run(&taken, &bell, heard.as_ref(), say);
             }
         });
         Self { orders, news }
@@ -162,12 +206,18 @@ fn rehearse(orders: &Receiver<Order>, say: impl Fn(News)) {
     }
 }
 
-fn run(orders: &Receiver<Order>, bell: &Sender<Order>, say: impl Fn(News)) {
+fn run(
+    orders: &Receiver<Order>,
+    bell: &Sender<Order>,
+    heard: Option<&OnVolume>,
+    say: impl Fn(News),
+) {
     // SAFETY: COM is started for this thread and, if that worked, ended
     // after everything made here has been let go.
     let started = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-    let mut ear = Ear::open(bell);
-    say(News::Mix(Mix::read()));
+    let mut ear = Ear::open(bell, heard);
+    let mut mix = Mix::read();
+    say(News::Mix(mix.clone()));
     while let Ok(first) = orders.recv() {
         let mut waiting = vec![first];
         if matches!(waiting[0], Order::Look | Order::Listen) {
@@ -183,14 +233,19 @@ fn run(orders: &Receiver<Order>, bell: &Sender<Order>, say: impl Fn(News)) {
         }
         if waiting.contains(&Order::Listen) {
             drop(ear);
-            ear = Ear::open(bell);
+            ear = Ear::open(bell, heard);
         }
         for order in worth_doing(waiting) {
             if let Err(error) = carry_out(order) {
+                unexpected(Kind::Sound, || error.clone());
                 say(News::Failed(error));
             }
         }
-        say(News::Mix(Mix::read()));
+        let before = std::mem::replace(&mut mix, Mix::read());
+        if let Some(what) = mix.news_of_outputs(&before) {
+            note(Kind::Sound, || what);
+        }
+        say(News::Mix(mix.clone()));
     }
     drop(ear);
     if started {
@@ -232,11 +287,22 @@ fn carry_out(order: Order) -> Result<(), String> {
     IAudioSessionNotification,
     IMMNotificationClient
 )]
-struct Bell(Sender<Order>);
+struct Bell {
+    orders: Sender<Order>,
+    /// Whose volume this one is about, and who wants to know at once.
+    app: Option<(String, OnVolume)>,
+}
 
 impl Bell {
+    fn new(orders: &Sender<Order>) -> Self {
+        Self {
+            orders: orders.clone(),
+            app: None,
+        }
+    }
+
     fn ring(&self, order: Order) -> windows::core::Result<()> {
-        let _ = self.0.send(order);
+        let _ = self.orders.send(order);
         Ok(())
     }
 }
@@ -260,7 +326,19 @@ impl IAudioSessionEvents_Impl for Bell_Impl {
     fn OnIconPathChanged(&self, _: &PCWSTR, _: *const GUID) -> windows::core::Result<()> {
         Ok(())
     }
-    fn OnSimpleVolumeChanged(&self, _: f32, _: BOOL, _: *const GUID) -> windows::core::Result<()> {
+    fn OnSimpleVolumeChanged(
+        &self,
+        volume: f32,
+        muted: BOOL,
+        _: *const GUID,
+    ) -> windows::core::Result<()> {
+        if let Some((program, heard)) = &self.app {
+            let level = Level {
+                percent: (volume * 100.0).round() as u8,
+                muted: muted.as_bool(),
+            };
+            heard(program, level);
+        }
         self.ring(Order::Look)
     }
     fn OnChannelVolumeChanged(
@@ -318,7 +396,7 @@ struct Ear {
 impl Ear {
     /// Listens to what there is. What does not let itself be listened to is
     /// left out: the tab then shows how it was when the tab was opened.
-    fn open(bell: &Sender<Order>) -> Self {
+    fn open(bell: &Sender<Order>, heard: Option<&OnVolume>) -> Self {
         let mut ear = Self::default();
         // SAFETY: calls on live interfaces; each callback is kept until it
         // has been taken back in `drop`.
@@ -326,14 +404,17 @@ impl Ear {
             let Ok(devices) =
                 CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
             else {
+                unexpected(Kind::Sound, || {
+                    "changes to the sound could not be listened for".to_owned()
+                });
                 return ear;
             };
-            let client: IMMNotificationClient = Bell(bell.clone()).into();
+            let client: IMMNotificationClient = Bell::new(bell).into();
             for (flow, role) in [(eRender, eMultimedia), (eCapture, eConsole)] {
                 let end = devices
                     .GetDefaultAudioEndpoint(flow, role)
                     .and_then(|device| device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None));
-                let call: IAudioEndpointVolumeCallback = Bell(bell.clone()).into();
+                let call: IAudioEndpointVolumeCallback = Bell::new(bell).into();
                 if let Ok(end) = end
                     && end.RegisterControlChangeNotify(&call).is_ok()
                 {
@@ -344,7 +425,7 @@ impl Ear {
                 let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
                     continue;
                 };
-                let call: IAudioSessionNotification = Bell(bell.clone()).into();
+                let call: IAudioSessionNotification = Bell::new(bell).into();
                 if manager.RegisterSessionNotification(&call).is_ok() {
                     ear.managers.push((manager.clone(), call));
                 }
@@ -354,10 +435,18 @@ impl Ear {
                     continue;
                 };
                 for index in 0..sessions.GetCount().unwrap_or(0) {
-                    let call: IAudioSessionEvents = Bell(bell.clone()).into();
-                    if let Ok(session) = sessions.GetSession(index)
-                        && session.RegisterAudioSessionNotification(&call).is_ok()
-                    {
+                    let Ok(session) = sessions.GetSession(index) else {
+                        continue;
+                    };
+                    let app = heard.and_then(|heard| {
+                        let control = session.cast::<IAudioSessionControl2>().ok()?;
+                        let (program, _) = sound::program_with(&control)?;
+                        Some((program, heard.clone()))
+                    });
+                    let mut own = Bell::new(bell);
+                    own.app = app;
+                    let call: IAudioSessionEvents = own.into();
+                    if session.RegisterAudioSessionNotification(&call).is_ok() {
                         ear.sessions.push((session, call));
                     }
                 }
@@ -446,6 +535,44 @@ mod tests {
         assert!(mix.in_use.iter().all(|id| id == "b"));
     }
 
+    #[test]
+    fn a_new_volume_is_told_before_it_is_looked_at() {
+        let (orders, taken) = channel();
+        let (tell, told) = channel();
+        let mut bell = Bell::new(&orders);
+        let heard: OnVolume = Arc::new(move |program: &str, level| {
+            let _ = tell.send((program.to_owned(), level));
+        });
+        bell.app = Some(("music.exe".to_owned(), heard));
+        let call: IAudioSessionEvents = bell.into();
+        // SAFETY: a call on a live interface of our own; nothing reads the
+        // context, which may be null.
+        unsafe { call.OnSimpleVolumeChanged(0.4, false, std::ptr::null()) }.unwrap();
+        assert_eq!(told.try_recv().unwrap(), ("music.exe".to_owned(), at(40)));
+        assert_eq!(taken.try_recv(), Ok(Order::Look));
+    }
+
+    #[test]
+    fn a_change_of_outputs_is_noted_without_their_names() {
+        let mix = |names: &[&str], in_use: &str| Mix {
+            outputs: names
+                .iter()
+                .map(|name| Output {
+                    id: (*name).to_owned(),
+                    name: (*name).to_owned(),
+                })
+                .collect(),
+            in_use: std::array::from_fn(|_| in_use.to_owned()),
+            lines: Vec::new(),
+        };
+        let before = mix(&["headset", "speakers"], "headset");
+        assert_eq!(before.news_of_outputs(&before), None);
+        assert_eq!(
+            mix(&["speakers"], "speakers").news_of_outputs(&before),
+            Some("sound outputs changed: 1 now, another in use".to_owned())
+        );
+    }
+
     /// Listens to this PC's sound while this test program, and nothing else,
     /// opens sound without playing any and has its volume changed.
     #[test]
@@ -461,7 +588,7 @@ mod tests {
         let (tell, news) = channel();
         let bell = orders.clone();
         let thread = std::thread::spawn(move || {
-            run(&taken, &bell, |text| {
+            run(&taken, &bell, None, |text| {
                 let _ = tell.send(text);
             });
         });

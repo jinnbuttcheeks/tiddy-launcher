@@ -366,18 +366,55 @@ pub fn processes() -> Vec<Process> {
     found
 }
 
-/// The process of `program`, a file name in lower case, that started the
-/// others of that name: an app may play its sound from any of them.
-pub fn first_process(all: &[Process], program: &str) -> Option<u32> {
-    let known = |id: u32| all.iter().any(|one| one.id == id && one.program == program);
-    all.iter()
-        .find(|one| one.program == program && !known(one.parent))
-        .map(|one| one.id)
+/// The processes of `program`, a file name in lower case, that started
+/// those of that name in `sounding`: an app may play its sound from any of
+/// its processes, and several apps may share a name. Taking the sound of
+/// each takes everything in `sounding` exactly once.
+pub fn roots(all: &[Process], program: &str, sounding: &[u32]) -> Vec<u32> {
+    let mut roots: Vec<u32> = Vec::new();
+    for id in sounding {
+        if !all
+            .iter()
+            .any(|one| one.id == *id && one.program == program)
+        {
+            continue;
+        }
+        let root = ancestors(all, *id)
+            .into_iter()
+            .take_while(|one| one.program == program)
+            .last()
+            .map_or(*id, |one| one.id);
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    let within = |id: u32| {
+        ancestors(all, id)
+            .iter()
+            .any(|above| roots.contains(&above.id))
+    };
+    roots.iter().copied().filter(|id| !within(*id)).collect()
 }
 
-/// The programs of `process` and of everything it started, whose sound
-/// [`process`] would take along.
-pub fn family(all: &[Process], process: u32) -> Vec<&str> {
+/// What started `process`, what started that, and so on.
+pub fn ancestors(all: &[Process], process: u32) -> Vec<&Process> {
+    let find = |id: u32| all.iter().find(|one| one.id == id);
+    let mut above: Vec<&Process> = Vec::new();
+    let mut at = find(process);
+    while let Some(parent) = at.and_then(|one| find(one.parent)) {
+        // Windows uses numbers again, which can close a ring.
+        if parent.id == process || above.iter().any(|one| one.id == parent.id) {
+            break;
+        }
+        above.push(parent);
+        at = Some(parent);
+    }
+    above
+}
+
+/// `process` and everything it started, whose sound [`process`] would take
+/// along.
+pub fn family(all: &[Process], process: u32) -> Vec<&Process> {
     let mut ids = vec![process];
     let mut at = 0;
     while let Some(parent) = ids.get(at).copied() {
@@ -388,10 +425,7 @@ pub fn family(all: &[Process], process: u32) -> Vec<&str> {
         }
         at += 1;
     }
-    all.iter()
-        .filter(|one| ids.contains(&one.id))
-        .map(|one| one.program.as_str())
-        .collect()
+    all.iter().filter(|one| ids.contains(&one.id)).collect()
 }
 
 /// The microphone Windows gives to programs that do not choose one.
@@ -422,8 +456,27 @@ mod tests {
             one(20, 5, "app.exe"),
             one(5, 1, "shell.exe"),
         ];
-        assert_eq!(first_process(&all, "app.exe"), Some(20));
-        assert_eq!(first_process(&all, "other.exe"), None);
+        assert_eq!(roots(&all, "app.exe", &[30]), [20]);
+        assert!(roots(&all, "other.exe", &[30]).is_empty());
+    }
+
+    #[test]
+    fn apps_that_share_a_name_are_told_apart_by_who_has_sound_open() {
+        let all = [
+            one(5, 1, "shell.exe"),
+            one(20, 5, "app.exe"),
+            one(30, 20, "app.exe"),
+            one(40, 5, "app.exe"),
+            // Started by the first through another program.
+            one(50, 30, "helper.exe"),
+            one(60, 50, "app.exe"),
+        ];
+        assert_eq!(roots(&all, "app.exe", &[40]), [40]);
+        assert_eq!(roots(&all, "app.exe", &[30, 40, 20]), [20, 40]);
+        // Its sound comes with that of the one above it.
+        assert_eq!(roots(&all, "app.exe", &[60, 30]), [20]);
+        assert_eq!(roots(&all, "app.exe", &[60]), [60]);
+        assert!(roots(&all, "app.exe", &[7]).is_empty());
     }
 
     #[test]
@@ -436,9 +489,15 @@ mod tests {
             // Windows uses numbers again, which can close a ring.
             one(9, 3, "old.exe"),
         ];
-        assert_eq!(family(&all, 4), ["music.exe"]);
-        assert!(family(&all, 2).contains(&"discord.exe"));
-        assert!(family(&all, 1).contains(&"discord.exe"));
+        let family = |id| -> Vec<&str> {
+            let family = super::family(&all, id).into_iter();
+            family.map(|one| one.program.as_str()).collect()
+        };
+        assert_eq!(family(4), ["music.exe"]);
+        assert!(family(2).contains(&"discord.exe"));
+        assert!(family(1).contains(&"discord.exe"));
+        let above: Vec<u32> = ancestors(&all, 3).iter().map(|one| one.id).collect();
+        assert_eq!(above, [2, 1, 9]);
     }
 
     fn one(id: u32, parent: u32, program: &str) -> Process {

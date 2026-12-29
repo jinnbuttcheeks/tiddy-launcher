@@ -19,10 +19,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, MSG, PostThreadMessageW, WM_HOTKEY, WM_QUIT,
 };
 
-use super::cable::{self, Cable};
-use super::engine::{MuteAll, Router};
-use super::{is_chat, make_up, may_send, open};
-use crate::mixer::{Line, Mixer, News};
+use super::cable::{self, Cable, End};
+use super::engine::{MuteAll, Raise, Router};
+use super::open::{Input, Process};
+use super::{make_up, may_send, objection, open, sources};
+use crate::diagnostics::{Kind, note, unexpected};
+use crate::mixer::{Line, Mix, Mixer, News, OnVolume};
 use crate::sound::{self, Level};
 
 /// How often the levels are read while they are on screen.
@@ -184,6 +186,7 @@ impl Service {
         let choices = before.choices();
         let state = Arc::new(Mutex::new(choices.clone()));
         let mut worker = Worker {
+            pc: Box::new(ThisPc),
             shown: state.clone(),
             state: choices,
             wake: Box::new(wake),
@@ -254,27 +257,85 @@ impl Service {
     }
 }
 
+#[cfg(test)]
+impl Service {
+    /// One without a thread, which has only this to say.
+    pub fn silent(state: State) -> Self {
+        Self {
+            orders: channel().0,
+            state: Arc::new(Mutex::new(state)),
+        }
+    }
+}
+
 impl Drop for Service {
     fn drop(&mut self) {
         self.order(Order::End);
     }
 }
 
+/// What the thread asks of this PC, so that its decisions can be tested
+/// without any sound device.
+trait Pc: Send {
+    /// The outputs and the microphones that are on.
+    fn ends(&self) -> windows::core::Result<(Vec<End>, Vec<End>)>;
+    fn default_microphone(&self) -> Option<String>;
+    fn microphone(&self, id: &str) -> windows::core::Result<Input>;
+    fn processes(&self) -> Vec<Process>;
+    /// The processes of `program` that have sound open.
+    fn sounding(&self, program: &str) -> Result<Vec<u32>, String>;
+    /// The sound of a process and all it started.
+    fn sound_of(&self, process: u32) -> windows::core::Result<Input>;
+}
+
+struct ThisPc;
+
+impl Pc for ThisPc {
+    fn ends(&self) -> windows::core::Result<(Vec<End>, Vec<End>)> {
+        Ok((open::ends(eRender)?, open::ends(eCapture)?))
+    }
+    fn default_microphone(&self) -> Option<String> {
+        open::default_microphone()
+    }
+    fn microphone(&self, id: &str) -> windows::core::Result<Input> {
+        open::microphone(id)
+    }
+    fn processes(&self) -> Vec<Process> {
+        open::processes()
+    }
+    fn sounding(&self, program: &str) -> Result<Vec<u32>, String> {
+        sound::processes_of(program)
+    }
+    fn sound_of(&self, process: u32) -> windows::core::Result<Input> {
+        open::process(process)
+    }
+}
+
+/// The apps sent, for the call from Windows that tells of a new volume.
+type Raises = Arc<Mutex<Vec<(String, Raise)>>>;
+
 /// What is open while something is sent.
 struct Live {
     router: Router,
+    /// The output that is played into.
+    cable: String,
+    /// Whether the cable was set up as it should be when this began.
+    matched: bool,
+    raises: Raises,
     mute: MuteAll,
     /// Tells of changes to this PC's volumes and devices.
     mixer: Mixer,
     /// The volumes in Windows, as last told.
     here: Vec<(String, Level)>,
     voice: Option<u32>,
-    /// Every app sent: its name, its process and its source.
+    /// What every app sent is taken from: its name, a process and the source.
+    /// Several apps of one name have one each.
     apps: Vec<(String, u32, u32)>,
     _shortcut: Option<Shortcut>,
 }
 
 struct Worker {
+    pc: Box<dyn Pc>,
     shown: Arc<Mutex<State>>,
     state: State,
     wake: Box<dyn Fn() + Send>,
@@ -329,6 +390,10 @@ impl Worker {
             if meters {
                 self.read_meters();
             }
+            // Until then Windows shows a microphone that was let go as in use.
+            if let Some(live) = &self.live {
+                live.router.close_returned();
+            }
             self.publish();
         }
     }
@@ -353,10 +418,28 @@ impl Worker {
 
     /// Finds the microphones and the virtual cable.
     fn look_at_devices(&mut self) {
-        let microphones = open::ends(eCapture).unwrap_or_default();
-        self.cable = cable::find(&open::ends(eRender).unwrap_or_default(), &microphones)
+        let before = (self.state.ready, self.state.microphones.len());
+        let (outputs, microphones) = match self.pc.ends() {
+            Ok(ends) => ends,
+            Err(error) => {
+                note(Kind::Sound, || {
+                    format!(
+                        "the sound devices could not be read: {:#010x}",
+                        error.code().0
+                    )
+                });
+                // No answer does not mean that what is in use went away.
+                if self.live.is_some() {
+                    return;
+                }
+                Default::default()
+            }
+        };
+        // Another cable that turns up is not the one that is played into.
+        let in_use = self.live.as_ref().map(|live| &live.cable);
+        self.cable = cable::find(&outputs, &microphones)
             .into_iter()
-            .next();
+            .find(|cable| in_use.is_none_or(|id| *id == cable.input.id));
         self.state.ready = match &self.cable {
             None => Ready::Missing,
             Some(cable) if !cable.is_ready() => Ready::Unmatched,
@@ -381,7 +464,7 @@ impl Worker {
             .map(|end| (end.id, end.name))
             .collect();
         if !self.state.voice_chosen && !self.state.on {
-            let usual = open::default_microphone();
+            let usual = self.pc.default_microphone();
             let real = &self.state.microphones;
             self.state.voice = real
                 .iter()
@@ -394,6 +477,15 @@ impl Worker {
             .voice
             .as_ref()
             .is_some_and(|voice| !self.state.microphones.iter().any(|(id, _)| id == voice));
+        let after = (self.state.ready, self.state.microphones.len());
+        if after != before {
+            note(Kind::Sound, || {
+                format!(
+                    "virtual microphone {:?}, {} real microphones",
+                    after.0, after.1
+                )
+            });
+        }
     }
 
     fn carry_out(&mut self, order: Order) {
@@ -414,10 +506,16 @@ impl Worker {
                     && let Err(error) = self.start()
                 {
                     self.stop();
+                    unexpected(Kind::Sound, || format!("sending did not start: {error}"));
                     self.complain(error);
                 }
             }
-            Order::Stop => self.stop(),
+            Order::Stop => {
+                if self.state.on {
+                    note(Kind::Sound, || "sending was turned off".to_owned());
+                }
+                self.stop();
+            }
             Order::Mute if self.state.on => match &self.live {
                 Some(live) => live.mute.flip(),
                 None => self.state.muted = !self.state.muted,
@@ -432,9 +530,7 @@ impl Worker {
                 self.state.voice_chosen = true;
                 self.state.voice_gone = false;
                 self.close_voice();
-                if let Err(error) = self.open_voice() {
-                    self.complain(error);
-                }
+                self.begin_voice();
             }
             Order::VoiceLevel(to) => {
                 self.state.voice_level = to;
@@ -446,6 +542,7 @@ impl Worker {
             }
             Order::Send(program) => {
                 if let Err(error) = self.send(&program) {
+                    note(Kind::Sound, || format!("{program} is not sent: {error}"));
                     self.complain(error);
                 }
             }
@@ -489,19 +586,38 @@ impl Worker {
         let bell = self.bell.clone();
         let shortcut = Shortcut::start(&self.shortcut, mute.clone(), self.bell.clone());
         self.state.shortcut = shortcut.is_some().then(|| self.shortcut.clone());
-        self.live = Some(Live {
+        let raises = Raises::default();
+        self.begin(Live {
             router,
+            cable: cable.input.id,
+            matched: self.state.ready == Ready::Yes,
             mute,
-            mixer: Mixer::start(false, move || {
+            mixer: Mixer::listen(turned_up(&raises), move || {
                 let _ = bell.send(Order::Look);
             }),
+            raises,
             here: sound::programs().unwrap_or_default(),
             voice: None,
             apps: Vec::new(),
             _shortcut: shortcut,
         });
+        Ok(())
+    }
+
+    /// From here on `live` is what is sent. Apps are sent even while there
+    /// is no voice to be had.
+    fn begin(&mut self, live: Live) {
+        note(Kind::Sound, || "sending was turned on".to_owned());
+        self.live = Some(live);
         self.state.on = true;
-        self.open_voice()
+        self.begin_voice();
+    }
+
+    fn begin_voice(&mut self) {
+        if let Err(error) = self.open_voice() {
+            unexpected(Kind::Sound, || error.clone());
+            self.complain(error);
+        }
     }
 
     /// Ends all sending, and forgets which apps were sent.
@@ -530,7 +646,7 @@ impl Worker {
         if live.voice.is_some() {
             return Ok(());
         }
-        match open::microphone(voice) {
+        match self.pc.microphone(voice) {
             Ok(input) => {
                 live.voice = Some(live.router.add(input, gain(self.state.voice_level)));
                 self.state.voice_gone = false;
@@ -555,21 +671,24 @@ impl Worker {
             return Err(format!("{name} is never sent to others"));
         }
         if let Some(live) = &mut self.live {
-            let all = open::processes();
-            let process = open::first_process(&all, program)
-                .ok_or_else(|| format!("{name} is not running any more"))?;
-            if open::family(&all, process).into_iter().any(is_chat) {
-                return Err(format!(
-                    "{name} started a voice chat, so its sound cannot be sent"
-                ));
+            let failed = |error| format!("The sound of {name} could not be had: {error}");
+            let sounding = self.pc.sounding(program).map_err(failed)?;
+            let all = self.pc.processes();
+            let from = sources(&all, program, &sounding, std::process::id())
+                .map_err(|why| format!("{name} {why}"))?;
+            // All of them or none: half an app would pass for the whole.
+            let mut inputs = Vec::new();
+            for process in from {
+                let input = self.pc.sound_of(process);
+                inputs.push((process, input.map_err(|error| failed(error.message()))?));
             }
-            let input = open::process(process).map_err(|error| {
-                format!("The sound of {name} could not be had: {}", error.message())
-            })?;
-            // Silent until its volume is set below.
-            let id = live.router.add(input, 0.0);
-            live.apps.push((program.to_owned(), process, id));
+            for (process, input) in inputs {
+                // Silent until its volume is set below.
+                let id = live.router.add(input, 0.0);
+                live.apps.push((program.to_owned(), process, id));
+            }
         }
+        note(Kind::Sound, || format!("{program} is sent"));
         self.state.apps.push(Sent {
             program: program.to_owned(),
             silent_here: false,
@@ -581,22 +700,27 @@ impl Worker {
 
     fn unsend(&mut self, program: &str) {
         self.state.apps.retain(|app| app.program != program);
-        if let Some(live) = &mut self.live
-            && let Some(at) = live.apps.iter().position(|(known, ..)| known == program)
-        {
-            let (_, _, id) = live.apps.swap_remove(at);
-            live.router.remove(id);
+        if let Some(live) = &mut self.live {
+            for (_, _, id) in live.apps.extract_if(.., |(known, ..)| known == program) {
+                live.router.remove(id);
+            }
         }
     }
 
     /// Gives every app sent its volume, making up for the one it has here.
     fn set_volumes(&mut self) {
         let Some(live) = &self.live else { return };
+        if let Ok(mut raises) = live.raises.lock() {
+            let sent = live.apps.iter();
+            let sent =
+                sent.filter_map(|(name, _, id)| Some((name.clone(), live.router.raise(*id)?)));
+            *raises = sent.collect();
+        }
         for (program, _, id) in &live.apps {
             let here = live.here.iter().find(|(known, _)| known == program);
             let raise = make_up(here.map_or(FULL, |(_, level)| *level));
-            let to = gain(self.state.level(program)) * raise.unwrap_or(0.0);
-            live.router.set_volume(*id, to);
+            live.router.set_raise(*id, raise.unwrap_or(0.0));
+            live.router.set_volume(*id, gain(self.state.level(program)));
             if let Some(app) = self
                 .state
                 .apps
@@ -610,30 +734,23 @@ impl Worker {
 
     /// Looks whether everything that is sent may still be, and is there.
     fn check(&mut self) {
-        let Some(live) = &mut self.live else {
-            if self.watched && !self.state.on {
-                self.look_at_devices();
-            }
-            return;
-        };
-        let mut news = None;
-        while let Ok(told) = live.mixer.news.try_recv() {
-            if let News::Mix(mix) = told {
-                news = Some(mix);
-            }
+        let news = self.live.as_ref().and_then(|live| {
+            let mixes = live.mixer.news.try_iter().filter_map(|told| match told {
+                News::Mix(mix) => Some(mix),
+                News::Failed(_) => None,
+            });
+            mixes.last()
+        });
+        if news.is_some() || (self.watched && (self.live.is_some() || !self.state.on)) {
+            self.look_at_devices();
         }
-        let mut must_stop = live
-            .router
-            .is_lost()
-            .then_some("The virtual microphone went away, so nothing is sent any more");
+        let Some(live) = &mut self.live else { return };
+        if let Some(why) = must_stop(live, self.state.ready, news.as_ref()) {
+            self.stop();
+            unexpected(Kind::Sound, || format!("sending ended: {why}"));
+            return self.complain(why);
+        }
         if let Some(mix) = news {
-            if self
-                .cable
-                .as_ref()
-                .is_some_and(|cable| mix.in_use.contains(&cable.input.id))
-            {
-                must_stop = Some(LOOPED);
-            }
             live.here = mix
                 .lines
                 .into_iter()
@@ -643,31 +760,13 @@ impl Worker {
                 })
                 .collect();
         }
-        if let Some(why) = must_stop {
-            self.stop();
-            return self.complain(why);
-        }
         if !live.apps.is_empty() {
-            let all = open::processes();
-            let gone: Vec<(String, bool)> = live
-                .apps
-                .iter()
-                .filter_map(|(program, process, _)| {
-                    let there = all
-                        .iter()
-                        .any(|one| one.id == *process && one.program == *program);
-                    let chat = open::family(&all, *process).into_iter().any(is_chat);
-                    (!there || chat).then(|| (program.clone(), there))
-                })
-                .collect();
-            for (program, there) in gone {
+            let all = self.pc.processes();
+            for (program, why) in no_longer(&mut live.apps, &all, |id| live.router.remove(id)) {
                 self.unsend(&program);
+                note(Kind::Sound, || format!("{program} {why}, no longer sent"));
                 let name = crate::profiles::program_title(&program);
-                self.complain(if there {
-                    format!("{name} started a voice chat, so it is no longer sent")
-                } else {
-                    format!("{name} closed, so it is no longer sent")
-                });
+                self.complain(format!("{name} {why}, so it is no longer sent"));
             }
         }
         self.set_volumes();
@@ -679,13 +778,12 @@ impl Worker {
         if lost {
             self.close_voice();
             self.state.voice_gone = true;
+            note(Kind::Sound, || "the microphone in use went away".to_owned());
             self.complain("Your microphone went away. It is used again once it is back");
         }
-        if self.state.voice_gone && !lost {
+        // It may be listed all the while, so only whether it is open counts.
+        if !lost {
             let _ = self.open_voice();
-        }
-        if self.watched {
-            self.look_at_devices();
         }
     }
 
@@ -698,14 +796,76 @@ impl Worker {
         };
         self.state.voice_peak = live.voice.map_or(0.0, |id| live.router.peak(Some(id)));
         for app in &mut self.state.apps {
-            let id = live
+            let own = live
                 .apps
                 .iter()
-                .find(|(program, ..)| *program == app.program)
-                .map(|(_, _, id)| *id);
-            app.peak = id.map_or(0.0, |id| live.router.peak(Some(id)));
+                .filter(|(program, ..)| *program == app.program);
+            app.peak = own.fold(0.0, |peak, (_, _, id)| {
+                peak.max(live.router.peak(Some(*id)))
+            });
         }
     }
+}
+
+/// Why nothing may be sent any more, if so.
+fn must_stop(live: &Live, ready: Ready, news: Option<&Mix>) -> Option<&'static str> {
+    if news.is_some_and(|mix| mix.in_use.contains(&live.cable)) {
+        return Some(LOOPED);
+    }
+    if live.router.is_lost() || ready == Ready::Missing {
+        return Some("The virtual microphone went away, so nothing is sent any more");
+    }
+    (live.matched && ready != Ready::Yes).then_some(
+        "The virtual microphone is not set up any more as it should be, so nothing is sent",
+    )
+}
+
+/// Takes the processes that ended out of `apps`, with `remove` told of their
+/// sources, and returns the apps that are to be sent no longer, with why:
+/// those of which nothing is left and those that may not be sent any more.
+fn no_longer(
+    apps: &mut Vec<(String, u32, u32)>,
+    all: &[Process],
+    mut remove: impl FnMut(u32),
+) -> Vec<(String, &'static str)> {
+    let mut found: Vec<(String, &'static str)> = Vec::new();
+    let mut ended = Vec::new();
+    apps.retain(|(program, process, id)| {
+        let name = program.to_lowercase();
+        let there = all
+            .iter()
+            .any(|one| one.id == *process && one.program == name);
+        if !there {
+            remove(*id);
+            ended.push(program.clone());
+        } else if let Some(why) = objection(all, *process, std::process::id())
+            && !found.iter().any(|(known, _)| known == program)
+        {
+            found.push((program.clone(), why));
+        }
+        there
+    });
+    for program in ended {
+        let left = apps.iter().any(|(known, ..)| *known == program);
+        if !left && !found.iter().any(|(known, _)| *known == program) {
+            found.push((program, "closed"));
+        }
+    }
+    found
+}
+
+/// Has an app that is turned up here raised less from that moment on. Until
+/// its volume is read again, others would hear it that much too loud.
+fn turned_up(raises: &Raises) -> OnVolume {
+    let raises = raises.clone();
+    Arc::new(move |program, level| {
+        // One that is silent may have other sound that is not.
+        let Some(most) = make_up(level) else { return };
+        if let Ok(raises) = raises.lock() {
+            let own = raises.iter().filter(|(known, _)| known == program);
+            own.for_each(|(_, raise)| raise.limit(most));
+        }
+    })
 }
 
 const LOOPED: &str =
@@ -751,10 +911,212 @@ impl Drop for Shortcut {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use super::*;
+
+    /// A PC with a virtual microphone and a real one that never opens.
+    #[derive(Default)]
+    struct Fake {
+        /// The format of the virtual microphone, unless it is as it should be.
+        rate: Option<u32>,
+        /// How often the real microphone was asked for.
+        asked: Arc<AtomicU32>,
+        running: Vec<Process>,
+        sounding: Vec<u32>,
+        /// The processes whose sound was asked for.
+        taken: Arc<Mutex<Vec<u32>>>,
+    }
+
+    fn end(id: &str, name: &str, rate: u32) -> End {
+        End {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            rate,
+            channels: 2,
+            bits: 32,
+        }
+    }
+
+    impl Pc for Fake {
+        fn ends(&self) -> windows::core::Result<(Vec<End>, Vec<End>)> {
+            let steam = "Steam Streaming Microphone";
+            let rate = self.rate.unwrap_or(48_000);
+            Ok((
+                vec![
+                    end("other", "CABLE Input (VB-Audio Virtual Cable)", 48_000),
+                    end("cable", &format!("Speakers ({steam})"), 48_000),
+                ],
+                vec![
+                    end("other", "CABLE Output (VB-Audio Virtual Cable)", 48_000),
+                    end("virtual", &format!("Microphone ({steam})"), rate),
+                    end("real", "Microphone (Yeti Classic)", 48_000),
+                ],
+            ))
+        }
+        fn default_microphone(&self) -> Option<String> {
+            Some("real".to_owned())
+        }
+        fn microphone(&self, _: &str) -> windows::core::Result<Input> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            Err(windows::Win32::Foundation::E_FAIL.into())
+        }
+        fn processes(&self) -> Vec<Process> {
+            self.running.clone()
+        }
+        fn sounding(&self, _: &str) -> Result<Vec<u32>, String> {
+            Ok(self.sounding.clone())
+        }
+        fn sound_of(&self, process: u32) -> windows::core::Result<Input> {
+            self.taken.lock().unwrap().push(process);
+            Err(windows::Win32::Foundation::E_FAIL.into())
+        }
+    }
+
+    fn process(id: u32, parent: u32, program: &str) -> Process {
+        Process {
+            id,
+            parent,
+            program: program.to_owned(),
+        }
+    }
+
+    /// Sending into the virtual microphone of a [`Fake`], with no device
+    /// behind it.
+    fn live() -> Live {
+        let router = Router::silent();
+        Live {
+            mute: router.mute_all(),
+            router,
+            cable: "cable".to_owned(),
+            matched: true,
+            raises: Raises::default(),
+            mixer: Mixer::silent(),
+            here: Vec::new(),
+            voice: None,
+            apps: Vec::new(),
+            _shortcut: None,
+        }
+    }
+
+    fn sending(pc: Fake) -> Worker {
+        let mut worker = worker();
+        worker.pc = Box::new(pc);
+        worker.pretend = false;
+        worker.watched = true;
+        worker.look_at_devices();
+        worker.begin(live());
+        worker
+    }
+
+    #[test]
+    fn sending_goes_on_without_a_microphone_and_asks_for_it_again() {
+        let pc = Fake::default();
+        let asked = pc.asked.clone();
+        let mut worker = sending(pc);
+        assert!(worker.state.on && worker.state.voice_gone);
+        assert_eq!(worker.state.voice.as_deref(), Some("real"));
+        assert!(worker.state.trouble.1.contains("could not be opened"));
+        // It is listed all the while, and the page is on screen.
+        for times in 2..5 {
+            worker.check();
+            assert_eq!(asked.load(Ordering::Relaxed), times);
+            assert!(worker.state.on && worker.state.voice_gone);
+        }
+        worker.carry_out(Order::Voice(None));
+        worker.check();
+        assert_eq!(asked.load(Ordering::Relaxed), 4);
+        assert!(!worker.state.voice_gone);
+    }
+
+    #[test]
+    fn a_virtual_microphone_that_is_set_differently_ends_the_sending() {
+        let mut worker = sending(Fake::default());
+        worker.check();
+        assert!(worker.state.on);
+        assert_eq!(worker.cable.as_ref().unwrap().input.id, "cable");
+        worker.pc = Box::new(Fake {
+            rate: Some(44_100),
+            ..Fake::default()
+        });
+        worker.check();
+        assert!(!worker.state.on && worker.live.is_none());
+        assert!(worker.state.trouble.1.contains("not set up"));
+    }
+
+    #[test]
+    fn what_others_hear_is_never_played_back_into_it() {
+        let live = live();
+        let mix = |id: &str| Mix {
+            in_use: std::array::from_fn(|_| id.to_owned()),
+            ..Mix::default()
+        };
+        let why = |id| must_stop(&live, Ready::Yes, Some(&mix(id)));
+        assert_eq!(why("speakers"), None);
+        assert_eq!(why("cable"), Some(LOOPED));
+    }
+
+    #[test]
+    fn the_app_that_has_sound_open_is_the_one_that_is_taken() {
+        let pc = Fake {
+            running: vec![process(1, 0, "javaw.exe"), process(2, 0, "javaw.exe")],
+            sounding: vec![2],
+            ..Fake::default()
+        };
+        let taken = pc.taken.clone();
+        let mut worker = sending(pc);
+        worker.carry_out(Order::Send("javaw.exe".to_owned()));
+        assert_eq!(*taken.lock().unwrap(), [2]);
+        // It could not be had, so it does not show as sent.
+        assert!(worker.state.apps.is_empty());
+        assert!(worker.state.trouble.1.contains("could not be had"));
+    }
+
+    #[test]
+    fn nothing_that_may_not_be_sent_is_even_opened() {
+        let running = vec![
+            process(1, 0, "ms-teams.exe"),
+            process(2, 1, "webview.exe"),
+            process(3, 0, "terminal.exe"),
+            process(std::process::id(), 3, "tests.exe"),
+        ];
+        for (id, program, why) in [
+            (2, "webview.exe", "voice chat"),
+            (3, "terminal.exe", "Tiddy"),
+        ] {
+            let pc = Fake {
+                running: running.clone(),
+                sounding: vec![id],
+                ..Fake::default()
+            };
+            let taken = pc.taken.clone();
+            let mut worker = sending(pc);
+            worker.carry_out(Order::Send(program.to_owned()));
+            assert!(taken.lock().unwrap().is_empty());
+            assert!(worker.state.apps.is_empty());
+            assert!(worker.state.trouble.1.contains(why), "{program}");
+        }
+    }
+
+    #[test]
+    fn an_app_is_sent_until_the_last_of_its_name_closes_or_one_starts_a_chat() {
+        let app = |process, id| ("app.exe".to_owned(), process, id);
+        let mut apps = vec![app(1, 10), app(2, 20)];
+        let mut all = vec![process(2, 0, "app.exe")];
+        let mut removed = Vec::new();
+        assert_eq!(no_longer(&mut apps, &all, |id| removed.push(id)), []);
+        assert_eq!((&removed[..], &apps[..]), (&[10][..], &[app(2, 20)][..]));
+        all.push(process(3, 2, "discord.exe"));
+        let gone = no_longer(&mut apps, &all, |_| {});
+        assert_eq!(gone, [("app.exe".to_owned(), "started a voice chat")]);
+        let gone = no_longer(&mut apps, &[], |_| {});
+        assert_eq!(gone, [("app.exe".to_owned(), "closed")]);
+        assert!(apps.is_empty());
+    }
 
     fn worker() -> Worker {
         Worker {
+            pc: Box::new(Fake::default()),
             shown: Arc::default(),
             state: State::default(),
             wake: Box::new(|| {}),
