@@ -860,7 +860,8 @@ mod tests {
     }
 
     /// Reads the shell's processes' tokens, as the elevated route does.
-    /// Skipped where no shell runs, as on a build server.
+    /// Skipped where no shell runs. On a build server the shell itself can
+    /// run as administrator; its token must then be refused.
     #[test]
     fn the_shells_tokens_can_be_copied_and_judged() {
         let own = own_token().unwrap();
@@ -868,7 +869,12 @@ mod tests {
             let token = primary_token_of(id).unwrap();
             let facts = facts(token.0, own.0).unwrap();
             assert!(facts.same_user, "{id}: {facts:?}");
-            assert_eq!(judge(&facts), Ok(()), "{id}: {facts:?}");
+            let wanted = if facts.elevated {
+                Err(Refusal::Elevated)
+            } else {
+                Ok(())
+            };
+            assert_eq!(judge(&facts), wanted, "{id}: {facts:?}");
         }
     }
 
@@ -914,6 +920,18 @@ mod tests {
     #[test]
     fn a_program_starts_with_the_shells_token_only_when_elevated() {
         if shell_processes().is_empty() {
+            return;
+        }
+        // A shell that runs as administrator, as on a build server, is
+        // refused, so nothing is started with its token.
+        let own = own_token().unwrap();
+        let elevated = |id: u32| {
+            let token = primary_token_of(id).unwrap();
+            facts(token.0, own.0).unwrap().elevated
+        };
+        if shell_processes().into_iter().all(elevated) {
+            let refused = checked_shell_token().err().unwrap();
+            assert!(refused.contains("administrator rights"), "{refused}");
             return;
         }
         let token = checked_shell_token().unwrap();
