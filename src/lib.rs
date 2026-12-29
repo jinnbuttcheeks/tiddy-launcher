@@ -27,6 +27,7 @@ pub mod pill;
 pub mod power;
 pub mod profiles;
 pub mod quiet;
+pub mod router;
 pub mod rtss;
 pub mod settings;
 pub mod setup;
