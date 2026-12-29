@@ -198,6 +198,14 @@ mod tests {
         assert_eq!(program_of(&dir.path().join("gone").join(PROGRAM)), None);
     }
 
+    #[test]
+    #[ignore = "needs Spotifast installed and running, and brings its window forward"]
+    fn the_real_spotifast_is_found_and_answers() {
+        let apps = crate::apps::scan(&crate::apps::start_menu_dirs());
+        let app = apps.iter().find(|app| is_it(app)).expect("Spotifast in the Start menu");
+        assert_eq!(ask(&app.shortcut, &Order::Show).unwrap(), "Opened Spotifast");
+    }
+
     /// Needs a shell with ordinary rights around it, as `run` does.
     #[test]
     fn the_exit_code_comes_back() {
