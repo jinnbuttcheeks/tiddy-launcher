@@ -7,6 +7,9 @@ pub type Frame = [f32; 2];
 
 /// How many frames a source should have waiting when the mix asks for more.
 const TARGET: f32 = 1_200.0;
+/// How long nothing new may come, in frames that were asked for, before the
+/// little that waits in a source at rest counts as over: 50 ms.
+const STALE: usize = 2_400;
 /// The most a source is sped up or slowed down to follow the output's
 /// clock. Clocks differ by far less, and this is too little to be heard.
 const MOST_STRETCH: f64 = 0.004;
@@ -24,6 +27,10 @@ pub struct Ring {
     /// How many have been waiting lately.
     usual: f32,
     running: bool,
+    /// How much was asked for since something last came, while at rest, and
+    /// how much had come by then.
+    idle: usize,
+    seen: u64,
     /// How often it ran dry while running, and how often old sound was
     /// thrown away.
     pub dry: u32,
@@ -39,6 +46,8 @@ impl Ring {
             part: 0.0,
             usual: TARGET,
             running: false,
+            idle: 0,
+            seen: 0,
             dry: 0,
             skipped: 0,
         }
@@ -77,11 +86,28 @@ impl Ring {
         1.0 + (off * 0.01).clamp(-MOST_STRETCH, MOST_STRETCH)
     }
 
+    /// Lets go of a sound too short to be begun with once its source has
+    /// fallen silent. It would otherwise be heard in front of the next one,
+    /// however much later that comes.
+    fn forget_old(&mut self, asked: usize) {
+        if self.written != self.seen {
+            self.seen = self.written;
+            self.idle = 0;
+        }
+        self.idle += asked;
+        if self.idle >= STALE {
+            self.idle = 0;
+            self.read = self.written;
+            self.part = 0.0;
+        }
+    }
+
     /// Calls `put` with the next `count` frames, or with silence for those
     /// that are not there.
     pub fn read(&mut self, count: usize, mut put: impl FnMut(usize, Frame)) {
         if !self.running {
             if self.waiting() < TARGET as usize {
+                self.forget_old(count);
                 return (0..count).for_each(|index| put(index, [0.0; 2]));
             }
             self.running = true;
@@ -231,6 +257,28 @@ mod tests {
         (0..400).for_each(|_| ring.push([0.5; 2]));
         ring.read(100, |_, frame| last = frame);
         assert_eq!(last, [0.5; 2]);
+    }
+
+    #[test]
+    fn a_short_sound_is_not_kept_for_the_next_one() {
+        let mut ring = Ring::new();
+        (0..600).for_each(|_| ring.push([0.5; 2]));
+        (0..10).for_each(|_| ring.read(480, |_, frame| assert_eq!(frame, [0.0; 2])));
+        (0..1_200).for_each(|_| ring.push([0.25; 2]));
+        let mut first = None;
+        ring.read(480, |_, frame| first = first.or(Some(frame)));
+        assert_eq!(first, Some([0.25; 2]));
+    }
+
+    #[test]
+    fn a_sound_that_comes_slowly_is_waited_for() {
+        let mut ring = Ring::new();
+        let mut heard = false;
+        for _ in 0..10 {
+            (0..240).for_each(|_| ring.push([0.5; 2]));
+            ring.read(240, |_, frame| heard |= frame == [0.5; 2]);
+        }
+        assert!(heard);
     }
 
     #[test]

@@ -149,44 +149,84 @@ pub fn set_microphone(to: Level) -> Result<(), String> {
 /// Every program that has sound open, by name, with its volume. One that
 /// has it open more than once counts once, as loud as its loudest.
 pub fn programs() -> Result<Vec<(String, Level)>, String> {
+    let mut answers = Vec::new();
+    each_program(|program, _, volume| {
+        answers.push((program.to_owned(), read_app(volume)));
+        Ok(())
+    })?;
+    Ok(loudest(answers))
+}
+
+/// Each program once, as loud as its loudest sound, by name. Sound that
+/// ended while it was looked at gives no answer, and hides no other.
+fn loudest(answers: Vec<(String, windows::core::Result<Level>)>) -> Vec<(String, Level)> {
     let mut found: Vec<(String, Level)> = Vec::new();
-    each_program(|program, volume| {
-        let level = read_app(volume)?;
-        match found.iter_mut().find(|(name, _)| name == program) {
+    for (program, level) in answers {
+        let Ok(level) = level else { continue };
+        match found.iter_mut().find(|(name, _)| *name == program) {
             Some((_, known)) => {
                 known.percent = known.percent.max(level.percent);
                 known.muted &= level.muted;
             }
-            None => found.push((program.to_owned(), level)),
+            None => found.push((program, level)),
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+/// The processes of `program` that have sound open.
+pub fn processes_of(program: &str) -> Result<Vec<u32>, String> {
+    let mut found = Vec::new();
+    each_program(|name, process, _| {
+        if name == program && !found.contains(&process) {
+            found.push(process);
         }
         Ok(())
     })?;
-    found.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(found)
 }
 
 /// Sets the volume of `program` wherever it has sound open.
 pub fn set_program(program: &str, to: Level) -> Result<(), String> {
-    let mut any = false;
-    each_program(|name, volume| {
+    let mut answers = Vec::new();
+    each_program(|name, _, volume| {
         if name == program {
-            any = true;
-            let now = read_app(volume)?;
-            // SAFETY: calls on a live interface with plain values and no
-            // event context.
-            unsafe {
-                if now.percent != to.percent {
-                    volume.SetMasterVolume(f32::from(to.percent.min(100)) / 100.0, std::ptr::null())?;
-                }
-                if now.muted != to.muted {
-                    volume.SetMute(to.muted, std::ptr::null())?;
-                }
-            }
+            answers.push(put_app(volume, to));
         }
         Ok(())
     })
-    .map_err(|error| format!("The app's volume could not be changed: {error}"))?;
-    if any { Ok(()) } else { Err("That app has no sound open any more".to_owned()) }
+    .and_then(|()| settled(answers))
+    .map_err(|error| format!("The app's volume could not be changed: {error}"))?
+    .then_some(())
+    .ok_or_else(|| "That app has no sound open any more".to_owned())
+}
+
+/// Whether there was anything to change. It failed only if nothing took the
+/// change: sound that ended meanwhile must not speak for the rest.
+fn settled(answers: Vec<windows::core::Result<()>>) -> Result<bool, String> {
+    if answers.iter().any(Result::is_ok) {
+        return Ok(true);
+    }
+    match answers.into_iter().find_map(Result::err) {
+        Some(error) => Err(error.message()),
+        None => Ok(false),
+    }
+}
+
+fn put_app(volume: &ISimpleAudioVolume, to: Level) -> windows::core::Result<()> {
+    let now = read_app(volume)?;
+    // SAFETY: calls on a live interface with plain values and no event
+    // context.
+    unsafe {
+        if now.percent != to.percent {
+            volume.SetMasterVolume(f32::from(to.percent.min(100)) / 100.0, std::ptr::null())?;
+        }
+        if now.muted != to.muted {
+            volume.SetMute(to.muted, std::ptr::null())?;
+        }
+    }
+    Ok(())
 }
 
 fn read_app(volume: &ISimpleAudioVolume) -> windows::core::Result<Level> {
@@ -200,31 +240,36 @@ fn read_app(volume: &ISimpleAudioVolume) -> windows::core::Result<Level> {
 }
 
 /// Calls `work` for every sound a program has open, with the program's file
-/// name. Windows' own sounds and Tiddy itself are passed over.
+/// name and its process. Windows' own sounds and Tiddy itself are passed
+/// over.
 fn each_program(
-    mut work: impl FnMut(&str, &ISimpleAudioVolume) -> windows::core::Result<()>,
+    mut work: impl FnMut(&str, u32, &ISimpleAudioVolume) -> windows::core::Result<()>,
 ) -> Result<(), String> {
-    each_session(|_, _, control, volume| {
-        // SAFETY: calls on a live interface that only return values.
-        let (system, state, process) = unsafe {
-            (
-                control.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK,
-                control.GetState(),
-                control.GetProcessId(),
-            )
-        };
-        let (false, Ok(state), Ok(process)) = (system, state, process) else {
-            return Ok(());
-        };
-        if state == AudioSessionStateExpired || process == std::process::id() {
-            return Ok(());
-        }
-        let program = crate::peek::window::file_name(&crate::peek::window::program_of(process));
-        if program.is_empty() || program == "tiddy.exe" {
-            return Ok(());
-        }
-        work(&program, volume)
+    each_session(|_, _, control, volume| match program_with(control) {
+        Some((program, process)) => work(&program, process, volume),
+        None => Ok(()),
     })
+}
+
+/// The program that has this sound open, by its file name, and its process.
+/// `None` for Windows' own sounds, for Tiddy itself, and once it ended.
+pub(crate) fn program_with(control: &IAudioSessionControl2) -> Option<(String, u32)> {
+    // SAFETY: calls on a live interface that only return values.
+    let (system, state, process) = unsafe {
+        (
+            control.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK,
+            control.GetState(),
+            control.GetProcessId(),
+        )
+    };
+    let (false, Ok(state), Ok(process)) = (system, state, process) else {
+        return None;
+    };
+    if state == AudioSessionStateExpired || process == std::process::id() {
+        return None;
+    }
+    let program = crate::peek::window::file_name(&crate::peek::window::program_of(process));
+    (!program.is_empty() && program != "tiddy.exe").then_some((program, process))
 }
 
 /// The uses Windows keeps a default output for, in the order the rest of
@@ -466,6 +511,27 @@ mod tests {
         assert_eq!(at(5, false).after(Change::By(-10)), at(0, false));
         assert_eq!(at(50, false).after(Change::Mute), at(50, true));
         assert_eq!(at(50, true).after(Change::Mute), at(50, false));
+    }
+
+    #[test]
+    fn sound_that_gives_no_answer_does_not_hide_the_rest() {
+        let gone = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+        let at = |percent, muted| Level { percent, muted };
+        let one = |name: &str, level| (name.to_owned(), level);
+        let answers = vec![
+            one("music.exe", Ok(at(20, true))),
+            one("game.exe", Err(gone())),
+            one("music.exe", Err(gone())),
+            one("music.exe", Ok(at(50, false))),
+            one("chat.exe", Ok(at(70, false))),
+        ];
+        assert_eq!(
+            loudest(answers),
+            [("chat.exe".to_owned(), at(70, false)), ("music.exe".to_owned(), at(50, false))]
+        );
+        assert_eq!(settled(vec![Err(gone()), Ok(())]), Ok(true));
+        assert!(settled(vec![Err(gone())]).is_err());
+        assert_eq!(settled(Vec::new()), Ok(false));
     }
 
     /// Reads this PC's outputs and apps; changes nothing.

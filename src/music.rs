@@ -17,6 +17,8 @@ use windows::Media::Control::{
 use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
+use crate::diagnostics::{Kind, note, unexpected};
+
 /// How long to wait after a change before reading: a player that moves on
 /// to another song says so in several steps.
 const GATHER: Duration = Duration::from_millis(40);
@@ -191,6 +193,9 @@ fn listen(orders: &Receiver<Order>, bell: &Sender<Order>, say: impl Fn(News)) {
             })
         })
     }) else {
+        unexpected(Kind::Sound, || {
+            "Windows did not say what plays music".to_owned()
+        });
         return;
     };
     let tell = bell.clone();
@@ -212,6 +217,9 @@ fn listen(orders: &Receiver<Order>, bell: &Sender<Order>, say: impl Fn(News)) {
             if let (Order::Press(press), Some(ear)) = (order, &ear)
                 && !carry_out(&ear.session, *press)
             {
+                note(Kind::Sound, || {
+                    format!("the music player refused {press:?}")
+                });
                 say(News::Refused);
             }
         }

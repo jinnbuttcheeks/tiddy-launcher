@@ -37,7 +37,8 @@ const KNOWN: [&str; 2] = ["VB-Audio Virtual Cable", "Steam Streaming Microphone"
 fn device(name: &str) -> &str {
     let inner = name
         .strip_suffix(')')
-        .and_then(|name| name.split_once('('))
+        // What comes before may have brackets of its own.
+        .and_then(|name| name.rsplit_once('('))
         .map_or(name, |(_, inner)| inner);
     let rest = inner.trim_start_matches(|c: char| c.is_ascii_digit());
     if rest.len() < inner.len() {
@@ -116,6 +117,7 @@ mod tests {
     fn a_cables_own_microphone_is_told_from_a_real_one() {
         assert!(is_cable("CABLE Output (VB-Audio Virtual Cable)"));
         assert!(is_cable("Microphone (Steam Streaming Microphone)"));
+        assert!(is_cable("Mix (for others) (Steam Streaming Microphone)"));
         assert!(!is_cable("Microphone (Yeti Classic)"));
     }
 }

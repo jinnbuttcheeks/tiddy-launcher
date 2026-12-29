@@ -16,6 +16,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::w;
 
+use crate::diagnostics::{Kind, unexpected};
+
+use super::MOST_MAKE_UP;
 use super::dsp::{Frame, Glide, Limiter, Ring};
 use super::open::{self, Input, Output};
 
@@ -25,9 +28,6 @@ const AHEAD: u32 = 960;
 /// The longest to wait for the cable's word, in ms. Steam's leaves out
 /// about one in twelve.
 const LOOK: u32 = 5;
-/// Full volume may be asked for of an app that is at 1 percent in Windows.
-const LOUDEST: f32 = 100.0;
-
 /// A number shared between threads.
 #[derive(Default)]
 struct Shared(AtomicU32);
@@ -44,12 +44,40 @@ impl Shared {
 /// What can be changed about a source while it runs, and what it says.
 #[derive(Default)]
 struct Knobs {
+    /// How loud others are to hear it, from 0 to 1.
     volume: Shared,
+    /// What makes up for the volume it has here.
+    raise: Shared,
     muted: AtomicBool,
     /// The loudest it was since last asked, as it goes into the mix.
     peak: Shared,
     /// The device behind it is gone.
     gone: AtomicBool,
+}
+
+impl Knobs {
+    /// What its sound is multiplied by.
+    fn gain(&self) -> f32 {
+        if self.muted.load(Relaxed) {
+            0.0
+        } else {
+            self.volume.get() * self.raise.get()
+        }
+    }
+}
+
+/// Lowers what makes up for a source's volume here, from any thread and
+/// without waiting.
+#[derive(Clone)]
+pub struct Raise(Arc<Knobs>);
+
+impl Raise {
+    /// To no more than `most`. It never makes a source louder.
+    pub fn limit(&self, most: f32) {
+        // Numbers that are not negative sort as their bits do.
+        let most = most.clamp(0.0, MOST_MAKE_UP).to_bits();
+        self.0.raise.0.fetch_min(most, Relaxed);
+    }
 }
 
 #[derive(Default)]
@@ -152,7 +180,8 @@ impl Router {
         self.close_returned();
         self.next += 1;
         let knobs = Arc::new(Knobs::default());
-        knobs.volume.set(volume.clamp(0.0, LOUDEST));
+        knobs.volume.set(volume.clamp(0.0, 1.0));
+        knobs.raise.set(1.0);
         self.sources.push((self.next, knobs.clone()));
         let source = Source {
             id: self.next,
@@ -171,7 +200,9 @@ impl Router {
         self.close_returned();
     }
 
-    fn close_returned(&self) {
+    /// Closes the devices of the sources that were removed and that the
+    /// mixing thread has let go of since.
+    pub fn close_returned(&self) {
         self.back.try_iter().for_each(drop);
     }
 
@@ -184,8 +215,20 @@ impl Router {
 
     pub fn set_volume(&self, id: u32, volume: f32) {
         if let Some(knobs) = self.knobs(id) {
-            knobs.volume.set(volume.clamp(0.0, LOUDEST));
+            knobs.volume.set(volume.clamp(0.0, 1.0));
         }
+    }
+
+    /// Makes up for the volume a source has here.
+    pub fn set_raise(&self, id: u32, raise: f32) {
+        if let Some(knobs) = self.knobs(id) {
+            knobs.raise.set(raise.clamp(0.0, MOST_MAKE_UP));
+        }
+    }
+
+    pub fn raise(&self, id: u32) -> Option<Raise> {
+        let known = self.sources.iter().find(|(known, _)| *known == id);
+        known.map(|(_, knobs)| Raise(knobs.clone()))
     }
 
     pub fn mute(&self, id: u32, muted: bool) {
@@ -231,6 +274,21 @@ impl Router {
     }
 }
 
+#[cfg(test)]
+impl Router {
+    /// One without a device or a thread: what it is told goes nowhere.
+    pub fn silent() -> Self {
+        Self {
+            orders: sync_channel(1).0,
+            back: channel().1,
+            thread: None,
+            common: Arc::default(),
+            sources: Vec::new(),
+            next: 0,
+        }
+    }
+}
+
 impl Drop for Router {
     fn drop(&mut self) {
         let _ = self.orders.send(Order::Stop);
@@ -249,7 +307,10 @@ fn run(output: Output, orders: &Receiver<Order>, back: &Sender<Box<Source>>, com
         // Windows' own way to have sound in time. It is not real-time
         // priority, and it ends with the thread.
         let class = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut index);
-        if mix(output, orders, back, common).is_err() {
+        if let Err(error) = mix(output, orders, back, common) {
+            unexpected(Kind::Sound, || {
+                format!("the mix for others ended: {:#010x}", error.code().0)
+            });
             common.lost.store(true, Relaxed);
         }
         if let Ok(class) = class {
@@ -355,11 +416,7 @@ fn fill(
         let Source {
             ring, glide, knobs, ..
         } = &mut **source;
-        let to = if knobs.muted.load(Relaxed) {
-            0.0
-        } else {
-            knobs.volume.get()
-        };
+        let to = knobs.gain();
         let (dry, skipped) = (ring.dry, ring.skipped);
         let mut peak = 0.0_f32;
         // A muted one is read all the same, so that it comes back at once
@@ -390,6 +447,24 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn what_makes_up_for_a_volume_is_lowered_at_once_and_bounded() {
+        let mut router = Router::silent();
+        let knobs = Arc::new(Knobs::default());
+        router.sources.push((1, knobs.clone()));
+        router.set_volume(1, 0.5);
+        router.set_raise(1, 1_000.0);
+        assert_eq!(knobs.gain(), 0.5 * MOST_MAKE_UP);
+        let raise = router.raise(1).unwrap();
+        raise.limit(1.0);
+        assert_eq!(knobs.gain(), 0.5);
+        raise.limit(4.0);
+        assert_eq!(knobs.gain(), 0.5);
+        router.mute(1, true);
+        assert_eq!(knobs.gain(), 0.0);
+        assert!(router.raise(2).is_none());
+    }
 
     fn setting(name: &str) -> Option<String> {
         std::env::var(name).ok().filter(|text| !text.is_empty())

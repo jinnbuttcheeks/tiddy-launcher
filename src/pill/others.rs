@@ -64,6 +64,8 @@ pub(super) struct Others {
     ends: Vec<(Row, Rect)>,
     /// The last trouble already told.
     told: u32,
+    /// Trouble nobody could see yet, because the panel was closed.
+    unsaid: Option<String>,
 }
 
 impl Default for Others {
@@ -80,6 +82,7 @@ impl Default for Others {
             tracks: Vec::new(),
             ends: Vec::new(),
             told: 0,
+            unsaid: None,
         }
     }
 }
@@ -94,6 +97,27 @@ impl Others {
     pub(super) fn pretend_ready(&self) {
         if let Some(service) = &self.service {
             service.pretend_ready();
+        }
+    }
+
+    /// Takes what the service has to say, and lets it go once it is of no
+    /// more use. Why it ended by itself is kept in `unsaid` before that.
+    fn take(&mut self, on_screen: bool) {
+        let Some(service) = &self.service else {
+            return;
+        };
+        self.state = service.state();
+        if self.watching != on_screen {
+            self.watching = on_screen;
+            service.watch(on_screen);
+        }
+        let (count, why) = &self.state.trouble;
+        if *count != self.told {
+            self.told = *count;
+            self.unsaid = Some(why.clone());
+        }
+        if !on_screen && !self.state.on {
+            self.service = None;
         }
     }
 
@@ -150,6 +174,8 @@ impl Others {
 /// every app that may be sent and has sound open, and those being sent.
 fn rows(state: &State, programs: &[&str]) -> Vec<Row> {
     match state.ready {
+        // What is on can always be turned off here.
+        _ if state.on => {}
         Ready::Looking | Ready::Missing => return Vec::new(),
         Ready::Unmatched => return vec![Row::Fix],
         Ready::Yes => {}
@@ -171,8 +197,11 @@ fn sign(state: &State) -> Option<(String, bool)> {
     if !state.on {
         return None;
     }
+    let level = state.voice_level;
+    let voice = state.voice.is_some() && !state.voice_gone && !level.muted && level.percent > 0;
     let text = match &state.apps[..] {
         _ if state.muted => "Others hear nothing".to_owned(),
+        [] if !voice => "Others hear nothing".to_owned(),
         [] => "Microphone on".to_owned(),
         [one] => format!("Sending {}", program_title(&one.program)),
         more => format!("Sending {} apps", more.len()),
@@ -233,16 +262,15 @@ impl PillApp {
             others.dragging = None;
             others.held = None;
         }
-        let Some(service) = &others.service else {
-            return;
-        };
-        others.state = service.state();
-        if others.watching != on_screen {
-            others.watching = on_screen;
-            service.watch(on_screen);
+        others.take(on_screen);
+        // Messages are part of the panel, so one waits until it is open.
+        if self.shell.wants_open()
+            && let Some(why) = self.others.unsaid.take()
+        {
+            self.complain(why, now);
         }
-        if !on_screen && !others.state.on {
-            others.service = None;
+        let others = &mut self.others;
+        if others.service.is_none() {
             return;
         }
         if let Some((_, _, until)) = others.held {
@@ -251,11 +279,6 @@ impl PillApp {
             } else if others.dragging.is_none() {
                 others.held = None;
             }
-        }
-        let (count, why) = others.state.trouble.clone();
-        if count != others.told {
-            others.told = count;
-            self.complain(why, now);
         }
         // What had the focus may be gone.
         let rows = self.others_rows();
@@ -820,6 +843,7 @@ mod tests {
         State {
             ready: Ready::Yes,
             on: true,
+            voice: Some("microphone".to_owned()),
             apps: apps
                 .iter()
                 .map(|program| Sent {
@@ -858,6 +882,50 @@ mod tests {
         assert_eq!(sign(&state), Some(("Others hear nothing".to_owned(), false)));
         let two = sending(&["spotifast.exe", "game.exe"]);
         assert_eq!(sign(&two), Some(("Sending 2 apps".to_owned(), true)));
+    }
+
+    #[test]
+    fn the_pill_does_not_say_that_a_silent_microphone_is_on() {
+        let nothing = Some(("Others hear nothing".to_owned(), false));
+        let silent = |change: fn(&mut State)| {
+            let mut state = sending(&[]);
+            change(&mut state);
+            sign(&state)
+        };
+        assert_eq!(silent(|state| state.voice = None), nothing);
+        assert_eq!(silent(|state| state.voice_gone = true), nothing);
+        assert_eq!(silent(|state| state.voice_level.muted = true), nothing);
+        assert_eq!(silent(|state| state.voice_level.percent = 0), nothing);
+    }
+
+    #[test]
+    fn what_is_on_can_be_turned_off_however_the_virtual_microphone_is() {
+        for ready in [Ready::Looking, Ready::Missing, Ready::Unmatched, Ready::Yes] {
+            let state = State {
+                ready,
+                ..sending(&["game.exe"])
+            };
+            assert!(rows(&state, &[]).contains(&Row::Whole), "{ready:?}");
+        }
+    }
+
+    #[test]
+    fn why_sending_ended_is_kept_while_the_panel_is_closed() {
+        let ended = State {
+            trouble: (1, "It went away".to_owned()),
+            ..State::default()
+        };
+        let mut others = Others {
+            service: Some(Service::silent(ended)),
+            ..Others::default()
+        };
+        others.take(false);
+        assert!(others.service.is_none());
+        assert_eq!(others.unsaid.as_deref(), Some("It went away"));
+        // It is told once.
+        others.unsaid = None;
+        others.take(false);
+        assert_eq!(others.unsaid, None);
     }
 
     #[test]
