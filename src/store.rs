@@ -107,6 +107,10 @@ fn note_unreadable(path: &Path, unreadable: bool) {
     }
 }
 
+fn is_unreadable(path: &Path) -> bool {
+    UNREADABLE.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|known| known == path)
+}
+
 /// What is in a file. A file that is there but cannot be read this moment
 /// (a backup or virus scanner has it open) is tried again.
 fn read(path: &Path) -> io::Result<Vec<u8>> {
@@ -141,10 +145,7 @@ fn is_in_the_way(error: &io::Error) -> bool {
 pub fn save<T: Serialize>(dir: &Path, file: &str, value: &T) -> io::Result<()> {
     static NUMBER: AtomicU32 = AtomicU32::new(0);
     let path = dir.join(file);
-    let unreadable = |files: &Mutex<Vec<PathBuf>>| {
-        files.lock().unwrap_or_else(PoisonError::into_inner).contains(&path)
-    };
-    if unreadable(&UNREADABLE) && path.exists() {
+    if is_unreadable(&path) && path.exists() {
         // `value` was made without knowing what is in the file.
         return Err(io::Error::other("what is in it could not be read"));
     }
@@ -165,6 +166,29 @@ pub fn save<T: Serialize>(dir: &Path, file: &str, value: &T) -> io::Result<()> {
         diagnostics::unexpected(Kind::Error, || format!("{file} could not be saved: {error}"));
     }
     written
+}
+
+/// Saves `value`, which is kept in memory from the start on, as `file`. If
+/// the file could not be read then, what is in it counts wherever `value` is
+/// still as a new one, so that neither the file nor a change made since is
+/// lost.
+pub fn save_kept<T: Serialize + DeserializeOwned + Default>(
+    dir: &Path,
+    file: &str,
+    value: &mut T,
+) -> io::Result<()> {
+    if is_unreadable(&dir.join(file)) {
+        let found: T = load(dir, file);
+        if !is_unreadable(&dir.join(file)) {
+            let json = |value: &T| serde_json::to_value(value).map_err(io::Error::other);
+            let (new, mut merged) = (json(&T::default())?, json(&found)?);
+            if let (Value::Object(merged), Value::Object(now)) = (&mut merged, json(value)?) {
+                merged.extend(now.into_iter().filter(|(key, now)| new.get(key) != Some(now)));
+            }
+            *value = T::deserialize(merged).map_err(io::Error::other)?;
+        }
+    }
+    save(dir, file, value)
 }
 
 /// Loads `file`, has `change` change it, and saves it if that says so. One
@@ -268,6 +292,23 @@ mod tests {
         crate::usage::set_pin(dir.path(), "b", true);
         assert_eq!(crate::usage::load(dir.path()).pins, ["a", "b"]);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "nothing is left behind");
+    }
+
+    #[test]
+    fn settings_that_could_not_be_read_at_first_are_kept_with_later_changes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mine = Settings { name: "x".into(), keep_tidy: true, ..Settings::default() };
+        save(dir.path(), "settings.json", &mine).unwrap();
+        let path = dir.path().join("settings.json");
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let mut kept: Settings = load(dir.path(), "settings.json");
+        kept.hover_open_ms = Some(777);
+        assert!(save_kept(dir.path(), "settings.json", &mut kept).is_err());
+        drop(held);
+        save_kept(dir.path(), "settings.json", &mut kept).unwrap();
+        assert_eq!(kept, Settings { hover_open_ms: Some(777), ..mine });
+        assert_eq!(load::<Settings>(dir.path(), "settings.json"), kept);
     }
 
     #[test]

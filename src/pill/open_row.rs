@@ -65,7 +65,7 @@ pub(super) struct OpenRow {
 
 /// How long after an app was closed the pointer, if it has not moved, is
 /// still taken to be on that app's button, in seconds.
-const SAME_PRESS: f64 = 1.5;
+const SAME_PRESS: f64 = 0.6;
 /// How far the pointer moves in that time without being moved, in points.
 const STILL: f32 = 6.0;
 
@@ -662,7 +662,7 @@ mod tests {
         assert!(is_stray(pressed, second, at + Vec2::new(1.0, 1.0), 10.4));
         // The pointer was moved, or it is a good while later.
         assert!(!is_stray(pressed, second, at + Vec2::new(48.0, 0.0), 10.4));
-        assert!(!is_stray(pressed, second, at, 12.0));
+        assert!(!is_stray(pressed, second, at, 10.8));
         // The same app again, and the first press of all.
         assert!(!is_stray(pressed, first, at, 10.4));
         assert!(!is_stray(None, second, at, 10.4));

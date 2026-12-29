@@ -16,10 +16,13 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, SetEvent,
-    SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW,
+    PROCESS_QUERY_LIMITED_INFORMATION, SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::core::{HRESULT, HSTRING, IUnknown, Interface, Ref, Result, implement, w};
+
+use crate::tasks::read::Handle;
 
 use super::cable::End;
 use super::dsp::RATE;
@@ -332,6 +335,16 @@ pub struct Process {
     pub parent: u32,
     /// Its file name, in lower case.
     pub program: String,
+    /// When it started, in Windows' units, or 0 if Windows does not say.
+    pub born: u64,
+}
+
+impl Process {
+    /// Whether it can have started `child`, whose parent has its number.
+    /// Windows uses the numbers of what ended again, so it may be younger.
+    fn may_have_started(&self, child: &Process) -> bool {
+        self.born == 0 || child.born == 0 || self.born <= child.born
+    }
 }
 
 /// Everything that is running.
@@ -354,10 +367,16 @@ pub fn processes() -> Vec<Process> {
                 .iter()
                 .position(|c| *c == 0)
                 .unwrap_or(entry.szExeFile.len());
+            let id = entry.th32ProcessID;
+            let open = Handle::open(id, PROCESS_QUERY_LIMITED_INFORMATION);
             found.push(Process {
-                id: entry.th32ProcessID,
+                id,
                 parent: entry.th32ParentProcessID,
                 program: String::from_utf16_lossy(&entry.szExeFile[..length]).to_lowercase(),
+                born: open
+                    .ok()
+                    .and_then(|open| open.times())
+                    .map_or(0, |(born, _)| born),
             });
             more = Process32NextW(all, &mut entry).is_ok();
         }
@@ -401,7 +420,9 @@ pub fn ancestors(all: &[Process], process: u32) -> Vec<&Process> {
     let find = |id: u32| all.iter().find(|one| one.id == id);
     let mut above: Vec<&Process> = Vec::new();
     let mut at = find(process);
-    while let Some(parent) = at.and_then(|one| find(one.parent)) {
+    while let Some(parent) =
+        at.and_then(|one| find(one.parent).filter(|parent| parent.may_have_started(one)))
+    {
         // Windows uses numbers again, which can close a ring.
         if parent.id == process || above.iter().any(|one| one.id == parent.id) {
             break;
@@ -415,17 +436,20 @@ pub fn ancestors(all: &[Process], process: u32) -> Vec<&Process> {
 /// `process` and everything it started, whose sound [`process`] would take
 /// along.
 pub fn family(all: &[Process], process: u32) -> Vec<&Process> {
-    let mut ids = vec![process];
+    let mut found: Vec<&Process> = all.iter().filter(|one| one.id == process).collect();
     let mut at = 0;
-    while let Some(parent) = ids.get(at).copied() {
+    while let Some(parent) = found.get(at).copied() {
         for one in all {
-            if one.parent == parent && !ids.contains(&one.id) {
-                ids.push(one.id);
+            if one.parent == parent.id
+                && parent.may_have_started(one)
+                && !found.iter().any(|known| known.id == one.id)
+            {
+                found.push(one);
             }
         }
         at += 1;
     }
-    all.iter().filter(|one| ids.contains(&one.id)).collect()
+    found
 }
 
 /// The microphone Windows gives to programs that do not choose one.
@@ -500,11 +524,35 @@ mod tests {
         assert_eq!(above, [2, 1, 9]);
     }
 
+    #[test]
+    fn a_number_that_is_used_again_makes_no_parent() {
+        let at = |born, id, parent, program: &str| Process {
+            born,
+            ..one(id, parent, program)
+        };
+        // What started the game is gone, and a voice chat has its number now.
+        let all = [at(50, 7, 1, "discord.exe"), at(20, 8, 7, "game.exe")];
+        assert!(ancestors(&all, 8).is_empty());
+        assert_eq!(family(&all, 7).len(), 1);
+        // Unless Windows says when, it may be the parent.
+        let all = [at(0, 7, 1, "discord.exe"), at(20, 8, 7, "game.exe")];
+        assert_eq!(ancestors(&all, 8).len(), 1);
+        assert_eq!(family(&all, 7).len(), 2);
+    }
+
+    #[test]
+    fn windows_says_when_this_program_started() {
+        let own = std::process::id();
+        let all = processes();
+        assert!(all.iter().any(|one| one.id == own && one.born > 0));
+    }
+
     fn one(id: u32, parent: u32, program: &str) -> Process {
         Process {
             id,
             parent,
             program: program.to_owned(),
+            born: 0,
         }
     }
 }

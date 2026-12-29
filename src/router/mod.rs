@@ -43,6 +43,20 @@ const SHELLS: [&str; 5] = [
     "steamwebhelper.exe",
 ];
 
+/// A voice chat starts one of these when a link in it is clicked, and plays
+/// nothing through it. Those it does play through have other names, such as
+/// `msedgewebview2.exe`.
+const BROWSERS: [&str; 8] = [
+    "brave.exe",
+    "chrome.exe",
+    "firefox.exe",
+    "msedge.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "waterfox.exe",
+    "zen.exe",
+];
+
 /// Whether the sound of `program`, a file name in lower case, may be sent.
 pub fn may_send(program: &str) -> bool {
     !program.is_empty() && program != TIDDY && !is_chat(program) && !SHELLS.contains(&program)
@@ -62,9 +76,13 @@ pub fn objection(all: &[Process], process: u32, own: u32) -> Option<&'static str
         return Some("started a voice chat");
     }
     // A voice chat may play its calls through a program it started.
-    if open::ancestors(all, process)
+    let browser = all
         .iter()
-        .any(|one| is_chat(&one.program))
+        .any(|one| one.id == process && BROWSERS.contains(&one.program.as_str()));
+    if !browser
+        && open::ancestors(all, process)
+            .iter()
+            .any(|one| is_chat(&one.program))
     {
         return Some("was started by a voice chat");
     }
@@ -155,6 +173,7 @@ mod tests {
                 id: *id,
                 parent: *parent,
                 program: (*program).to_owned(),
+                born: 0,
             })
             .collect()
     }
@@ -192,6 +211,18 @@ mod tests {
         assert!(from(&[6, 4]).is_err());
         assert_eq!(from(&[6]), Ok(vec![6]));
         assert!(sources(&all, "explorer.exe", &[1], OWN).is_err());
+    }
+
+    #[test]
+    fn a_browser_that_a_link_in_a_voice_chat_opened_may_be_sent() {
+        let all = running(&[
+            (1, 0, "discord.exe"),
+            (2, 1, "brave.exe"),
+            (3, 2, "brave.exe"),
+            (4, 1, "helper.exe"),
+        ]);
+        assert_eq!(sources(&all, "brave.exe", &[3], OWN), Ok(vec![2]));
+        assert!(sources(&all, "helper.exe", &[4], OWN).is_err());
     }
 
     #[test]

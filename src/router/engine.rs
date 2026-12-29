@@ -226,6 +226,19 @@ impl Router {
         }
     }
 
+    /// A source without a device behind it.
+    #[cfg(test)]
+    pub fn pretend(&mut self) -> u32 {
+        self.next += 1;
+        self.sources.push((self.next, Default::default()));
+        self.next
+    }
+
+    #[cfg(test)]
+    pub fn raised(&self, id: u32) -> f32 {
+        self.knobs(id).map_or(0.0, |knobs| knobs.raise.get())
+    }
+
     pub fn raise(&self, id: u32) -> Option<Raise> {
         let known = self.sources.iter().find(|(known, _)| *known == id);
         known.map(|(_, knobs)| Raise(knobs.clone()))

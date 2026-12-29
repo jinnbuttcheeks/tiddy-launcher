@@ -2433,8 +2433,10 @@ impl PillApp {
         self.say("Tidying the desktop", now);
     }
 
-    fn save_settings(&self) {
-        let _ = store::save(&self.data_dir, "settings.json", &self.settings);
+    fn save_settings(&mut self) {
+        if store::save_kept(&self.data_dir, "settings.json", &mut self.settings).is_err() {
+            self.say("Your settings could not be saved. Another program may have the file open", self.time);
+        }
     }
 
     /// Carries out a row of the Desktop tab.

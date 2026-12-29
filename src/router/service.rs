@@ -6,7 +6,7 @@
 //! Which apps are sent is never saved, and is forgotten when sending ends.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Media::Audio::{eCapture, eRender};
@@ -312,7 +312,19 @@ impl Pc for ThisPc {
 }
 
 /// The apps sent, for the call from Windows that tells of a new volume.
-type Raises = Arc<Mutex<Vec<(String, Raise)>>>;
+type Raises = Arc<Mutex<Vec<Told>>>;
+
+/// One of them.
+struct Told {
+    program: String,
+    raise: Raise,
+    /// The most that call said it may be raised, and when.
+    most: Option<(f32, Instant)>,
+}
+
+/// How long that counts for more than the volumes as last read, which are
+/// read again a moment after it.
+const TOLD: Duration = Duration::from_secs(1);
 
 /// What is open while something is sent.
 struct Live {
@@ -331,6 +343,8 @@ struct Live {
     /// What every app sent is taken from: its name, a process and the source.
     /// Several apps of one name have one each.
     apps: Vec<(String, u32, u32)>,
+    /// Whether the cable was not among the devices when last looked.
+    missing: bool,
     _shortcut: Option<Shortcut>,
 }
 
@@ -599,6 +613,7 @@ impl Worker {
             here: sound::programs().unwrap_or_default(),
             voice: None,
             apps: Vec::new(),
+            missing: false,
             _shortcut: shortcut,
         });
         Ok(())
@@ -710,16 +725,23 @@ impl Worker {
     /// Gives every app sent its volume, making up for the one it has here.
     fn set_volumes(&mut self) {
         let Some(live) = &self.live else { return };
-        if let Ok(mut raises) = live.raises.lock() {
-            let sent = live.apps.iter();
-            let sent =
-                sent.filter_map(|(name, _, id)| Some((name.clone(), live.router.raise(*id)?)));
-            *raises = sent.collect();
-        }
+        // Held to the end, so that Windows' call comes before or after it all.
+        let mut raises = live.raises.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = std::mem::take(&mut *raises);
         for (program, _, id) in &live.apps {
+            let told = before.iter().find(|told| told.program == *program);
+            let most = told
+                .and_then(|told| told.most)
+                .filter(|(_, at)| at.elapsed() < TOLD);
             let here = live.here.iter().find(|(known, _)| known == program);
             let raise = make_up(here.map_or(FULL, |(_, level)| *level));
-            live.router.set_raise(*id, raise.unwrap_or(0.0));
+            let bounded = raise.map(|raise| most.map_or(raise, |(most, _)| raise.min(most)));
+            live.router.set_raise(*id, bounded.unwrap_or(0.0));
+            raises.extend(live.router.raise(*id).map(|raise| Told {
+                program: program.clone(),
+                raise,
+                most,
+            }));
             live.router.set_volume(*id, gain(self.state.level(program)));
             if let Some(app) = self
                 .state
@@ -745,6 +767,13 @@ impl Worker {
             self.look_at_devices();
         }
         let Some(live) = &mut self.live else { return };
+        // While devices change, Windows can leave one out for a moment. One
+        // that is gone is noticed by what is played into it, too.
+        let missing = self.state.ready == Ready::Missing;
+        if missing && !std::mem::replace(&mut live.missing, missing) && !live.router.is_lost() {
+            return;
+        }
+        live.missing = missing;
         if let Some(why) = must_stop(live, self.state.ready, news.as_ref()) {
             self.stop();
             unexpected(Kind::Sound, || format!("sending ended: {why}"));
@@ -861,9 +890,11 @@ fn turned_up(raises: &Raises) -> OnVolume {
     Arc::new(move |program, level| {
         // One that is silent may have other sound that is not.
         let Some(most) = make_up(level) else { return };
-        if let Ok(raises) = raises.lock() {
-            let own = raises.iter().filter(|(known, _)| known == program);
-            own.for_each(|(_, raise)| raise.limit(most));
+        if let Ok(mut raises) = raises.lock() {
+            for told in raises.iter_mut().filter(|told| told.program == program) {
+                told.raise.limit(most);
+                told.most = Some((most, Instant::now()));
+            }
         }
     })
 }
@@ -920,6 +951,8 @@ mod tests {
     struct Fake {
         /// The format of the virtual microphone, unless it is as it should be.
         rate: Option<u32>,
+        /// Whether Windows leaves the virtual microphone out.
+        left_out: bool,
         /// How often the real microphone was asked for.
         asked: Arc<AtomicU32>,
         running: Vec<Process>,
@@ -942,6 +975,9 @@ mod tests {
         fn ends(&self) -> windows::core::Result<(Vec<End>, Vec<End>)> {
             let steam = "Steam Streaming Microphone";
             let rate = self.rate.unwrap_or(48_000);
+            if self.left_out {
+                return Ok(Default::default());
+            }
             Ok((
                 vec![
                     end("other", "CABLE Input (VB-Audio Virtual Cable)", 48_000),
@@ -978,6 +1014,7 @@ mod tests {
             id,
             parent,
             program: program.to_owned(),
+            born: 0,
         }
     }
 
@@ -995,6 +1032,7 @@ mod tests {
             here: Vec::new(),
             voice: None,
             apps: Vec::new(),
+            missing: false,
             _shortcut: None,
         }
     }
@@ -1027,6 +1065,51 @@ mod tests {
         worker.check();
         assert_eq!(asked.load(Ordering::Relaxed), 4);
         assert!(!worker.state.voice_gone);
+    }
+
+    #[test]
+    fn a_virtual_microphone_left_out_once_does_not_end_the_sending() {
+        let left_out = || {
+            Box::new(Fake {
+                left_out: true,
+                ..Fake::default()
+            })
+        };
+        let mut worker = sending(Fake::default());
+        for _ in 0..3 {
+            worker.pc = left_out();
+            worker.check();
+            assert!(worker.state.on);
+            worker.pc = Box::new(Fake::default());
+            worker.check();
+            assert!(worker.state.on);
+        }
+        worker.pc = left_out();
+        worker.check();
+        worker.check();
+        assert!(!worker.state.on);
+        assert!(worker.state.trouble.1.contains("went away"));
+    }
+
+    #[test]
+    fn an_app_just_turned_up_is_not_raised_again_by_an_older_reading() {
+        let mut worker = sending(Fake::default());
+        let quiet = Level {
+            percent: 20,
+            muted: false,
+        };
+        let live = worker.live.as_mut().unwrap();
+        let id = live.router.pretend();
+        live.apps.push(("game.exe".to_owned(), 1, id));
+        live.here = vec![("game.exe".to_owned(), quiet)];
+        worker.set_volumes();
+        let live = worker.live.as_ref().unwrap();
+        assert_eq!(live.router.raised(id), 5.0);
+        turned_up(&live.raises)("game.exe", FULL);
+        assert_eq!(live.router.raised(id), 1.0);
+        // Such as when the shortcut that mutes is pressed at that moment.
+        worker.set_volumes();
+        assert_eq!(worker.live.as_ref().unwrap().router.raised(id), 1.0);
     }
 
     #[test]

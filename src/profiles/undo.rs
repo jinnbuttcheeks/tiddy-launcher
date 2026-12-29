@@ -80,6 +80,10 @@ pub struct Undo {
 /// taken off the PC never does.
 const LONGEST_WAIT: u64 = 14 * 24 * 60 * 60;
 
+/// How long it waits for an output, which the owner may have done without
+/// since: it is not to change days later.
+const OUTPUT_WAIT: u64 = 10 * 60;
+
 impl Undo {
     pub fn load(data_dir: &Path) -> Self {
         store::load(data_dir, FILE)
@@ -203,6 +207,9 @@ impl Undo {
         }
         let before = self.clone();
         let mut failed = None;
+        if self.waiting_since.is_some_and(|since| time.saturating_sub(since) > OUTPUT_WAIT) {
+            self.outputs.clear();
+        }
         if !self.outputs.is_empty() {
             match (sound.defaults(), sound.outputs()) {
                 (Ok(now), Ok(present)) => self.outputs.retain(|change| {
@@ -450,6 +457,22 @@ pub mod tests {
         undo.put_back(&mut pc, dir.path()).unwrap();
         assert_eq!(pc.defaults, FakeSound::default().defaults);
         assert!(undo.is_empty());
+    }
+
+    #[test]
+    fn an_output_that_comes_back_much_later_changes_nothing() {
+        for (later, expected) in [(OUTPUT_WAIT, "speakers"), (OUTPUT_WAIT + 1, "headset")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut pc = FakeSound::default();
+            let mut undo = Undo::default();
+            undo.use_output(&mut pc, dir.path(), &output("headset")).unwrap();
+            let speakers = pc.outputs.remove(0);
+            undo.put_back_at(&mut pc, dir.path(), 1000).unwrap();
+            pc.outputs.push(speakers);
+            undo.put_back_at(&mut pc, dir.path(), 1000 + later).unwrap();
+            assert_eq!(pc.defaults[0], expected);
+            assert!(undo.is_empty());
+        }
     }
 
     #[test]
