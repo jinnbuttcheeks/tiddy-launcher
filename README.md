@@ -268,9 +268,10 @@ pointer or the panel is open. Nothing about your music is saved or sent.
 [Spotifast](https://github.com/crmne/spotifast) is a small Spotify player by
 other hands. If it is among your apps, Tiddy has a **Music** tab that holds
 Spotifast itself: its real window, playlists, search and all, in the panel.
-When you close the panel, Spotifast is minimized and keeps playing, and the
-taskbar opens it on the desktop as ever. If it is not running, the tab starts
-it. While a game has the keyboard, the mouse works at once, and **Type in
+From then on Spotifast is seen in Tiddy only: it has no window on the desktop
+and no taskbar button, and it keeps playing while the panel is closed. When
+Tiddy closes, the window goes back to the desktop, minimized. If Spotifast is
+not running, the tab starts it. While a game has the keyboard, the mouse works at once, and **Type in
 Spotifast** gives it the keyboard.
 
 Tiddy can also ask it for more than the three buttons:
@@ -281,8 +282,8 @@ Tiddy can also ask it for more than the three buttons:
 - Click the song in the panel's top bar to go to the Music tab.
 
 Tiddy uses the commands Spotifast documents for these, and Spotifast has to
-be running for them. The Music tab only moves Spotifast's window and takes its
-frame off meanwhile; nothing is put into the program. Signing in to Spotify happens in Spotifast; Tiddy never sees
+be running for them. The Music tab only moves and hides Spotifast's window and
+takes its frame off; nothing is put into the program. Signing in to Spotify happens in Spotifast; Tiddy never sees
 the account. Only what you type after `play` is passed on, and Spotifast
 searches Spotify for it. Without Spotifast, none of this is shown.
 

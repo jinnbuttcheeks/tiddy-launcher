@@ -3,9 +3,10 @@
 //! Its window is another program's, so nothing of it is copied or drawn
 //! here: it is laid without its frame under a hole Tiddy leaves in the
 //! panel, as Peek's pages are, and stays an ordinary window of an ordinary
-//! program all the while. Put away, it is minimized, with its frame and the
-//! place on the desktop it had, so the taskbar opens it as ever. Tiddy never
-//! closes it.
+//! program all the while. From then on it is seen in Tiddy only: it has no
+//! button on the taskbar, and put away it is hidden, not minimized. When
+//! Tiddy ends it is minimized on the desktop, with its frame and the place
+//! it had, so nothing is lost with Tiddy. Tiddy never closes it.
 //!
 //! One thread does the moving, since a window that does not answer can hold
 //! up whoever moves it. The thread is made when the tab is first opened,
@@ -24,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowPlacement, HWND_NOTOPMOST, HWND_TOPMOST, IsHungAppWindow, IsIconic, SET_WINDOW_POS_FLAGS,
     SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPlacement,
-    SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_NOACTIVATE,
+    SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
 };
 
@@ -51,24 +52,33 @@ const CORRECT: Duration = Duration::from_millis(150);
 /// How long the keyboard is taken back from a window that has just been
 /// opened: Spotifast asks for it more than once while it opens.
 const SETTLE: Duration = Duration::from_secs(3);
-/// Remembers what the window was like while it is in the panel, so a Tiddy
-/// that ended unexpectedly can give it back at the next start.
+/// Remembers what the window was like while Tiddy has it, so a Tiddy that
+/// ended unexpectedly can give it back at the next start.
 const RECORD: &str = "spotifast-window.json";
+
+/// The bits of its extended style that Tiddy changes: whether a click gives
+/// it the keyboard, and whether it has a button on the taskbar.
+const CHANGED: u32 = WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_APPWINDOW.0;
+/// Those bits while it is in the panel.
+const IN_PANEL: u32 = WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0;
 
 /// Spotifast's window as it was before Tiddy moved it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Held {
     window: isize,
     process: u32,
     /// The bits of its style that make its frame.
     frame: u32,
-    no_activate: bool,
+    /// The bits in [`CHANGED`].
+    extended: u32,
     /// Its place on the desktop when it is neither minimized nor maximized.
     place: Rect,
     maximized: bool,
 }
 
-/// The window in the panel now, for putting it back as Tiddy closes.
+/// The window Tiddy has, in the panel or hidden, for putting it back as
+/// Tiddy closes.
 static HELD: Mutex<Option<(Held, Option<PathBuf>)>> = Mutex::new(None);
 
 /// What the interface can read.
@@ -232,10 +242,14 @@ impl Worker {
         };
         let new = self.docked.as_ref().is_none_or(|docked| docked.window != target);
         if new {
-            let Some(held) = look(target) else {
-                return self.refuse("Spotifast's window could not be moved");
-            };
-            hold(held, &self.data_dir);
+            // One that was put away and is still hidden is remembered as it
+            // was before; one that is seen is as its owner has it.
+            if held_window() != Some(target) || window::is_visible(target) {
+                let Some(held) = look(target) else {
+                    return self.refuse("Spotifast's window could not be moved");
+                };
+                hold(held, &self.data_dir);
+            }
         }
         lay(target, page, self.own, new);
         self.docked = Some(Docked {
@@ -285,7 +299,7 @@ impl Worker {
             }
             _ => {}
         }
-        give_back(true);
+        put_away();
         self.tell(|status| *status = Status::default());
     }
 
@@ -304,11 +318,10 @@ impl Worker {
             return;
         };
         let (target, page, own) = (docked.window, docked.page, self.own);
-        let minimized = is_minimized(target);
-        if !window::exists(target) || !window::is_visible(target) || minimized {
+        if !window::exists(target) || !window::is_visible(target) {
             self.docked = None;
-            give_back(minimized);
-            return self.refuse(if minimized { "Spotifast was put away" } else { "Spotifast was closed" });
+            give_back(false);
+            return self.refuse("Spotifast was closed");
         }
         let mut point = windows::Win32::Foundation::POINT::default();
         // SAFETY: a local the call writes to.
@@ -316,9 +329,12 @@ impl Worker {
         let down = mouse_button_down();
         let click = dock::click_takes_keyboard(down, docked.button_down, on_page, window::foreground(), own);
         docked.button_down = down;
-        if !is_laid(target, page) && docked.corrected.elapsed() >= CORRECT {
+        // Minimized, say by a key for the whole desktop, it comes back: it
+        // has nowhere else to be found.
+        let minimized = is_minimized(target);
+        if (minimized || !is_laid(target, page)) && docked.corrected.elapsed() >= CORRECT {
             docked.corrected = Instant::now();
-            lay(target, page, own, false);
+            lay(target, page, own, minimized);
         }
         if (down && on_page) || docked.keyboard_of.is_some_and(|(_, since)| since.elapsed() > SETTLE) {
             docked.keyboard_of = None;
@@ -342,8 +358,20 @@ impl Worker {
     }
 }
 
-/// Spotifast's main window, if it has one, minimized or not.
+/// Spotifast's main window, if it has one: the one Tiddy has hidden, or one
+/// on the desktop, minimized or not.
 fn find() -> Option<isize> {
+    let on_desktop = find_on_desktop();
+    on_desktop.or_else(|| held_window().filter(|&held| window::class_name(held) == CLASS))
+}
+
+/// The window Tiddy has, as long as it is the same one.
+fn held_window() -> Option<isize> {
+    let held = HELD.lock().ok()?.as_ref()?.0;
+    (window::exists(held.window) && window::process_id(held.window) == held.process).then_some(held.window)
+}
+
+fn find_on_desktop() -> Option<isize> {
     window::top_level().into_iter().find(|&candidate| {
         window::is_visible(candidate)
             && window::class_name(candidate) == CLASS
@@ -405,7 +433,7 @@ fn look(target: isize) -> Option<Held> {
         window: target,
         process: window::process_id(target),
         frame: style(target) & WS_OVERLAPPEDWINDOW.0,
-        no_activate: extended_style(target) & WS_EX_NOACTIVATE.0 != 0,
+        extended: extended_style(target) & CHANGED,
         place: Rect::from_win32(placed.rcNormalPosition),
         maximized: to_maximized || placed.showCmd == SW_SHOWMAXIMIZED.0 as u32,
     })
@@ -413,7 +441,9 @@ fn look(target: isize) -> Option<Held> {
 
 /// Notes what is to be given back, here and in a file.
 fn hold(held: Held, data_dir: &Path) {
-    give_back(true);
+    if held_window() != Some(held.window) {
+        give_back(true);
+    }
     let kept = crate::store::save(data_dir, RECORD, &Some(held)).is_ok();
     if let Ok(mut place) = HELD.lock() {
         *place = Some((held, kept.then(|| data_dir.join(RECORD))));
@@ -424,8 +454,7 @@ fn hold(held: Held, data_dir: &Path) {
 fn is_laid(target: isize, page: Rect) -> bool {
     window::rect(target) == Some(page)
         && style(target) & WS_CAPTION.0 == 0
-        && extended_style(target) & (WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0)
-            == (WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0)
+        && extended_style(target) & (CHANGED | WS_EX_TOPMOST.0) == IN_PANEL | WS_EX_TOPMOST.0
 }
 
 /// Lays the window on `page` without its frame, just below Tiddy's window,
@@ -443,7 +472,7 @@ fn lay(target: isize, page: Rect, own: isize, unseen: bool) {
         set_styles(
             target,
             style(target) & !WS_OVERLAPPEDWINDOW.0,
-            extended_style(target) | WS_EX_NOACTIVATE.0,
+            (extended_style(target) & !CHANGED) | IN_PANEL,
         );
         if unseen && let Some(mut placed) = placement(target) {
             // Neither minimized nor maximized any more.
@@ -488,8 +517,18 @@ fn order_below(target: isize, own: isize) {
     }
 }
 
-/// Gives the window in the panel its frame and its place on the desktop
-/// back, minimized, or as hidden as it is without `minimize`.
+/// Hides the window, already with the frame and the place it had, so it is
+/// an ordinary one if Spotifast itself shows it again. Tiddy still has it.
+fn put_away() {
+    if let Ok(place) = HELD.lock()
+        && let Some((held, _)) = place.as_ref()
+    {
+        restore(*held, false);
+    }
+}
+
+/// Gives the window its frame and its place on the desktop back and lets go
+/// of it, minimized, or hidden without `minimize`.
 fn give_back(minimize: bool) {
     // Kept locked to the end, so that Tiddy cannot end halfway through.
     let Ok(mut place) = HELD.lock() else {
@@ -524,11 +563,10 @@ fn restore(held: Held, minimize: bool) -> bool {
         }
         let _ = ShowWindow(hwnd, SW_HIDE);
         let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, still);
-        let kept = extended_style(target) & !WS_EX_NOACTIVATE.0;
         set_styles(
             target,
             (style(target) & !WS_OVERLAPPEDWINDOW.0) | held.frame,
-            kept | if held.no_activate { WS_EX_NOACTIVATE.0 } else { 0 },
+            (extended_style(target) & !CHANGED) | held.extended,
         );
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, still | SWP_FRAMECHANGED | SWP_NOZORDER);
         if let Some(mut placed) = placement(target) {
@@ -586,7 +624,7 @@ mod tests {
             window: 77,
             process: 5,
             frame: WS_OVERLAPPEDWINDOW.0,
-            no_activate: false,
+            extended: WS_EX_APPWINDOW.0,
             place: Rect::from_size(-1200, 40, 1256, 839),
             maximized: true,
         };

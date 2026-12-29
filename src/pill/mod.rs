@@ -1324,6 +1324,15 @@ impl PillApp {
 
     /// Opens `app` and closes the panel.
     fn open_app(&mut self, app: &App, now: f64) {
+        // Spotifast opens here, on its own tab.
+        if self.browse.music
+            && crate::spotifast::is_it(app)
+            && let Some(ctx) = self.win.as_ref().map(|win| win.context().clone())
+        {
+            self.query.clear();
+            self.update_results();
+            return self.go(Screen::Music, &ctx);
+        }
         if self.launch.control.is_some() {
             return self.say(format!("A test copy does not open {}", app.name), now);
         }
