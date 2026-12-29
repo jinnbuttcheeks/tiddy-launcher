@@ -26,11 +26,14 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
-      - name: Checksums
+      - name: Setup program and checksums
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/release/tiddy.exe, target/release/tiddy-helper.exe dist/
+          # Tiddy has no console, so it has to be waited for.
+          $pack = Start-Process dist/tiddy.exe '--make-setup', 'dist/TiddySetup.exe' -Wait -PassThru
+          if ($pack.ExitCode -ne 0 -or -not (Test-Path dist/TiddySetup.exe)) { throw 'The setup program was not made.' }
           Get-ChildItem dist/*.exe | ForEach-Object {
             "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash)  $($_.Name)"
           } | Set-Content -Encoding ascii dist/SHA256SUMS
@@ -42,6 +45,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >
           gh release create "${{ github.ref_name }}"
-          dist/tiddy.exe dist/tiddy-helper.exe dist/SHA256SUMS
+          dist/TiddySetup.exe dist/tiddy.exe dist/tiddy-helper.exe dist/SHA256SUMS
           --title "Tiddy ${{ github.ref_name }}"
           --generate-notes

@@ -66,7 +66,8 @@ pub fn from_shortcuts(listed: &[Vec<Shortcut>]) -> Vec<App> {
                 continue;
             };
             let key = name.to_lowercase();
-            if NOISE.iter().any(|word| key.contains(word)) {
+            // Tiddy has no use for its own shortcut.
+            if key == "tiddy" || NOISE.iter().any(|word| key.contains(word)) {
                 continue;
             }
             let app = App {

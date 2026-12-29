@@ -405,7 +405,7 @@ pub fn uninstall() -> Result<(), String> {
 // ----- the helper's side ------------------------------------------------------
 
 /// The signed-in account's security identifier, as text.
-fn own_sid() -> Result<String, String> {
+pub(crate) fn own_sid() -> Result<String, String> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};

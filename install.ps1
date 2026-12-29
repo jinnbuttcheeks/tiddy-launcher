@@ -4,8 +4,8 @@
 #
 # It downloads tiddy.exe and tiddy-helper.exe from the latest release,
 # checks them against the release's SHA256SUMS, installs them to
-# %LOCALAPPDATA%\Programs\Tiddy, registers Tiddy to start at sign-in, and
-# starts it. Nothing needs administrator rights.
+# %LOCALAPPDATA%\Programs\Tiddy or the folder Tiddy is already in, registers
+# it to start at sign-in, and starts it. Nothing needs administrator rights.
 
 $ErrorActionPreference = 'Stop'
 $repository = 'jinnbuttcheeks/tiddy-launcher'
@@ -35,7 +35,9 @@ Get-Process tiddy -ErrorAction SilentlyContinue | Stop-Process -ErrorAction Sile
 Start-Sleep -Milliseconds 500
 
 & (Join-Path $folder 'tiddy.exe') --install | Out-Host
-$installed = Join-Path $env:LOCALAPPDATA 'Programs\Tiddy\tiddy.exe'
+$entry = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Tiddy' -ErrorAction SilentlyContinue
+$target = if ($entry.InstallLocation) { $entry.InstallLocation } else { Join-Path $env:LOCALAPPDATA 'Programs\Tiddy' }
+$installed = Join-Path $target 'tiddy.exe'
 if (-not (Test-Path $installed)) { throw 'Tiddy was not installed.' }
 Start-Process -FilePath $installed -ArgumentList '--welcome'
 Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue

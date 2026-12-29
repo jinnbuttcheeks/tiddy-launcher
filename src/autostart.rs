@@ -8,8 +8,19 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Name of the scheduled task and of the Run list entry.
-pub const NAME: &str = "Tiddy";
+/// The name of the scheduled task, the Run list entry, the entry in Windows'
+/// list of apps, the shortcuts and the program folders.
+pub fn name() -> &'static str {
+    if is_pretend() { "Tiddy Test" } else { "Tiddy" }
+}
+
+/// Whether this Tiddy only pretends to be installed, for testing: it goes by
+/// another name everywhere, so the owner's own copy is left alone, and it
+/// never asks for administrator rights.
+pub fn is_pretend() -> bool {
+    std::env::var_os("TIDDY_PRETEND_INSTALL").is_some()
+}
+
 /// Keeps a console window from flashing up when a command-line tool is run.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -126,7 +137,7 @@ fn create_task(exe: &Path, admin: bool) -> bool {
     let created = schtasks(&[
         "/Create",
         "/TN",
-        NAME,
+        name(),
         "/XML",
         &file.to_string_lossy(),
         "/F",
@@ -142,7 +153,7 @@ fn create_task(exe: &Path, admin: bool) -> bool {
 pub fn enable(exe: &Path, admin: bool) -> Result<Method, String> {
     if create_task(exe, admin) {
         // Only one of the two should be in force.
-        reg(&["delete", RUN_KEY, "/v", NAME, "/f"]);
+        reg(&["delete", RUN_KEY, "/v", name(), "/f"]);
         return Ok(Method::Task);
     }
     if admin {
@@ -150,7 +161,7 @@ pub fn enable(exe: &Path, admin: bool) -> Result<Method, String> {
     }
     let command = format!("\"{}\"", exe.display());
     if reg(&[
-        "add", RUN_KEY, "/v", NAME, "/t", "REG_SZ", "/d", &command, "/f",
+        "add", RUN_KEY, "/v", name(), "/t", "REG_SZ", "/d", &command, "/f",
     ]) {
         Ok(Method::RunKey)
     } else {
@@ -160,36 +171,40 @@ pub fn enable(exe: &Path, admin: bool) -> Result<Method, String> {
 
 /// Removes both ways of starting at sign-in.
 pub fn disable() {
-    schtasks(&["/Delete", "/TN", NAME, "/F"]);
-    reg(&["delete", RUN_KEY, "/v", NAME, "/f"]);
+    schtasks(&["/Delete", "/TN", name(), "/F"]);
+    reg(&["delete", RUN_KEY, "/v", name(), "/f"]);
 }
 
 /// How start-at-sign-in is registered now, if at all.
 pub fn method() -> Option<Method> {
-    if schtasks(&["/Query", "/TN", NAME]) {
+    if schtasks(&["/Query", "/TN", name()]) {
         Some(Method::Task)
-    } else if reg(&["query", RUN_KEY, "/v", NAME]) {
+    } else if reg(&["query", RUN_KEY, "/v", name()]) {
         Some(Method::RunKey)
     } else {
         None
     }
 }
 
-/// Where an installed copy of Tiddy lives: a per-user programs folder.
+/// Where the installed copy of Tiddy lives: in the folder the owner chose,
+/// or else in this account's programs folder.
 pub fn install_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|base| {
-        PathBuf::from(base)
-            .join("Programs")
-            .join("Tiddy")
-            .join("tiddy.exe")
-    })
+    crate::installer::recorded_folder()
+        .or_else(default_folder)
+        .map(|folder| folder.join("tiddy.exe"))
+}
+
+/// The folder Tiddy is installed to when no other is chosen: in this
+/// account's programs folder, which needs no administrator rights.
+pub fn default_folder() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Programs").join(name()))
 }
 
 /// Where the copy that starts with administrator rights lives: under
 /// Program Files, which only administrators can change. A program started
 /// with those rights must not sit where any other program could replace it.
 pub fn admin_install_path() -> Option<PathBuf> {
-    std::env::var_os("ProgramFiles").map(|base| PathBuf::from(base).join("Tiddy").join("tiddy.exe"))
+    std::env::var_os("ProgramFiles").map(|base| PathBuf::from(base).join(name()).join("tiddy.exe"))
 }
 
 /// True if both files exist and hold the same bytes.
@@ -203,7 +218,7 @@ fn same_contents(a: &Path, b: &Path) -> bool {
 /// Whether the sign-in task starts the program at `exe`.
 fn task_starts(exe: &Path) -> bool {
     Command::new("schtasks")
-        .args(["/Query", "/TN", NAME, "/XML"])
+        .args(["/Query", "/TN", name(), "/XML"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .is_ok_and(|out| {
@@ -229,24 +244,27 @@ pub fn install() -> Result<(PathBuf, Method), String> {
     let target = install_path().ok_or("The programs folder could not be found.")?;
     let admin_target = admin_install_path().ok_or("Program Files could not be found.")?;
     if !same_file(&running, &target) && !same_file(&running, &admin_target) {
-        let folder = target.parent().ok_or("The install path has no folder.")?;
-        std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
-        std::fs::copy(&running, &target).map_err(|error| {
-            format!(
-                "Tiddy could not be copied to {}: {error}. If Tiddy is running from there, close it first.",
-                target.display()
-            )
-        })?;
         // The trimmer's admin helper travels with the launcher, so that it
         // can be set up later from the installed copy. It is only a file
         // here; nothing runs it until the owner sets the helper up.
-        let helper = crate::trimmer::helper::EXE;
-        if let Some(source) = running.parent().map(|from| from.join(helper))
-            && source.is_file()
-        {
-            let _ = std::fs::copy(source, folder.join(helper));
-        }
+        let folder = target.parent().ok_or("The install path has no folder.")?;
+        std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+        crate::installer::place(folder, &crate::installer::own_programs()?)?;
     }
+    // Windows' list of apps is not needed for Tiddy to work.
+    // The administrator's copy may be newer than the ordinary one.
+    let program = if same_file(&running, &admin_target) { &running } else { &target };
+    let _ = crate::installer::record(program);
+    register()
+}
+
+/// Registers the installed copy to start at sign-in, with administrator
+/// rights if the owner asked for that. Returns the copy that will start and
+/// how it was registered.
+pub fn register() -> Result<(PathBuf, Method), String> {
+    let running = std::env::current_exe().map_err(|error| error.to_string())?;
+    let target = install_path().ok_or("The programs folder could not be found.")?;
+    let admin_target = admin_install_path().ok_or("Program Files could not be found.")?;
     let admin = wants_admin();
     let is_admin = is_admin_task();
     if admin {
@@ -262,7 +280,7 @@ pub fn install() -> Result<(PathBuf, Method), String> {
         } else {
             // Writing under Program Files and making a task that runs as
             // administrator both need those rights: Windows asks the owner.
-            run_elevated("--register-admin-task")?;
+            run_elevated(&running, "--register-admin-task")?;
         }
         return if is_admin_task() && task_starts(&admin_target) {
             Ok((admin_target, Method::Task))
@@ -272,7 +290,7 @@ pub fn install() -> Result<(PathBuf, Method), String> {
     }
     if is_admin && !crate::trimmer::windows::is_elevated() {
         // Replacing a task that runs as administrator needs those rights.
-        run_elevated("--register-user-task")?;
+        run_elevated(&running, "--register-user-task")?;
         return if is_admin_task() {
             Err("Windows did not change how Tiddy starts.".to_owned())
         } else {
@@ -280,7 +298,7 @@ pub fn install() -> Result<(PathBuf, Method), String> {
         };
     }
     if is_admin {
-        schtasks(&["/Delete", "/TN", NAME, "/F"]);
+        schtasks(&["/Delete", "/TN", name(), "/F"]);
     }
     if same_file(&running, &admin_target) {
         // Going back to ordinary rights from the administrator copy: the
@@ -295,16 +313,16 @@ pub fn install() -> Result<(PathBuf, Method), String> {
 }
 
 /// Whether the owner asked for Tiddy to start with administrator rights.
-fn wants_admin() -> bool {
+pub fn wants_admin() -> bool {
     let settings: crate::settings::Settings =
         crate::store::load(&crate::store::data_dir(), "settings.json");
-    settings.run_as_admin
+    settings.run_as_admin && !is_pretend()
 }
 
 /// Whether the sign-in task starts Tiddy with administrator rights.
 pub fn is_admin_task() -> bool {
     Command::new("schtasks")
-        .args(["/Query", "/TN", NAME, "/XML"])
+        .args(["/Query", "/TN", name(), "/XML"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(ADMIN_LEVEL))
@@ -315,7 +333,7 @@ pub fn is_admin_task() -> bool {
 pub fn register_installed(admin: bool) -> Result<Method, String> {
     if !admin {
         let target = install_path().ok_or("The programs folder could not be found.")?;
-        schtasks(&["/Delete", "/TN", NAME, "/F"]);
+        schtasks(&["/Delete", "/TN", name(), "/F"]);
         return enable(&target, false);
     }
     // With administrator rights the program is started from Program Files,
@@ -325,27 +343,24 @@ pub fn register_installed(admin: bool) -> Result<Method, String> {
     let folder = target.parent().ok_or("The install path has no folder.")?;
     if !same_file(&running, &target) {
         std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
-        std::fs::copy(&running, &target).map_err(|error| {
-            format!(
-                "Tiddy could not be copied to {}: {error}. If Tiddy is running, close it first.",
-                target.display()
-            )
-        })?;
+        let programs = crate::installer::own_programs()?;
+        crate::installer::stop(&target);
+        // The helper stays with the ordinary copy, or where it was set up.
+        crate::installer::place(folder, &programs[..1])?;
     }
-    schtasks(&["/Delete", "/TN", NAME, "/F"]);
+    schtasks(&["/Delete", "/TN", name(), "/F"]);
     enable(&target, true)
 }
 
-/// Runs this program again with administrator rights and `flag`, and waits
+/// Runs the Tiddy at `exe` with administrator rights and `flag`, and waits
 /// for it. Windows asks the owner for permission.
-fn run_elevated(flag: &str) -> Result<(), String> {
+pub fn run_elevated(exe: &Path, flag: &str) -> Result<(), String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
     use windows::core::{HSTRING, PCWSTR, w};
 
-    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let exe = HSTRING::from(exe.as_os_str());
     let flag = HSTRING::from(flag);
     let mut info = SHELLEXECUTEINFOW {
@@ -370,11 +385,16 @@ fn run_elevated(flag: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Starts Tiddy through its sign-in task now, with the rights that gives.
+pub fn start_task() -> bool {
+    schtasks(&["/Run", "/TN", name()])
+}
+
 /// Starts Tiddy again through its sign-in task a moment from now, so that
 /// a change of rights takes effect. The caller exits straight after.
 pub fn restart_through_task() -> bool {
     Command::new("cmd")
-        .args(["/C", "timeout /t 2 /nobreak >nul & schtasks /Run /TN", NAME])
+        .args(["/C", "timeout /t 2 /nobreak >nul & schtasks /Run /TN", name()])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .is_ok()

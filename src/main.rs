@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use tiddy::pill::{PillApp, PillLaunch};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
 use windows::core::w;
@@ -136,6 +136,51 @@ fn main() -> eframe::Result {
             Ok(()) => println!("The earlier Tiddy is back. Close Tiddy and start it again."),
             Err(error) => println!("{error}"),
         }
+        return Ok(());
+    }
+    if let Some(out) = value_of("--make-setup") {
+        // Packs this Tiddy and the helper beside it into one setup program.
+        let packed = tiddy::installer::own_programs().and_then(|programs| match &programs[..] {
+            [(_, program), (_, helper)] => {
+                std::fs::write(&out, tiddy::installer::pack(program, helper))
+                    .map_err(|error| error.to_string())
+            }
+            _ => Err(format!("{} is not beside this Tiddy.", tiddy::trimmer::helper::EXE)),
+        });
+        match packed {
+            Ok(()) => println!("Made {out}"),
+            Err(error) => {
+                println!("Not made: {error}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    if has(tiddy::installer::REMOVE_ELEVATED_FLAG) {
+        // The step of `--remove` that needs administrator rights.
+        std::process::exit(i32::from(tiddy::installer::remove_elevated().is_err()));
+    }
+    // The windows for setting Tiddy up, for other makers' programs that go
+    // with it, and for removing it. Each is a process of its own.
+    let page = if has(tiddy::installer::REMOVE_FLAG) {
+        Some(tiddy::setup_window::Page::Remove)
+    } else if has(tiddy::setup_window::EXTRAS_FLAG) {
+        Some(tiddy::setup_window::Page::Extras)
+    } else if !has("--install") && (has("--setup") || tiddy::installer::is_setup()) {
+        Some(tiddy::setup_window::Page::Install)
+    } else {
+        None
+    };
+    if let Some(page) = page {
+        return tiddy::setup_window::run(page, &args);
+    }
+    if has(tiddy::installer::START_FLAG)
+        && !tiddy::trimmer::windows::is_elevated()
+        && tiddy::autostart::wants_admin()
+        && tiddy::autostart::is_admin_task()
+        && tiddy::autostart::start_task()
+    {
+        // Tiddy's own shortcut, when it is meant to run as administrator.
         return Ok(());
     }
     if has("--uninstall") {
@@ -340,13 +385,22 @@ fn main() -> eframe::Result {
     if unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) } < 0 {
         return Ok(());
     }
-    // The first run on a PC sets everything up: the settings, with the game
-    // folders found on its drives; a copy of Tiddy in this account's
-    // programs folder; and starting at sign-in. That copy then takes over.
+    // The first run on a PC opens the setup window, unless Tiddy was already
+    // put in place by the install script. Then the settings are written, with
+    // the game folders found on its drives, and it starts at sign-in.
     let mut welcome = has("--welcome");
     if !has("--control") {
         let data_dir = tiddy::store::data_dir();
         if tiddy::setup::is_first_run(&data_dir) {
+            let running = std::env::current_exe().unwrap_or_default();
+            let in_place = [tiddy::autostart::install_path(), tiddy::autostart::admin_install_path()]
+                .into_iter()
+                .flatten()
+                .any(|path| tiddy::autostart::same_file(&path, &running));
+            if !in_place && !welcome {
+                // Downloaded on its own: the owner chooses where it goes.
+                return tiddy::setup_window::run(tiddy::setup_window::Page::Install, &args);
+            }
             tiddy::setup::write_settings(&data_dir);
             welcome = true;
             let running = std::env::current_exe().ok();
@@ -369,11 +423,17 @@ fn main() -> eframe::Result {
         w!("Local\\TiddyLauncherSingleInstance")
     };
     let already_running = unsafe {
+        // One made by a Tiddy with administrator rights is there too, but
+        // out of reach of one without them.
         let _mutex = CreateMutexW(None, false, name);
-        GetLastError() == ERROR_ALREADY_EXISTS
+        matches!(GetLastError(), ERROR_ALREADY_EXISTS | ERROR_ACCESS_DENIED)
     };
     if already_running {
         return Ok(());
+    }
+
+    if !has("--control") {
+        tiddy::installer::refresh_record();
     }
 
     // Before the window exists, so the Afterburner display never hooks it.

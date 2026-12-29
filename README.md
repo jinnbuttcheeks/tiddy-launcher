@@ -77,17 +77,24 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 
 ## Install
 
-**Download `tiddy.exe` from the [latest release](../../releases/latest) and
-run it.** That is the whole setup. The first run:
+**Download `TiddySetup.exe` from the [latest release](../../releases/latest)
+and run it.** It asks where Tiddy goes and does the rest:
 
-- installs Tiddy for your account, in `%LOCALAPPDATA%\Programs\Tiddy`
-- has it start when you sign in
+- installs Tiddy in the folder you choose, on any drive in this PC. Without a
+  choice that is `%LOCALAPPDATA%\Programs\Tiddy`, on the C drive
+- has it start when you sign in and puts it in the Start menu, with a shortcut
+  on the Desktop if you want one. Each can be left out
+- installs the [extras](#optional-extras) you tick. None is ticked beforehand
 - finds your Steam libraries, your non-Steam shortcuts, the Xbox app's
   games and the game folders on your drives
-- opens once to say it is ready
 
-No administrator rights, no settings to fill in. The programs are not
-signed, so Windows SmartScreen may warn about an unknown publisher; the
+Folders that only administrators can change, such as Program Files, are
+refused: Tiddy could not update itself there. Running a newer setup over an
+installed Tiddy updates it, or moves it if you choose another folder. Your
+settings stay.
+
+Tiddy itself needs no administrator rights, and there are no settings to fill
+in. The programs are not signed, so Windows SmartScreen may warn about an unknown publisher; the
 release's `SHA256SUMS` lets you check that the download is the one GitHub
 built from this code. Or from PowerShell:
 
@@ -126,19 +133,32 @@ back, and if the new one will not open at all, run
 **Look now** asks right away. Versions up to 0.5.0 do not have this and need
 one last update by hand.
 
-`tiddy.exe --uninstall` stops it starting at sign-in. Hold **Shift** while
-it starts to skip it once.
+Hold **Shift** while Tiddy starts to skip it once.
+
+### Removing it
+
+Tiddy is in Windows' **Settings > Apps > Installed apps** like any other
+program. Uninstalling it there closes Tiddy, takes its programs and shortcuts
+away and stops it starting at sign-in. If the Optimize tab changed anything
+that is still in force, it offers to put that back first. Your settings are
+kept unless you tick **Delete my settings too**. The extras stay.
 
 ### Optional extras
 
-Tiddy uses these when they are there and works the same without them.
+Tiddy uses these when they are there and works the same without them. The
+setup window can install the first four, and so can **Extras** in Settings
+later. They are not part of Tiddy's download: winget, the installer that comes
+with Windows, fetches each from its own maker, under its maker's licence terms.
+For the two after that there is a link to their maker's page.
 
 | If you have | Tiddy adds |
 |---|---|
 | Steam | Your library, your non-Steam shortcuts, covers |
 | Microsoft Edge WebView2, part of Windows 11 | Peek, the browser in the panel |
-| MSI Afterburner | Temperatures, graphics card load and frame rate on the pill during games |
+| MSI Afterburner with RivaTuner | Temperatures, graphics card load and frame rate on the pill during games |
+| Spotifast | Spotify inside the Music tab |
 | RustyFiles | The Files tile opens it instead of File Explorer |
+| VB-CABLE, which is a driver | A virtual microphone for what others hear |
 | A controller | Everything, without the keyboard |
 
 ## Controls
@@ -577,11 +597,13 @@ How this is built, and what stays your call, is in [SECURITY.md](SECURITY.md).
 
 ## Command line
 
-None of these opens the panel.
+None of these opens the panel; three open a window of their own.
 
 | Flag | What it prints or does |
 |---|---|
-| `--install`, `--uninstall`, `--autostart-status` | Starting at sign-in |
+| `--install`, `--uninstall`, `--autostart-status` | Installing without questions, and starting at sign-in or not |
+| `--setup`, `--extras`, `--remove` | Opens the setup window, the extras or the window for removing Tiddy |
+| `--make-setup <file>` | Packs this Tiddy and the helper beside it into one setup program |
 | `--go-back` | Puts back the version before the last update |
 | `--admin-on`, `--admin-off`, `--admin-status` | Administrator mode |
 | `--steam-admin-on`, `--steam-admin-off` | Keeping Steam running as administrator |
@@ -614,13 +636,14 @@ src/
   launch.rs    starting games with the right rights
   monitors.rs  displays and where the bar sits on each
   setup.rs     the first run on a new PC
+  installer.rs, extras.rs, setup_window.rs  installing, the extras, removing
 ```
 
 ```
 cargo test
 ```
 
-494 unit tests.
+Nearly 600 unit tests.
 
 ## License
 

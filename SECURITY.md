@@ -74,6 +74,26 @@ only when you press the button.
   that comes with Windows, and does not let a settings file or certificate
   list in your account change how it does so.
 
+## Installing and removing
+
+- **Setup needs no administrator rights** and does not ask for them. It writes
+  to the folder you choose, this account's part of the registry, the Start
+  menu and, if you want, the Desktop. Only a Tiddy that you have set to run as
+  administrator also has a copy under Program Files; Windows asks you before
+  that one is updated or removed.
+- **`TiddySetup.exe` is `tiddy.exe` with the helper put after its end.** What
+  it installs is the release's `tiddy.exe`, byte for byte.
+- **A folder outside your own files is made for you alone.** On a PC with
+  several accounts the others cannot change Tiddy there. If the folder is
+  there already, its access is left as it is.
+- **Extras come from their makers.** Tiddy starts winget with your ordinary
+  rights, the exact package name and winget's own source. winget checks the
+  download; the installers are the makers' own and may ask Windows for
+  administrator rights themselves. Nothing is ticked beforehand.
+- **Removing deletes only Tiddy's own files, by name.** Anything else in the
+  folder stays, and so does the folder then. Settings go only if you tick
+  that.
+
 ## What remains your call
 
 These follow from what the features are for. They are listed so the choice

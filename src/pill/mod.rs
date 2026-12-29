@@ -205,6 +205,8 @@ enum DesktopAction {
     CheckNow,
     /// Settings: back to the version before the last update.
     GoBack,
+    /// Settings: opens the window for other makers' programs.
+    Extras,
 }
 
 /// The choices for how long the pointer rests on the pill before the
@@ -216,6 +218,18 @@ const HOVER_CHOICES: [(Option<u32>, &str); 5] = [
     (Some(800), "0.8 s"),
     (None, "Click only"),
 ];
+
+/// Opens the window for other makers' programs, without administrator
+/// rights whatever rights Tiddy has: it starts their installers.
+fn open_extras() -> Result<(), String> {
+    let program = std::env::current_exe().map_err(|error| error.to_string())?;
+    let folder = program.parent().unwrap_or(Path::new("")).to_path_buf();
+    crate::launch::start_program_as_user(
+        &program,
+        &[crate::setup_window::EXTRAS_FLAG.to_owned()],
+        &folder,
+    )
+}
 
 /// The value after `current` in `choices`, going round. A value that is
 /// not among them is followed by the first.
@@ -2181,6 +2195,7 @@ impl PillApp {
                 switch("Steam as administrator", self.settings.steam_as_admin),
             ));
         }
+        rows.push((DesktopAction::Extras, choice("Extras", "Open")));
         rows.extend(self.update_rows());
         // Only there while something is hidden.
         let hidden = self.hidden_items().len();
@@ -2547,6 +2562,10 @@ impl PillApp {
             DesktopAction::Tasks | DesktopAction::TasksKey(_) | DesktopAction::TasksRefresh => {
                 self.change_tasks(action, now);
             }
+            DesktopAction::Extras => match open_extras() {
+                Ok(()) => self.close(false),
+                Err(error) => self.complain(error, now),
+            },
             DesktopAction::Update
             | DesktopAction::CheckUpdates
             | DesktopAction::CheckNow
