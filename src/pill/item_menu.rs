@@ -447,10 +447,8 @@ impl PillApp {
         if self.launch.control.is_some() {
             return self.say("A test copy does not open folders", now);
         }
-        match launch::open_as_user(folder.as_os_str()) {
-            Ok(()) => self.close(false),
-            Err(error) => self.complain(error, now),
-        }
+        let folder = folder.to_owned();
+        self.open_away("the folder", move || launch::open_as_user(folder.as_os_str()), now);
     }
 
     /// Once a frame: a second press that did not come in time is no longer

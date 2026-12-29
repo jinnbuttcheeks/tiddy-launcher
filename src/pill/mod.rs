@@ -13,6 +13,7 @@ mod hung;
 mod item_menu;
 mod music_tab;
 mod open_row;
+mod opening;
 mod others;
 pub mod panel;
 pub mod peek_screen;
@@ -530,6 +531,7 @@ pub struct PillApp {
     offer: reopen::ReopenOffer,
     /// The apps that are open, on Home.
     open_row: open_row::OpenRow,
+    opening: opening::Opening,
     /// What the Tasks tab's hotkeys asked for.
     tasks_asked: Receiver<hotkeys::Asked>,
     /// What others hear: the Sound tab's other page, and the sending.
@@ -782,6 +784,7 @@ impl PillApp {
             others: others::Others::default(),
             item_menu: None,
             open_row: open_row::OpenRow::default(),
+            opening: opening::Opening::default(),
             music: None,
             made_up_songs: false,
             pointer_leaves: false,
@@ -1404,6 +1407,7 @@ impl PillApp {
         // saved.
         self.rest_setup(self.time);
         self.item_menu = None;
+        self.opening.leave();
         self.tasks.leave();
         self.leave_hidden_page();
         self.admin_confirm.cancel();
@@ -1468,10 +1472,8 @@ impl PillApp {
             }
             self.refresh_admin_marks();
         }
-        match launch::game(game, &self.data_dir) {
-            Ok(_) => self.close(false),
-            Err(error) => self.complain(error, now),
-        }
+        let (wanted, data_dir) = (game.clone(), self.data_dir.clone());
+        self.open_away(&game.name, move || launch::game(&wanted, &data_dir).map(drop), now);
     }
 
     /// Opens `app` and closes the panel.
@@ -1488,16 +1490,16 @@ impl PillApp {
         if self.launch.control.is_some() {
             return self.say(format!("A test copy does not open {}", app.name), now);
         }
-        let result = if app.id == FILES_ID {
-            launch::open_as_user(app.shortcut.as_os_str())
-                .map_err(|_| format!("Files could not be opened: {}", app.shortcut.display()))
-        } else {
-            launch::app(app, &self.data_dir)
+        let (wanted, data_dir) = (app.clone(), self.data_dir.clone());
+        let job = move || {
+            if wanted.id == FILES_ID {
+                launch::open_as_user(wanted.shortcut.as_os_str())
+                    .map_err(|_| format!("Files could not be opened: {}", wanted.shortcut.display()))
+            } else {
+                launch::app(&wanted, &data_dir)
+            }
         };
-        match result {
-            Ok(()) => self.close(false),
-            Err(error) => self.complain(error, now),
-        }
+        self.open_away(&app.name, job, now);
     }
 
     // ----- administrator rights -------------------------------------------
@@ -1699,6 +1701,7 @@ impl PillApp {
     /// administrator rights.
     fn follow_admin(&mut self, now: f64) {
         self.follow_item_menu();
+        self.follow_opening(now);
         if self.admin_confirm.is_armed() {
             let focused = self.focused_item().map(|(key, _)| key);
             if self.admin_confirm.follow(focused.as_deref(), now) {
@@ -2623,16 +2626,12 @@ impl PillApp {
                 crate::diagnostics::set_logging(self.settings.diagnostic_log);
             }
             DesktopAction::ShowDiagnostics => match crate::diagnostics::save() {
-                Some(folder) => match launch::open_as_user_anyway(folder.as_os_str()) {
-                    Ok(()) => self.close(false),
-                    Err(error) => self.complain(error, now),
-                },
+                Some(folder) => {
+                    self.open_away("the folder", move || launch::open_as_user_anyway(folder.as_os_str()), now);
+                }
                 None => self.say("The diagnostic file could not be written", now),
             },
-            DesktopAction::Extras => match open_extras() {
-                Ok(()) => self.close(false),
-                Err(error) => self.complain(error, now),
-            },
+            DesktopAction::Extras => self.open_away("the extras", open_extras, now),
             DesktopAction::Update
             | DesktopAction::CheckUpdates
             | DesktopAction::CheckNow

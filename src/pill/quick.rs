@@ -189,13 +189,12 @@ impl PillApp {
                 self.peek.show(id);
             }
             Command::Folder(folder) => {
-                let opened = folder_path(folder)
-                    .ok_or_else(|| "Windows does not say where that folder is".to_owned())
-                    .and_then(|path| launch::open_as_user(path.as_os_str()));
-                match opened {
-                    Ok(()) => self.close(false),
-                    Err(error) => self.complain(error, now),
-                }
+                let job = move || {
+                    folder_path(folder)
+                        .ok_or_else(|| "Windows does not say where that folder is".to_owned())
+                        .and_then(|path| launch::open_as_user(path.as_os_str()))
+                };
+                self.open_away("the folder", job, now);
             }
             // A test copy never closes the owner's apps, as it never
             // restarts the PC.
