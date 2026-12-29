@@ -318,6 +318,9 @@ impl Layout {
     }
 }
 
+/// Items by key, each with its column and row.
+pub type Cells = Vec<(String, (u32, u32))>;
+
 /// Whether every item of `wanted` on this display and mode is in the same
 /// cell in `found`: RustyFiles kept the layout Tiddy wrote.
 pub fn cells_kept(wanted: &Layout, found: &str, display: &str, mode: &str) -> bool {
@@ -347,7 +350,7 @@ pub fn put_back_text(
     old: &str,
     display: &str,
     mode: &str,
-) -> Result<(String, Vec<(String, (u32, u32))>), String> {
+) -> Result<(String, Cells), String> {
     let mut layout = Layout::parse(read)?;
     let old = Layout::parse(old)?;
     if layout.auto_arrange() {
