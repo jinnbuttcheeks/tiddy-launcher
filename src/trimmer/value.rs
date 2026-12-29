@@ -128,6 +128,29 @@ impl Value {
         )
     }
 
+    /// Whether this is a state `target` usually has while it is on, which is
+    /// what it had if the trimmer turned it off. A record any program could
+    /// have written is held to this, so that the worst it can bring about is
+    /// that a catalog item is on.
+    pub fn is_usual_for(&self, target: &Target) -> bool {
+        self.fits(target)
+            && self.is_writable()
+            && self.is_on_for(target)
+            && match (self, target) {
+                (Value::Service { start, delayed }, _) => !delayed || *start == START_AUTOMATIC,
+                (Value::Setting { data: Some(data) }, Target::Setting { value, .. }) => {
+                    match value.as_str() {
+                        // From enhanced to full.
+                        "AllowTelemetry" => matches!(data, 1..=3),
+                        // The peer-to-peer modes, and the two without.
+                        "DODownloadMode" => matches!(data, 1..=3 | 99 | 100),
+                        _ => *data <= 1,
+                    }
+                }
+                _ => true,
+            }
+    }
+
     /// Whether this is a state the trimmer is willing to write. The journal
     /// is an ordinary file, so a value read from it is checked before the
     /// helper acts on it.
@@ -317,6 +340,39 @@ mod tests {
             .is_writable()
         );
         assert!(!Value::Packaged { state: 9 }.is_writable());
+    }
+
+    #[test]
+    fn a_record_anyone_could_write_can_only_turn_an_item_on() {
+        let catalog = crate::trimmer::catalog::Catalog::shipped();
+        let usual = |id: &str, value: Value| value.is_usual_for(&catalog.get(id).unwrap().target);
+        let service = |start, delayed| Value::Service { start, delayed };
+        let setting = |data| Value::Setting { data };
+        assert!(usual("service.update-orchestrator", service(2, true)));
+        assert!(usual("service.search-index", service(3, false)));
+        // Neither turned off for good, nor in a state it was not on in.
+        for (start, delayed) in [(4, false), (3, false), (3, true), (0, false)] {
+            assert!(!usual(
+                "service.update-orchestrator",
+                service(start, delayed)
+            ));
+        }
+        assert!(usual("task.device-census", Value::Task { enabled: true }));
+        assert!(!usual("task.device-census", Value::Task { enabled: false }));
+        for id in [
+            "setting.telemetry",
+            "setting.delivery-optimization",
+            "setting.recall",
+            "setting.visual-studio-telemetry",
+        ] {
+            assert!(usual(id, setting(None)), "{id}");
+            assert!(!usual(id, setting(Some(0xDEAD_BEEF))), "{id}");
+        }
+        assert!(usual("setting.telemetry", setting(Some(3))));
+        assert!(!usual("setting.telemetry", setting(Some(0))));
+        assert!(usual("setting.delivery-optimization", setting(Some(100))));
+        assert!(!usual("setting.recall", setting(Some(1))));
+        assert!(!usual("setting.recall", service(2, false)));
     }
 
     #[test]

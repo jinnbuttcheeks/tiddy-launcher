@@ -9,11 +9,19 @@
 //! can open. The helper understands four requests and nothing else:
 //! `apply <catalog id>`, `revert <catalog id>`, `restore-all` and `report`.
 //! It never takes a command line, a path or a registry key from the
-//! launcher, and every value it writes comes from the catalog built into it
-//! or from a journal record it has checked.
+//! launcher.
+//!
+//! It asks who is calling, but any program of the owner's can start the
+//! launcher and act through it, so the four requests are taken to be open
+//! to all of them. The worst that can come of one is that a catalog item is
+//! turned off or on. Every value the helper writes comes from the catalog
+//! built into it, from its own record, or from an older record that says
+//! what is usual for the item. It writes files only in [`records_folder`],
+//! which other programs cannot change, and nothing a caller sent goes into
+//! them.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -34,6 +42,14 @@ pub const EXE: &str = "tiddy-helper.exe";
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
 /// The longest the helper ever runs.
 const LIFETIME: Duration = Duration::from_secs(600);
+/// The longest request, in bytes.
+const LONGEST_REQUEST: usize = 200;
+/// The longest line of a reply, in bytes.
+const LONGEST_REPLY: usize = 16 * 1024;
+/// The helper's log, in its own folder, and the size at which it is begun
+/// anew.
+const LOG: &str = "helper.log";
+const LARGEST_LOG: u64 = 64 * 1024;
 
 /// A request the helper accepts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +76,7 @@ impl Request {
 /// requests, with an id from the catalog where one is needed, is refused.
 pub fn parse(line: &str, catalog: &Catalog) -> Result<Request, String> {
     let refuse = || "not a request the helper accepts".to_owned();
-    if line.len() > 200 {
+    if line.len() > LONGEST_REQUEST {
         return Err(refuse());
     }
     let known = |id: &str| {
@@ -93,6 +109,7 @@ fn outcome_line(id: &str, outcome: &Outcome) -> String {
             format!("{id}: {} -> {}", before.describe(), after.describe())
         }
         Outcome::NoChange(value) => format!("{id}: left as it was, {}", value.describe()),
+        Outcome::Gone => format!("{id}: no longer on this PC, so nothing to put back"),
     }
 }
 
@@ -162,17 +179,39 @@ fn send(out: &mut impl Write, reply: &Reply) -> std::io::Result<()> {
     out.flush()
 }
 
+/// Reads one line, without its end. `None` when there is no more. A line of
+/// more than `longest` bytes is an error, found without reading further:
+/// what is on the other end may never send the end of one.
+fn read_line(input: &mut impl BufRead, longest: usize) -> std::io::Result<Option<String>> {
+    let mut line = Vec::new();
+    // Room for the line's end, which may be two bytes.
+    input
+        .take(longest as u64 + 2)
+        .read_until(b'\n', &mut line)?;
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let end = line
+        .iter()
+        .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
+        .map_or(0, |last| last + 1);
+    line.truncate(end);
+    let refused = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why);
+    if line.len() > longest {
+        return Err(refused("a line is too long"));
+    }
+    String::from_utf8(line)
+        .map(Some)
+        .map_err(|_| refused("a line is not text"))
+}
+
 /// Reads one reply from the pipe.
 fn receive(input: &mut impl BufRead) -> Result<Reply, String> {
     let mut reply = Reply::default();
     loop {
-        let mut line = String::new();
-        let read = input
-            .read_line(&mut line)
-            .map_err(|error| format!("the helper stopped answering: {error}"))?;
-        if read == 0 {
-            return Err("the helper stopped answering".to_owned());
-        }
+        let line = read_line(input, LONGEST_REPLY)
+            .map_err(|error| format!("the helper stopped answering: {error}"))?
+            .ok_or("the helper stopped answering")?;
         let line = line.trim_end();
         if let Some(text) = line.strip_prefix("| ") {
             reply.lines.push(text.to_owned());
@@ -187,12 +226,36 @@ fn receive(input: &mut impl BufRead) -> Result<Reply, String> {
 
 // ----- the launcher's side ----------------------------------------------------
 
+/// Program Files, from Windows itself: the environment can be changed by any
+/// program, and what is put there runs with admin rights.
+fn program_files() -> Option<PathBuf> {
+    crate::apps::known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles)
+}
+
 /// Where the helper is installed.
 pub fn installed_path() -> PathBuf {
-    let base = std::env::var_os("ProgramFiles")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-    base.join("Tiddy").join(EXE)
+    program_files()
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+        .join("Tiddy")
+        .join(EXE)
+}
+
+/// The folder for what is recorded with admin rights: Tiddy's own under
+/// Program Files. A folder made there takes on the rule that administrators
+/// may write to it and everyone else may only read it.
+pub fn records_folder() -> Option<PathBuf> {
+    program_files().map(|base| base.join(autostart::name()))
+}
+
+/// Whether the helper has to be set up before a change can be made. A Tiddy
+/// that has admin rights itself never uses it.
+pub fn setup_wanted(
+    elevated: bool,
+    needs_admin: bool,
+    first_change: bool,
+    installed: impl FnOnce() -> bool,
+) -> bool {
+    !elevated && (needs_admin || first_change) && !installed()
 }
 
 /// Whether the helper and its task are in place.
@@ -203,8 +266,46 @@ pub fn is_installed() -> bool {
 }
 
 /// Starts the helper and sends it `requests`, one after another. Returns
-/// one reply per request.
-pub fn ask(requests: &[Request]) -> Result<Vec<Reply>, String> {
+/// one reply per request, and if it stopped before the last one, those that
+/// came and why there are no more.
+pub fn ask(requests: &[Request]) -> (Vec<Reply>, Option<String>) {
+    let connected = connect().and_then(|pipe| {
+        let writer = pipe
+            .try_clone()
+            .map_err(|error| format!("The pipe could not be used: {error}"))?;
+        Ok((BufReader::new(pipe), writer))
+    });
+    match connected {
+        Ok((mut reader, mut writer)) => exchange(&mut reader, &mut writer, requests),
+        Err(error) => (Vec::new(), Some(error)),
+    }
+}
+
+fn exchange(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    requests: &[Request],
+) -> (Vec<Reply>, Option<String>) {
+    let mut replies = Vec::new();
+    for request in requests {
+        let reply = writeln!(writer, "{}", request.line())
+            .and_then(|()| writer.flush())
+            .map_err(|error| format!("The admin helper stopped listening: {error}"))
+            .and_then(|()| receive(reader));
+        match reply {
+            Ok(reply) => replies.push(reply),
+            Err(error) => return (replies, Some(error)),
+        }
+    }
+    (replies, None)
+}
+
+/// Starts the helper and connects to it.
+fn connect() -> Result<File, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
     if !is_installed() {
         return Err("The admin helper is not set up yet.".to_owned());
     }
@@ -220,18 +321,18 @@ pub fn ask(requests: &[Request]) -> Result<Vec<Reply>, String> {
             Err(error) => return Err(format!("The admin helper did not answer: {error}")),
         }
     };
-    let mut writer = pipe
-        .try_clone()
-        .map_err(|error| format!("The pipe could not be used: {error}"))?;
-    let mut reader = BufReader::new(pipe);
-    let mut replies = Vec::new();
-    for request in requests {
-        writeln!(writer, "{}", request.line())
-            .and_then(|()| writer.flush())
-            .map_err(|error| format!("The admin helper stopped listening: {error}"))?;
-        replies.push(receive(&mut reader)?);
-    }
-    Ok(replies)
+    // Any program can make a pipe of that name first, and answer that all
+    // went well.
+    let mut id = 0_u32;
+    // SAFETY: the handle belongs to `pipe`, which outlives the call, and the
+    // id is written into a local.
+    unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut id) }
+        .map_err(|error| error.to_string())
+        .and_then(|()| program_of(id))
+        .ok()
+        .filter(|program| autostart::same_file(program, &installed_path()))
+        .ok_or("Another program answered in place of the admin helper.")?;
+    Ok(pipe)
 }
 
 // ----- setting the helper up --------------------------------------------------
@@ -339,6 +440,14 @@ pub fn uninstall_elevated() -> Result<(), String> {
     if target.is_file() {
         std::fs::remove_file(&target).map_err(|error| error.to_string())?;
     }
+    if let Some(folder) = records_folder() {
+        let _ = std::fs::remove_file(folder.join(LOG));
+        // The record goes only once there is nothing left to put back.
+        let journal = Journal::in_data_folders(&crate::store::data_dir());
+        if journal.outstanding().is_empty() {
+            let _ = std::fs::remove_file(folder.join(super::journal::FILE));
+        }
+    }
     if let Some(folder) = target.parent() {
         let _ = std::fs::remove_dir(folder);
     }
@@ -440,10 +549,9 @@ pub(crate) fn own_sid() -> Result<String, String> {
     }
 }
 
-/// The program on the other end of the pipe.
-fn client_path(pipe: windows::Win32::Foundation::HANDLE) -> Result<PathBuf, String> {
+/// The program that runs as process `id`.
+fn program_of(id: u32) -> Result<PathBuf, String> {
     use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
@@ -453,8 +561,6 @@ fn client_path(pipe: windows::Win32::Foundation::HANDLE) -> Result<PathBuf, Stri
     // SAFETY: the process handle is opened and closed here, and the name
     // is written into a local buffer whose length is passed in.
     unsafe {
-        let mut id = 0_u32;
-        GetNamedPipeClientProcessId(pipe, &mut id).map_err(|error| error.to_string())?;
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id)
             .map_err(|error| error.to_string())?;
         let mut buffer = [0_u16; 1024];
@@ -484,8 +590,8 @@ fn listen() -> Result<File, String> {
     use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-        PIPE_TYPE_BYTE, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows::core::HSTRING;
 
@@ -534,11 +640,18 @@ fn listen() -> Result<File, String> {
         {
             return Err(format!("nothing connected: {error}"));
         }
-        // Only the installed launcher is answered.
-        let caller = client_path(pipe)?;
-        let launcher = autostart::install_path().ok_or("the launcher's path is unknown")?;
-        if !autostart::same_file(&caller, &launcher) {
-            return Err(format!("{} is not the launcher", caller.display()));
+        // Only the installed launcher is answered, from either place it may
+        // be in. This keeps mistakes out rather than attacks: where it is
+        // installed is on record where any program can change it.
+        let mut id = 0_u32;
+        GetNamedPipeClientProcessId(pipe, &mut id).map_err(|error| error.to_string())?;
+        let caller = program_of(id)?;
+        let known = [autostart::install_path(), autostart::admin_install_path()]
+            .into_iter()
+            .flatten()
+            .any(|launcher| autostart::same_file(&caller, &launcher));
+        if !known {
+            return Err("the program that connected is not the launcher".to_owned());
         }
         Ok(file)
     }
@@ -566,22 +679,47 @@ pub fn serve(data_dir: &Path) -> Result<(), String> {
     let pipe = listen()?;
     connected.store(true, std::sync::atomic::Ordering::SeqCst);
     let catalog = Catalog::shipped();
-    let mut trimmer = Trimmer::new(&catalog, Windows, Journal::in_data_folders(data_dir));
+    let mut trimmer = Trimmer::new(&catalog, Windows, Journal::for_helper(data_dir)?);
     let mut writer = pipe.try_clone().map_err(|error| error.to_string())?;
-    for line in BufReader::new(pipe).lines() {
-        let Ok(line) = line else { break };
-        let reply = match parse(line.trim_end(), &catalog) {
-            Ok(request) => carry_out(&mut trimmer, &request),
+    answer(&mut trimmer, &mut BufReader::new(pipe), &mut writer);
+    Ok(())
+}
+
+/// Answers requests until there are no more, or one is not even a line of a
+/// request's length.
+fn answer<S: System>(trimmer: &mut Trimmer<'_, S>, input: &mut impl BufRead, out: &mut impl Write) {
+    while let Ok(Some(line)) = read_line(input, LONGEST_REQUEST) {
+        let reply = match parse(line.trim_end(), trimmer.catalog) {
+            Ok(request) => carry_out(trimmer, &request),
             Err(error) => Reply {
                 lines: Vec::new(),
                 error: Some(error),
             },
         };
-        if send(&mut writer, &reply).is_err() {
+        if send(out, &reply).is_err() {
             break;
         }
     }
-    Ok(())
+}
+
+/// Notes why the helper stopped. It has no window and no console, so its log
+/// is the only place a failure can be seen. The log is in its own folder,
+/// never in the owner's, where a link could lead the helper to any file.
+pub fn log_failure(error: &str) {
+    if let Some(folder) = records_folder() {
+        let _ = log_in(&folder, error);
+    }
+}
+
+fn log_in(folder: &Path, error: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let file = folder.join(LOG);
+    // Any program can start the helper as often as it likes.
+    if std::fs::metadata(&file).is_ok_and(|about| about.len() >= LARGEST_LOG) {
+        std::fs::remove_file(&file)?;
+    }
+    let mut log = OpenOptions::new().create(true).append(true).open(file)?;
+    writeln!(log, "{} {error}", super::journal::now_text())
 }
 
 #[cfg(test)]
@@ -681,6 +819,87 @@ mod tests {
             assert_eq!(&receive(&mut reader).unwrap(), reply);
         }
         assert!(receive(&mut reader).is_err());
+    }
+
+    #[test]
+    fn a_line_without_end_is_given_up_early() {
+        /// Sends the same byte for ever, and counts them.
+        struct Endless(usize);
+        impl Read for Endless {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                buffer.fill(b'x');
+                self.0 += buffer.len();
+                Ok(buffer.len())
+            }
+        }
+        let mut input = BufReader::with_capacity(64, Endless(0));
+        assert!(read_line(&mut input, LONGEST_REQUEST).is_err());
+        assert!(input.get_ref().0 < 1000);
+
+        let mut input = BufReader::new("report\r\napply x\n\nlast".as_bytes());
+        let mut lines = Vec::new();
+        while let Some(line) = read_line(&mut input, 7).unwrap() {
+            lines.push(line);
+        }
+        assert_eq!(lines, ["report", "apply x", "", "last"]);
+        assert!(read_line(&mut "apply xy\n".as_bytes(), 7).is_err());
+        assert!(read_line(&mut [0xFF, b'\n'].as_slice(), 7).is_err());
+    }
+
+    #[test]
+    fn the_helper_answers_each_request_and_stops_at_an_endless_one() {
+        let catalog = Catalog::parse(CATALOG).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&[dir.path().to_path_buf()]);
+        let mut trimmer = Trimmer::new(&catalog, FakeSystem::default(), journal);
+        let sent = format!("report\nformat c:\n{}\nreport\n", "x".repeat(5000));
+        let mut out = Vec::new();
+        answer(&mut trimmer, &mut BufReader::new(sent.as_bytes()), &mut out);
+        let mut out = BufReader::new(out.as_slice());
+        assert_eq!(receive(&mut out).unwrap().error, None);
+        assert!(receive(&mut out).unwrap().error.is_some());
+        assert!(receive(&mut out).is_err());
+    }
+
+    #[test]
+    fn replies_that_came_are_kept_when_the_helper_stops() {
+        let reply = Reply {
+            lines: vec!["service.updater: Automatic -> Manual".into()],
+            error: None,
+        };
+        let mut wire = Vec::new();
+        send(&mut wire, &reply).unwrap();
+        let requests = [
+            Request::Apply("service.updater".into()),
+            Request::Apply("task.census".into()),
+        ];
+        let mut sent = Vec::new();
+        let (replies, error) = exchange(&mut wire.as_slice(), &mut sent, &requests);
+        assert_eq!(replies, [reply]);
+        assert!(error.is_some());
+        assert_eq!(sent, b"apply service.updater\napply task.census\n");
+    }
+
+    #[test]
+    fn the_helper_is_set_up_only_for_a_tiddy_without_admin_rights() {
+        let wanted = |elevated, needs_admin, first, there| {
+            setup_wanted(elevated, needs_admin, first, || there)
+        };
+        assert!(wanted(false, true, false, false));
+        assert!(wanted(false, false, true, false));
+        assert!(!wanted(false, true, true, true));
+        assert!(!wanted(false, false, false, false));
+        assert!(!wanted(true, true, true, false));
+    }
+
+    #[test]
+    fn the_log_never_grows_without_end() {
+        let dir = tempfile::tempdir().unwrap();
+        for _ in 0..100 {
+            log_in(dir.path(), &"x".repeat(2000)).unwrap();
+        }
+        let size = std::fs::metadata(dir.path().join(LOG)).unwrap().len();
+        assert!(size > 0 && size < LARGEST_LOG + 3000);
     }
 
     #[test]

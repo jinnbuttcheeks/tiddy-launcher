@@ -109,7 +109,12 @@ impl Target {
     /// Whether changing this needs admin rights, and so the helper.
     pub fn needs_admin(&self) -> bool {
         match self {
-            Target::Startup { hive, .. } | Target::Setting { hive, .. } => *hive == Hive::Machine,
+            Target::Startup { hive, .. } => *hive == Hive::Machine,
+            // Windows lets only administrators write policies, the user's
+            // own included.
+            Target::Setting { hive, key, .. } => {
+                *hive == Hive::Machine || key.to_lowercase().starts_with(r"software\policies\")
+            }
             Target::Packaged { .. } => false,
             Target::Service { .. } | Target::Task { .. } => true,
         }
@@ -396,6 +401,15 @@ mod tests {
         };
         assert!(setting(Hive::Machine).needs_admin());
         assert!(!setting(Hive::User).needs_admin());
+    }
+
+    #[test]
+    fn a_users_policy_needs_the_helper_because_only_administrators_can_write_there() {
+        let catalog = Catalog::shipped();
+        let copilot = &catalog.get("setting.copilot").unwrap().target;
+        assert!(copilot.needs_admin());
+        let tips = &catalog.get("setting.tips").unwrap().target;
+        assert!(!tips.needs_admin());
     }
 
     #[test]

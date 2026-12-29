@@ -2710,7 +2710,12 @@ impl PillApp {
             // only it can make the restore point.
             let first_change =
                 !trimmer::journal::Journal::in_data_folders(&data_dir).has_restore_point();
-            let ready = if (needs_admin || first_change) && !trimmer::helper::is_installed() {
+            let ready = if trimmer::helper::setup_wanted(
+                trimmer::windows::is_elevated(),
+                needs_admin,
+                first_change,
+                trimmer::helper::is_installed,
+            ) {
                 trimmer::helper::install().map(|_| ())
             } else {
                 Ok(())

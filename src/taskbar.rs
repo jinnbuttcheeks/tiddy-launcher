@@ -6,7 +6,8 @@
 //! 2. It hides the taskbar's window on every display, so the taskbar does not
 //!    slide out when the pointer touches the edge.
 //! 3. It puts an invisible one-pixel "guard" window along the bottom of every
-//!    display other than the primary one.
+//!    display other than the primary one, and moves them when the displays
+//!    change.
 //!
 //! The guard is there because of step 2. With its taskbar hidden, a display
 //! showing one maximized window has nothing else on it, and Windows then
@@ -19,26 +20,30 @@
 //!
 //! Showing reverses all three and puts auto-hide back to what it was. The
 //! taskbar is hidden only while Tiddy is running: every way of closing Tiddy
-//! calls [`restore_on_exit`].
+//! calls [`restore_on_exit`], a crash calls [`restore_after_panic`], and
+//! signing out does the same. A Tiddy that is ended by force can do none of
+//! that, so the taskbar's window carries a mark while Tiddy hides it, and
+//! [`undo_leftover`] at the next start goes by that.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, FindWindowW, GetMessageW,
-    IsWindowVisible, LWA_ALPHA, MSG, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SetLayeredWindowAttributes, ShowWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
+    GetMessageW, GetPropW, IsWindowVisible, LWA_ALPHA, MSG, RegisterClassW, RemovePropW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetLayeredWindowAttributes,
+    SetPropW, SetWindowPos, ShowWindow, ShowWindowAsync, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
+
+use crate::monitors::{self, Display};
 
 /// True while Tiddy has the taskbar hidden.
 static HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -52,6 +57,14 @@ static FULL_SCREEN: AtomicBool = AtomicBool::new(false);
 static GUARDS_STARTED: AtomicBool = AtomicBool::new(false);
 /// Handles of the guard windows.
 static GUARDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// The primary taskbar's window that auto-hide was last turned on for, or 0.
+static HIDDEN_BAR: AtomicIsize = AtomicIsize::new(0);
+/// Held while the taskbar is hidden or shown, so that a look at it from
+/// before it is shown cannot hide it again after.
+static CHANGING: Mutex<()> = Mutex::new(());
+/// The mark on the primary taskbar's window while Tiddy has it hidden. It
+/// goes with the window, so it is there exactly as long as it is true.
+const MARK: PCWSTR = w!("Tiddy.TaskbarHidden");
 
 /// A rectangle in screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +80,63 @@ pub fn guard_area(display: Area) -> Area {
     Area {
         top: display.bottom - 1,
         ..display
+    }
+}
+
+/// Where the guards go: one on every display but the primary one.
+pub fn guard_areas(displays: &[Display]) -> Vec<Area> {
+    displays
+        .iter()
+        .filter(|display| !display.primary)
+        .map(|display| {
+            guard_area(Area {
+                left: display.monitor.left,
+                top: display.monitor.top,
+                right: display.monitor.right,
+                bottom: display.monitor.bottom,
+            })
+        })
+        .collect()
+}
+
+/// What has to be done again to keep the taskbar hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Again {
+    Nothing,
+    /// A bar shows: hide the bars' windows.
+    Bars,
+    /// Explorer has made a new taskbar, which knows nothing of auto-hide:
+    /// everything.
+    Everything,
+}
+
+/// What to do about the taskbar as it is now. `hidden_bar` is the primary
+/// taskbar's window as of when it was hidden, 0 if there was none, and
+/// `bar` the one there is now. `any_shows` is whether a taskbar shows on
+/// any display.
+///
+/// Auto-hide is only turned on again for a new window: turning it on makes
+/// Windows show the taskbar for a moment.
+pub fn what_again(hidden_bar: isize, bar: Option<isize>, any_shows: bool) -> Again {
+    match bar {
+        Some(bar) if bar != hidden_bar => Again::Everything,
+        _ if any_shows => Again::Bars,
+        _ => Again::Nothing,
+    }
+}
+
+/// The mark's value, which says whether auto-hide was on before. It is
+/// never 0, which stands for no mark.
+fn mark(auto_hide_before: bool) -> isize {
+    if auto_hide_before { 2 } else { 1 }
+}
+
+/// What a mark says auto-hide was before, if it is one of Tiddy's.
+fn read_mark(mark: isize) -> Option<bool> {
+    match mark {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
     }
 }
 
@@ -105,34 +175,9 @@ fn bars() -> Vec<HWND> {
     primary_bar().into_iter().chain(secondary_bars()).collect()
 }
 
-/// The display a window is on.
-fn display_of(window: HWND) -> Option<Area> {
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `info` is a correctly sized, writable MONITORINFO.
-    unsafe {
-        GetMonitorInfoW(
-            MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
-            &mut info,
-        )
-    }
-    .as_bool()
-    .then(|| {
-        let RECT {
-            left,
-            top,
-            right,
-            bottom,
-        } = info.rcMonitor;
-        Area {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    })
+fn shows(window: HWND) -> bool {
+    // SAFETY: IsWindowVisible accepts any handle.
+    unsafe { IsWindowVisible(window) }.as_bool()
 }
 
 fn app_bar_message(message: u32, auto_hide: bool) -> usize {
@@ -175,19 +220,106 @@ unsafe extern "system" fn guard_proc(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
-/// Creates one guard window per secondary display, on a thread that then
-/// runs their message loop for the life of the process. They start hidden.
+/// The window that hears of a change of displays and of signing out, which
+/// Windows tells every window. It never shows itself. The guards cannot do
+/// this: with one display there are none.
+unsafe extern "system" fn listener_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_DISPLAYCHANGE => place_guards(),
+        // Nothing else runs once every window has answered this.
+        WM_ENDSESSION if wparam.0 != 0 => restore_at_once(),
+        _ => {}
+    }
+    // SAFETY: forwarding the unmodified arguments Windows passed in.
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// One guard window at `area`, hidden. `None` if Windows refuses.
+fn make_guard(area: Area) -> Option<HWND> {
+    // SAFETY: the class was registered by `start_guards` on this thread, with
+    // static strings and a procedure that lives for the whole program.
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        // Click-through, never focused, absent from the taskbar and
+        // Alt+Tab, and all but fully transparent.
+        let window = CreateWindowExW(
+            WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOPMOST,
+            w!("TiddyDisplayGuard"),
+            w!(""),
+            WS_POPUP,
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .ok()?;
+        let _ = SetLayeredWindowAttributes(window, COLORREF(0), 1, LWA_ALPHA);
+        Some(window)
+    }
+}
+
+/// Gives every display but the primary one its guard, as the displays are
+/// now. Runs on the guards' own thread, which made them.
+fn place_guards() {
+    let areas = guard_areas(&monitors::displays());
+    let mut guards = GUARDS.lock().map(|guards| guards.clone()).unwrap_or_default();
+    let spare = guards.split_off(areas.len().min(guards.len()));
+    for (guard, area) in guards.iter().zip(&areas) {
+        // SAFETY: the handle is one of this thread's own windows.
+        unsafe {
+            let _ = SetWindowPos(
+                HWND(*guard as *mut _),
+                None,
+                area.left,
+                area.top,
+                area.right - area.left,
+                area.bottom - area.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+    let more = areas.iter().skip(guards.len()).copied();
+    let more: Vec<isize> = more
+        .filter_map(make_guard)
+        .map(|window| window.0 as isize)
+        .collect();
+    guards.extend(more);
+    // The list is changed before a window goes, so that no other thread
+    // finds one in it that is no more.
+    if let Ok(mut list) = GUARDS.lock() {
+        *list = guards;
+    }
+    for guard in spare {
+        // SAFETY: the handle is one of this thread's own windows.
+        unsafe {
+            let _ = DestroyWindow(HWND(guard as *mut _));
+        }
+    }
+    refresh_guards();
+}
+
+/// Creates the guard windows on a thread that then runs their message loop
+/// for the life of the process. They start hidden.
 fn start_guards() {
     if GUARDS_STARTED.swap(true, Ordering::Relaxed) {
         return;
     }
-    let displays: Vec<Area> = secondary_bars()
-        .into_iter()
-        .filter_map(display_of)
-        .collect();
-    crate::quiet::spawn("tiddy-taskbar-guards", move || {
-        // SAFETY: the class and every window are created and used on this
-        // thread only, with static strings and a procedure that lives for the
+    crate::quiet::spawn("tiddy-taskbar-guards", || {
+        // SAFETY: the classes and every window are created and used on this
+        // thread only, with static strings and procedures that live for the
         // whole program.
         unsafe {
             let instance = GetModuleHandleW(None).unwrap_or_default();
@@ -198,36 +330,27 @@ fn start_guards() {
                 ..Default::default()
             };
             RegisterClassW(&class);
-            for display in displays {
-                let area = guard_area(display);
-                // Click-through, never focused, absent from the taskbar and
-                // Alt+Tab, and all but fully transparent.
-                let created = CreateWindowExW(
-                    WS_EX_LAYERED
-                        | WS_EX_TRANSPARENT
-                        | WS_EX_TOOLWINDOW
-                        | WS_EX_NOACTIVATE
-                        | WS_EX_TOPMOST,
-                    w!("TiddyDisplayGuard"),
-                    w!(""),
-                    WS_POPUP,
-                    area.left,
-                    area.top,
-                    area.right - area.left,
-                    area.bottom - area.top,
-                    None,
-                    None,
-                    Some(instance.into()),
-                    None,
-                );
-                if let Ok(window) = created {
-                    let _ = SetLayeredWindowAttributes(window, COLORREF(0), 1, LWA_ALPHA);
-                    if let Ok(mut guards) = GUARDS.lock() {
-                        guards.push(window.0 as isize);
-                    }
-                }
-            }
-            refresh_guards();
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(listener_proc),
+                lpszClassName: w!("TiddyDisplayListener"),
+                ..class
+            });
+            // Before the guards, so that no change in between is missed.
+            let _ = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("TiddyDisplayListener"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            );
+            place_guards();
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).as_bool() {
                 DispatchMessageW(&message);
@@ -284,16 +407,14 @@ pub fn guards_showing() -> usize {
     GUARDS.lock().map_or(0, |guards| {
         guards
             .iter()
-            // SAFETY: IsWindowVisible accepts any handle.
-            .filter(|guard| unsafe { IsWindowVisible(HWND(**guard as *mut _)) }.as_bool())
+            .filter(|guard| shows(HWND(**guard as *mut _)))
             .count()
     })
 }
 
 /// True when the primary taskbar's window is showing.
 pub fn is_visible() -> bool {
-    // SAFETY: IsWindowVisible accepts any handle.
-    primary_bar().is_some_and(|bar| unsafe { IsWindowVisible(bar) }.as_bool())
+    primary_bar().is_some_and(shows)
 }
 
 /// True while Tiddy has the taskbar hidden.
@@ -308,23 +429,12 @@ pub fn hide(auto_hide_before: bool) {
     HIDDEN.store(true, Ordering::Relaxed);
     // A watching thread already running starts looking again.
     crate::quiet::ring();
-    set_auto_hide(true);
-    set_bars_visible(false);
+    hide_bars();
     start_guards();
     refresh_guards();
-    // Turning auto-hide on makes Windows redraw the taskbar a moment later,
-    // which shows it again. Hide it a few more times over the next second so
-    // it goes away at once instead of waiting for the slower check below.
-    std::thread::spawn(|| {
-        for delay_ms in [80, 150, 300, 500] {
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            if HIDDEN.load(Ordering::Relaxed) {
-                set_bars_visible(false);
-            }
-        }
-    });
-    // Windows also shows the taskbar again by itself now and then, so keep
-    // checking for as long as it is meant to be hidden.
+    // Windows also shows the taskbar again by itself now and then, and
+    // Explorer makes a new one when it restarts, so keep checking for as
+    // long as it is meant to be hidden.
     if !WATCHING.swap(true, Ordering::Relaxed) {
         crate::quiet::spawn("tiddy-taskbar-watch", || {
             crate::quiet::background_thread();
@@ -335,11 +445,72 @@ pub fn hide(auto_hide_before: bool) {
                     FULL_SCREEN.load(Ordering::Relaxed),
                 ));
                 crate::quiet::count(crate::quiet::Source::TaskbarCheck);
-                if HIDDEN.load(Ordering::Relaxed) && is_visible() {
-                    set_bars_visible(false);
+                if !HIDDEN.load(Ordering::Relaxed) {
+                    continue;
+                }
+                match what_again(
+                    HIDDEN_BAR.load(Ordering::Relaxed),
+                    primary_bar().map(|bar| bar.0 as isize),
+                    bars().into_iter().any(shows),
+                ) {
+                    Again::Nothing => {}
+                    Again::Bars => hide_bars_again(),
+                    Again::Everything => hide_bars(),
                 }
             }
         });
+    }
+}
+
+/// Hides the taskbar's windows, unless they are to show by now.
+fn hide_bars_again() {
+    let _one_at_a_time = CHANGING.lock();
+    if HIDDEN.load(Ordering::Relaxed) {
+        set_bars_visible(false);
+    }
+}
+
+/// Turns auto-hide on and hides the taskbar's windows, unless they are to
+/// show by now.
+fn hide_bars() {
+    let one_at_a_time = CHANGING.lock();
+    if !HIDDEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let bar = primary_bar();
+    HIDDEN_BAR.store(bar.map_or(0, |bar| bar.0 as isize), Ordering::Relaxed);
+    if let Some(bar) = bar {
+        let value = mark(AUTO_HIDE_BEFORE.load(Ordering::Relaxed));
+        // SAFETY: the name is a static string and the value only a number;
+        // the call tolerates a window that has since gone.
+        unsafe {
+            let _ = SetPropW(bar, MARK, Some(HANDLE(value as *mut _)));
+        }
+    }
+    set_auto_hide(true);
+    set_bars_visible(false);
+    drop(one_at_a_time);
+    // Turning auto-hide on makes Windows redraw the taskbar a moment later,
+    // which shows it again. Hide it a few more times over the next second so
+    // it goes away at once instead of waiting for the slower check below.
+    std::thread::spawn(|| {
+        for delay_ms in [80, 150, 300, 500] {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            hide_bars_again();
+        }
+    });
+}
+
+/// Takes Tiddy's mark off the taskbar's window. What it said auto-hide was
+/// before, if there was one.
+fn take_mark() -> Option<bool> {
+    let bar = primary_bar()?;
+    // SAFETY: the name is a static string, and the calls tolerate a window
+    // that has since gone.
+    unsafe {
+        let before = read_mark(GetPropW(bar, MARK).0 as isize)?;
+        let _ = RemovePropW(bar, MARK);
+        Some(before)
     }
 }
 
@@ -350,8 +521,11 @@ pub fn show() {
         return;
     }
     refresh_guards();
+    let one_at_a_time = CHANGING.lock();
     set_bars_visible(true);
     set_auto_hide(AUTO_HIDE_BEFORE.load(Ordering::Relaxed));
+    take_mark();
+    drop(one_at_a_time);
     // The watching thread rests again.
     crate::quiet::ring();
 }
@@ -360,6 +534,59 @@ pub fn show() {
 /// program that is no longer running.
 pub fn restore_on_exit() {
     show();
+}
+
+/// As [`restore_on_exit`], for a Tiddy that has just failed: call it from
+/// the panic hook. It does nothing if Tiddy does not have the taskbar
+/// hidden, takes no lock, which the thread that failed may hold, and cannot
+/// fail itself.
+pub fn restore_after_panic() {
+    restore_at_once();
+}
+
+/// Shows the taskbar without waiting for Explorer to do it, and leaves the
+/// guards, which go with the process.
+fn restore_at_once() {
+    if !HIDDEN.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let mut after = None;
+    let next = |after| {
+        // SAFETY: the class name is a static string.
+        unsafe { FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), None) }
+            .ok()
+            .filter(|bar| !bar.is_invalid())
+    };
+    let show = |bar| {
+        // SAFETY: the handle was just found; the call tolerates a window
+        // that has since gone.
+        unsafe {
+            let _ = ShowWindowAsync(bar, SW_SHOWNOACTIVATE);
+        }
+    };
+    if let Some(bar) = primary_bar() {
+        show(bar);
+    }
+    while let Some(bar) = next(after) {
+        show(bar);
+        after = Some(bar);
+    }
+    set_auto_hide(AUTO_HIDE_BEFORE.load(Ordering::Relaxed));
+    take_mark();
+}
+
+/// Shows a taskbar that a Tiddy which was ended by force left hidden, and
+/// puts auto-hide back. Call it at the start when the taskbar is not to be
+/// hidden. It goes by the mark on the taskbar's window, so one that another
+/// program hides is left alone.
+pub fn undo_leftover() {
+    if is_hidden_by_tiddy() {
+        return;
+    }
+    if let Some(auto_hide_before) = take_mark() {
+        set_bars_visible(true);
+        set_auto_hide(auto_hide_before);
+    }
 }
 
 #[cfg(test)]
@@ -383,6 +610,72 @@ mod tests {
                 bottom: 1080,
             }
         );
+    }
+
+    fn display(left: i32, right: i32, bottom: i32, primary: bool) -> Display {
+        Display {
+            name: monitors::Name([0; 32]),
+            primary,
+            monitor: monitors::Monitor {
+                left,
+                top: 0,
+                right,
+                bottom,
+                scale: 1.0,
+            },
+        }
+    }
+
+    #[test]
+    fn every_display_but_the_primary_one_gets_a_guard_as_the_displays_change() {
+        let main = display(0, 3840, 2160, true);
+        assert_eq!(guard_areas(&[main]), []);
+        let bottom_row = |left, right, bottom| Area {
+            left,
+            top: bottom - 1,
+            right,
+            bottom,
+        };
+        let left = display(-1920, 0, 1080, false);
+        let right = display(3840, 6400, 1440, false);
+        assert_eq!(
+            guard_areas(&[left, main, right]),
+            [bottom_row(-1920, 0, 1080), bottom_row(3840, 6400, 1440)]
+        );
+        // The second display changes its resolution, then becomes the
+        // primary one.
+        let smaller = display(-1280, 0, 720, false);
+        assert_eq!(guard_areas(&[smaller, main]), [bottom_row(-1280, 0, 720)]);
+        let now_second = display(1920, 5760, 2160, false);
+        assert_eq!(
+            guard_areas(&[display(0, 1920, 1080, true), now_second]),
+            [bottom_row(1920, 5760, 2160)]
+        );
+    }
+
+    #[test]
+    fn a_new_taskbar_is_hidden_all_over_and_a_showing_one_only_again() {
+        assert_eq!(what_again(7, Some(7), false), Again::Nothing);
+        assert_eq!(what_again(7, Some(7), true), Again::Bars);
+        // Explorer restarted, whether or not its new bar shows yet.
+        assert_eq!(what_again(7, Some(8), true), Again::Everything);
+        assert_eq!(what_again(7, Some(8), false), Again::Everything);
+        // Tiddy started before Explorer, and then Explorer came.
+        assert_eq!(what_again(0, None, false), Again::Nothing);
+        assert_eq!(what_again(0, Some(8), true), Again::Everything);
+        // Explorer is gone for the moment, and a bar of its is left.
+        assert_eq!(what_again(7, None, false), Again::Nothing);
+        assert_eq!(what_again(7, None, true), Again::Bars);
+    }
+
+    #[test]
+    fn the_mark_on_a_hidden_taskbar_says_what_auto_hide_was() {
+        for before in [true, false] {
+            assert_ne!(mark(before), 0);
+            assert_eq!(read_mark(mark(before)), Some(before));
+        }
+        assert_eq!(read_mark(0), None);
+        assert_eq!(read_mark(99), None);
     }
 
     #[test]
@@ -413,6 +706,7 @@ mod tests {
         assert!(!is_hidden_by_tiddy());
         show();
         restore_on_exit();
+        restore_after_panic();
         assert!(!is_hidden_by_tiddy());
         assert_eq!(guards_showing(), 0);
     }

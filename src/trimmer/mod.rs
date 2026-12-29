@@ -1,9 +1,10 @@
 //! The boot-time trimmer: turns off things that start with Windows, records
 //! every change, and puts any of them back.
 //!
-//! Nothing outside the catalog is ever changed. Every change is written to
-//! the journal before it is made, and undo writes back the value the
-//! journal recorded.
+//! Nothing outside the catalog is ever changed. Turning something off is
+//! written to the journal before it is done, and putting it back only once
+//! Windows shows that it is back, so that a crash or a refusal at any moment
+//! leaves the original value on record. Undo writes back that value.
 
 pub mod catalog;
 pub mod helper;
@@ -15,7 +16,7 @@ pub mod windows;
 
 use std::fmt;
 
-use catalog::{Catalog, Item, Tier};
+use catalog::{Catalog, Item, Target, Tier};
 use journal::{Action, Journal, Record};
 use system::System;
 use value::Value;
@@ -103,6 +104,8 @@ pub enum Outcome {
     },
     /// The item was already in the wanted state.
     NoChange(Value),
+    /// The item has left this PC since, so there is nothing to put back.
+    Gone,
 }
 
 /// One line of a dry run: what applying an item would do.
@@ -136,6 +139,10 @@ impl Step {
             Err(refusal) => format!("skipped       {}  ({}): {refusal}", self.id, self.name),
         }
     }
+}
+
+fn not_recorded(error: std::io::Error) -> Refusal {
+    Refusal::Failed(format!("the journal could not be written: {error}"))
 }
 
 /// The trimmer, working on one catalog, one PC and one journal.
@@ -214,74 +221,94 @@ impl<'a, S: System> Trimmer<'a, S> {
     /// Makes sure a restore point is on record before anything is changed.
     /// Only a process with admin rights can make one.
     fn ensure_restore_point(&mut self) -> Result<(), Refusal> {
-        if self.journal.has_restore_point() {
-            return Ok(());
-        }
         if !self.system.elevated() {
-            return Err(Refusal::NeedsHelper);
+            return if self.journal.has_restore_point() {
+                Ok(())
+            } else {
+                Err(Refusal::NeedsHelper)
+            };
+        }
+        // With admin rights only a record no other program can have written
+        // will do.
+        if self.journal.has_trusted_restore_point() {
+            return Ok(());
         }
         let detail = self
             .system
             .create_restore_point()
             .map_err(Refusal::RestorePoint)?;
-        self.record(Record::RestorePoint {
-            time: journal::now_text(),
-            detail,
-        })
-    }
-
-    fn record(&mut self, record: Record) -> Result<(), Refusal> {
         self.journal
-            .append(record)
-            .map_err(|error| Refusal::Failed(format!("the journal could not be written: {error}")))
+            .append_protected(Record::RestorePoint {
+                time: journal::now_text(),
+                detail,
+            })
+            .map_err(not_recorded)
     }
 
-    /// Records the change in the journal, makes it, and checks it held.
-    fn change(
+    /// Writes a change to `item` in the journal. One that takes admin
+    /// rights goes in the copy only administrators can write to.
+    fn record(
         &mut self,
         item: &Item,
         action: Action,
-        before: Value,
-        after: Value,
-    ) -> Result<Outcome, Refusal> {
-        self.record(Record::Change {
+        before: &Value,
+        after: &Value,
+    ) -> Result<(), Refusal> {
+        let record = Record::Change {
             item: item.id.clone(),
             action,
             time: journal::now_text(),
             before: before.clone(),
             after: after.clone(),
-        })?;
-        let held = self
-            .system
-            .write(&item.target, &after)
+        };
+        if item.target.needs_admin() {
+            self.journal.append_protected(record)
+        } else {
+            self.journal.append(record)
+        }
+        .map_err(not_recorded)
+    }
+
+    /// Makes a change and checks it held.
+    fn write(&mut self, item: &Item, after: &Value) -> Result<(), Refusal> {
+        self.system
+            .write(&item.target, after)
             .and_then(|()| self.system.read(&item.target))
             .and_then(|now| match now {
-                Some(now) if now == after => Ok(()),
+                Some(now) if now == *after => Ok(()),
                 Some(now) => Err(format!(
                     "Windows shows {} after the change, not {}",
                     now.describe(),
                     after.describe()
                 )),
                 None => Err("the item disappeared".to_owned()),
-            });
-        match held {
-            Ok(()) => Ok(Outcome::Changed { before, after }),
-            Err(error) => {
-                // An apply that did not happen must not stay on record as a
-                // change to undo. If the item is exactly as it was, say so
-                // in the journal.
-                let untouched = self.system.read(&item.target) == Ok(Some(before.clone()));
-                if action == Action::Apply && untouched {
-                    let _ = self.record(Record::Change {
-                        item: item.id.clone(),
-                        action: Action::Revert,
-                        time: journal::now_text(),
-                        before: before.clone(),
-                        after: before,
-                    });
-                }
-                Err(Refusal::Failed(error))
-            }
+            })
+            .map_err(Refusal::Failed)
+    }
+
+    /// The value to put `item` back to. For an item that takes admin rights
+    /// this is the one recorded where only administrators can write. Older
+    /// versions kept their records in the owner's folder, where any program
+    /// can change them, so of those only a value that is usual for the item
+    /// is taken.
+    fn original(&self, item: &Item) -> Result<Value, Refusal> {
+        let guarded = item.target.needs_admin();
+        let trusted = guarded
+            .then(|| self.journal.trusted_original(&item.id))
+            .flatten();
+        let original = trusted
+            .or_else(|| self.journal.original(&item.id))
+            .ok_or_else(|| Refusal::NothingToUndo(item.id.clone()))?;
+        let usable = original.fits(&item.target)
+            && original.is_writable()
+            && (!guarded || trusted.is_some() || original.is_usual_for(&item.target));
+        if usable {
+            Ok(original.clone())
+        } else {
+            Err(Refusal::Failed(format!(
+                "the journal's record for \"{}\" is not a value Tiddy will write",
+                item.id
+            )))
         }
     }
 
@@ -296,48 +323,64 @@ impl<'a, S: System> Trimmer<'a, S> {
         if !now.is_on_for(&item.target) {
             return Ok(Outcome::NoChange(now));
         }
+        if !now.is_writable() {
+            return Err(Refusal::Failed(format!(
+                "\"{id}\" is in a state Tiddy could not put back ({}), so it was left alone",
+                now.describe()
+            )));
+        }
         if item.target.needs_admin() && !self.system.elevated() {
             return Err(Refusal::NeedsHelper);
         }
         self.ensure_restore_point()?;
         let after = now.turned_off_for(&item.target, self.system.filetime());
-        self.change(item, Action::Apply, now, after)
+        // An item turned off earlier that came on again still has its first
+        // original on record, which a change that fails must not close.
+        let open_before = self.journal.original(id).is_some();
+        self.record(item, Action::Apply, &now, &after)?;
+        self.write(item, &after).inspect_err(|_| {
+            // A change that did not happen must not stay on record as one
+            // to undo. If the item is exactly as it was, say so.
+            let untouched = self.system.read(&item.target) == Ok(Some(now.clone()));
+            if untouched && !open_before {
+                let _ = self.record(item, Action::Revert, &now, &now);
+            }
+        })?;
+        Ok(Outcome::Changed { before: now, after })
     }
 
     /// Puts one catalog item back to the value the journal recorded before
     /// the trimmer first changed it.
     pub fn revert(&mut self, id: &str) -> Result<Outcome, Refusal> {
         let item = self.item(id)?;
-        let original = self
-            .journal
-            .original(id)
-            .cloned()
-            .ok_or_else(|| Refusal::NothingToUndo(id.to_owned()))?;
-        if !original.fits(&item.target) || !original.is_writable() {
-            return Err(Refusal::Failed(format!(
-                "the journal's record for \"{id}\" is not a value Windows could hold"
-            )));
-        }
+        let original = self.original(item)?;
         if item.target.needs_admin() && !self.system.elevated() {
             return Err(Refusal::NeedsHelper);
         }
-        let now = self
-            .system
-            .read(&item.target)
-            .map_err(Refusal::Failed)?
-            .ok_or_else(|| Refusal::Absent(id.to_owned()))?;
+        let Some(now) = self.system.read(&item.target).map_err(Refusal::Failed)? else {
+            // The app is gone, and nothing can be put back for it. A startup
+            // entry's flag stays behind, though, and would keep the app off
+            // if it is installed again; that it is reset matters less than
+            // that the record can be closed.
+            if matches!(item.target, Target::Startup { .. }) {
+                let _ = self.system.write(&item.target, &original);
+            }
+            self.record(item, Action::Revert, &original, &original)?;
+            return Ok(Outcome::Gone);
+        };
         if now == original {
             // Something else already put it back. Close the record.
-            self.record(Record::Change {
-                item: item.id.clone(),
-                action: Action::Revert,
-                time: journal::now_text(),
-                before: now.clone(),
-                after: original,
-            })?;
+            self.record(item, Action::Revert, &now, &original)?;
             return Ok(Outcome::NoChange(now));
         }
-        self.change(item, Action::Revert, now, original)
+        // Only a change that is seen to have held is recorded: until then
+        // the original has to stay on record.
+        self.write(item, &original)?;
+        self.record(item, Action::Revert, &now, &original)?;
+        Ok(Outcome::Changed {
+            before: now,
+            after: original,
+        })
     }
 
     /// Puts back everything the trimmer changed, latest first. With a
@@ -366,7 +409,7 @@ impl<'a, S: System> Trimmer<'a, S> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::catalog::{Hive, StartupList, Target};
+    use super::catalog::{Hive, StartupList};
     use super::system::fake::FakeSystem;
     use super::*;
 
@@ -691,6 +734,113 @@ mod tests {
     }
 
     #[test]
+    fn a_put_back_that_fails_can_be_tried_again() {
+        let catalog = catalog();
+        let dir = tempfile::tempdir().unwrap();
+        let mut trimmer = Trimmer::new(&catalog, pc(&catalog, true), Journal::open(&folders(&dir)));
+        for (id, start) in starting(&catalog) {
+            trimmer.apply(id).unwrap();
+            trimmer.system.write_error = Some("Access is denied.".into());
+            assert!(trimmer.revert(id).is_err(), "{id}");
+            // The original is still known, here and after a restart.
+            assert_eq!(trimmer.journal.original(id), Some(&start), "{id}");
+            assert_eq!(
+                Journal::open(&folders(&dir)).original(id),
+                Some(&start),
+                "{id}"
+            );
+            trimmer.system.write_error = None;
+            trimmer.revert(id).unwrap();
+            assert_eq!(trimmer.system.value(&target(&catalog, id)), Some(start));
+        }
+        assert!(trimmer.journal.outstanding().is_empty());
+    }
+
+    #[test]
+    fn a_second_apply_that_fails_does_not_lose_the_original() {
+        let catalog = catalog();
+        let dir = tempfile::tempdir().unwrap();
+        let mut trimmer = Trimmer::new(&catalog, pc(&catalog, true), Journal::open(&folders(&dir)));
+        let service = target(&catalog, "service.updater");
+        let start = trimmer.system.value(&service).unwrap();
+        trimmer.apply("service.updater").unwrap();
+        // The app turned its service on again, and Windows refuses the
+        // second change.
+        let again = Value::Service {
+            start: 2,
+            delayed: false,
+        };
+        trimmer.system = pc(&catalog, true).with(&service, again);
+        trimmer.system.write_error = Some("Access is denied.".into());
+        assert!(trimmer.apply("service.updater").is_err());
+        assert_eq!(trimmer.journal.original("service.updater"), Some(&start));
+    }
+
+    #[test]
+    fn an_item_that_left_the_pc_does_not_keep_undo_from_finishing() {
+        let catalog = catalog();
+        let dir = tempfile::tempdir().unwrap();
+        let mut trimmer = Trimmer::new(&catalog, pc(&catalog, true), Journal::open(&folders(&dir)));
+        for (id, _) in starting(&catalog) {
+            trimmer.apply(id).unwrap();
+        }
+        // The apps are uninstalled.
+        trimmer.system.state.clear();
+        let results = trimmer.revert_all(None);
+        assert_eq!(results.len(), starting(&catalog).len());
+        assert!(
+            results.iter().all(|(_, result)| result.is_ok()),
+            "{results:?}"
+        );
+        assert!(trimmer.journal.outstanding().is_empty());
+        assert!(
+            Journal::open(&folders(&dir)).outstanding().is_empty(),
+            "nothing is left to undo after a restart either"
+        );
+        // A startup entry's flag outlives the entry, so it is put back for
+        // the day the app is installed again.
+        assert_eq!(
+            trimmer
+                .system
+                .value(&target(&catalog, "startup.machine"))
+                .map(|value| value.is_on()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_state_that_could_not_be_put_back_is_left_alone() {
+        let catalog = catalog();
+        let dir = tempfile::tempdir().unwrap();
+        let odd = [
+            (
+                "startup.app",
+                Value::Startup {
+                    flag: Some(vec![2, 0]),
+                },
+            ),
+            (
+                "service.triggered",
+                Value::Service {
+                    start: 1,
+                    delayed: false,
+                },
+            ),
+        ];
+        let mut system = pc(&catalog, true);
+        for (id, value) in &odd {
+            system = system.with(&target(&catalog, id), value.clone());
+        }
+        let mut trimmer = Trimmer::new(&catalog, system, Journal::open(&folders(&dir)));
+        for (id, value) in odd {
+            assert!(matches!(trimmer.apply(id), Err(Refusal::Failed(_))), "{id}");
+            assert_eq!(trimmer.system.value(&target(&catalog, id)), Some(value));
+        }
+        assert_eq!(trimmer.system.writes, 0);
+        assert!(trimmer.journal.records().is_empty());
+    }
+
+    #[test]
     fn undo_works_for_one_item_one_tier_and_everything() {
         let catalog = catalog();
         let dir = tempfile::tempdir().unwrap();
@@ -772,6 +922,110 @@ mod tests {
             Err(Refusal::Failed(_))
         ));
         assert_eq!(trimmer.system.writes, 0);
+    }
+
+    fn applied(item: &str, before: Value) -> Record {
+        Record::Change {
+            item: item.into(),
+            action: Action::Apply,
+            time: "t".into(),
+            after: before.turned_off(0),
+            before,
+        }
+    }
+
+    #[test]
+    fn with_admin_rights_only_the_trimmers_own_record_is_trusted() {
+        let catalog = Catalog::shipped();
+        let telemetry = target(&catalog, "setting.telemetry");
+        let machine = |data| {
+            FakeSystem {
+                elevated: true,
+                ..FakeSystem::default()
+            }
+            .with(&telemetry, Value::Setting { data })
+        };
+        // Any program can write this line and then ask for a revert.
+        let own = tempfile::tempdir().unwrap();
+        let protected = tempfile::tempdir().unwrap();
+        let forged = Value::Setting {
+            data: Some(0xDEAD_BEEF),
+        };
+        Journal::open(&folders(&own))
+            .append(applied("setting.telemetry", forged))
+            .unwrap();
+        let journal = || Journal::with_protected(&folders(&own), protected.path(), true);
+        let mut trimmer = Trimmer::new(&catalog, machine(Some(0)), journal());
+        assert!(matches!(
+            trimmer.revert("setting.telemetry"),
+            Err(Refusal::Failed(_))
+        ));
+        assert_eq!(trimmer.system.writes, 0);
+
+        // The value the trimmer itself read goes back, whatever it was and
+        // whatever the owner's copy says.
+        let odd = Value::Setting { data: Some(77) };
+        let mut trimmer = Trimmer::new(&catalog, machine(Some(77)), journal());
+        trimmer.apply("setting.telemetry").unwrap();
+        let mut trimmer = Trimmer::new(&catalog, trimmer.system, journal());
+        trimmer.revert("setting.telemetry").unwrap();
+        assert_eq!(trimmer.system.value(&telemetry), Some(odd));
+        assert!(trimmer.journal.outstanding().is_empty());
+    }
+
+    #[test]
+    fn what_an_older_version_turned_off_can_still_be_put_back() {
+        let catalog = catalog();
+        let own = tempfile::tempdir().unwrap();
+        let protected = tempfile::tempdir().unwrap();
+        // The older version kept everything in the owner's folder.
+        let mut trimmer = Trimmer::new(&catalog, pc(&catalog, true), Journal::open(&folders(&own)));
+        for (id, _) in starting(&catalog) {
+            trimmer.apply(id).unwrap();
+        }
+        let before = std::fs::read(own.path().join(journal::FILE)).unwrap();
+        let journal = Journal::with_protected(&folders(&own), protected.path(), true);
+        let mut trimmer = Trimmer::new(&catalog, trimmer.system, journal);
+        assert!(trimmer.revert_all(None).iter().all(|(_, r)| r.is_ok()));
+        for (id, start) in starting(&catalog) {
+            assert_eq!(trimmer.system.value(&target(&catalog, id)), Some(start));
+        }
+        // The helper leaves the owner's folder alone, and the launcher sees
+        // from the two together that nothing is left to undo.
+        assert_eq!(
+            std::fs::read(own.path().join(journal::FILE)).unwrap(),
+            before
+        );
+        let seen = Journal::with_protected(&folders(&own), protected.path(), false);
+        assert!(seen.outstanding().is_empty());
+    }
+
+    #[test]
+    fn a_forged_restore_point_does_not_stand_in_for_one() {
+        let catalog = catalog();
+        let own = tempfile::tempdir().unwrap();
+        let protected = tempfile::tempdir().unwrap();
+        Journal::open(&folders(&own))
+            .append(Record::RestorePoint {
+                time: "t".into(),
+                detail: "forged".into(),
+            })
+            .unwrap();
+        for _ in 0..2 {
+            let journal = Journal::with_protected(&folders(&own), protected.path(), true);
+            let mut trimmer = Trimmer::new(&catalog, pc(&catalog, true), journal);
+            trimmer.apply("service.updater").unwrap();
+            trimmer.revert("service.updater").unwrap();
+        }
+        let journal = Journal::with_protected(&folders(&own), protected.path(), true);
+        let made = journal
+            .records()
+            .iter()
+            .filter(
+                |record| matches!(record, Record::RestorePoint { detail, .. } if detail == "made"),
+            )
+            .count();
+        assert_eq!(made, 1);
     }
 
     #[test]

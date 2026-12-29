@@ -5,6 +5,7 @@
 //! at a point. This is the documented way to arrange desktop icons and needs
 //! no admin rights.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{POINT, RECT};
@@ -25,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, Interface};
 
 use super::group::IconInfo;
-use super::{IconView, Point};
+use super::{IconView, Point, Screen};
 
 /// One icon on the desktop.
 #[derive(Debug, Clone)]
@@ -160,17 +161,34 @@ impl Desktop {
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
             )
             .ok()?;
-            // Icon positions are measured from the view's own corner, which
-            // is not the primary display's corner when another display sits
-            // to its left or above it.
-            let mut origin = RECT::default();
-            GetWindowRect(self.shell_view.GetWindow().ok()?, &mut origin).ok()?;
+            let origin = self.corner()?;
             Some((
                 work.left - origin.left,
                 work.top - origin.top,
                 work.right - origin.left,
                 work.bottom - origin.top,
             ))
+        }
+    }
+
+    /// The view's rectangle on the screen. Icon positions are measured from
+    /// its top left corner, which is not the primary display's corner when
+    /// another display sits to its left or above it.
+    fn corner(&self) -> Option<RECT> {
+        let mut view = RECT::default();
+        // SAFETY: the call writes into a local of the right type.
+        unsafe { GetWindowRect(self.shell_view.GetWindow().ok()?, &mut view) }.ok()?;
+        Some(view)
+    }
+
+    fn move_to(&self, item: &Pidl, to: Point) -> bool {
+        let point = POINT { x: to.0, y: to.1 };
+        let ids = [item.0.cast_const()];
+        // SAFETY: one id and one point are passed, matching the count of 1.
+        unsafe {
+            self.view
+                .SelectAndPositionItems(1, ids.as_ptr(), Some(&point), SVSI_POSITIONITEM.0 as u32)
+                .is_ok()
         }
     }
 }
@@ -184,21 +202,38 @@ impl IconView for Desktop {
     }
 
     fn place(&mut self, key: &str, to: Point) -> bool {
-        let Some(item) = self
-            .items()
-            .into_iter()
-            .find(|item| self.name(item, true).as_deref() == Some(key))
-        else {
-            return false;
-        };
-        let point = POINT { x: to.0, y: to.1 };
-        let ids = [item.0.cast_const()];
-        // SAFETY: one id and one point are passed, matching the count of 1.
-        unsafe {
-            self.view
-                .SelectAndPositionItems(1, ids.as_ptr(), Some(&point), SVSI_POSITIONITEM.0 as u32)
-                .is_ok()
+        self.place_all(&[(key.to_owned(), to)]) == [true]
+    }
+
+    fn place_all(&mut self, targets: &[(String, Point)]) -> Vec<bool> {
+        // Every question to the view goes to Explorer and back, so the names
+        // are asked for once and not again for each icon.
+        let mut items: HashMap<String, Pidl> = HashMap::new();
+        for item in self.items() {
+            if let Some(name) = self.name(&item, true) {
+                items.entry(name).or_insert(item);
+            }
         }
+        targets
+            .iter()
+            .map(|(key, to)| items.get(key).is_some_and(|item| self.move_to(item, *to)))
+            .collect()
+    }
+
+    fn screen(&self) -> Option<Screen> {
+        let displays = crate::monitors::displays();
+        let primary = displays.iter().find(|display| display.primary)?.monitor;
+        let origin = self.corner()?;
+        Some(Screen {
+            origin: (origin.left, origin.top),
+            size: (primary.width(), primary.height()),
+            percent: (primary.scale * 100.0).round() as u32,
+            displays: displays
+                .iter()
+                .map(|display| display.monitor)
+                .map(|m| (m.left, m.top, m.right, m.bottom))
+                .collect(),
+        })
     }
 }
 
@@ -244,11 +279,13 @@ pub fn parse_url_file(text: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// Where a `.lnk` shortcut points. COM must be initialised on this thread.
+/// Where a `.lnk` shortcut points, read on whatever thread asks.
 pub(crate) fn shortcut_target(path: &Path) -> Option<PathBuf> {
-    // SAFETY: COM is initialised on this thread by `Desktop::open`. The path
-    // buffer is passed with its length by the slice.
+    // SAFETY: COM is initialised on this thread before use, which may be
+    // done more than once. The path buffer is passed with its length by the
+    // slice.
     unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_ALL).ok()?;
         let file: IPersistFile = link.cast().ok()?;
         file.Load(&HSTRING::from(path.as_os_str()), STGM_READ)
@@ -282,6 +319,29 @@ mod tests {
         );
         assert_eq!(parse_url_file("URL=\r\n"), None);
         assert_eq!(parse_url_file(""), None);
+    }
+
+    #[test]
+    fn a_shortcut_is_read_on_a_thread_that_did_nothing_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let (program, link) = (dir.path().join("game.exe"), dir.path().join("Game.lnk"));
+        std::fs::write(&program, b"x").unwrap();
+        // SAFETY: COM is initialised on this thread before use, and the
+        // strings outlive the calls they are passed to.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let made: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_ALL).unwrap();
+            made.SetPath(&HSTRING::from(program.as_os_str())).unwrap();
+            let file: IPersistFile = made.cast().unwrap();
+            file.Save(&HSTRING::from(link.as_os_str()), true).unwrap();
+        }
+        let read = std::thread::spawn(move || shortcut_target(&link))
+            .join()
+            .unwrap();
+        assert_eq!(
+            read.and_then(|target| target.file_name().map(|name| name.to_owned())),
+            Some("game.exe".into())
+        );
     }
 
     #[test]
