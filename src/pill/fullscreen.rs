@@ -63,6 +63,12 @@ pub fn hides(foreground: Foreground, over_games: bool) -> bool {
     should_hide(foreground) || (over_games && is_full_screen(foreground))
 }
 
+/// Whether the pill is to be hidden now: for `foreground`, but not while its
+/// panel is open, nor while the owner has just asked for it.
+fn keeps_away(foreground: Foreground, over_games: bool, open: bool, summoned: bool) -> bool {
+    !open && !summoned && hides(foreground, over_games)
+}
+
 /// Whether a full-screen program is in front, exclusive or borderless.
 ///
 /// The desktop covers the whole display too, so it never counts, and neither
@@ -82,6 +88,18 @@ pub fn is_full_screen(foreground: Foreground) -> bool {
 /// the program draws.
 static FULL_SCREEN_IN_FRONT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// The window in front when that was found, other than Tiddy's own.
+static FULL_SCREEN_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Whether the full-screen program with the window `at`, now behind Tiddy's
+/// panel, is still there and still drawn.
+fn still_draws(at: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    use crate::peek::window;
+    // SAFETY: IsIconic accepts any handle.
+    window::exists(at) && window::is_visible(at) && !unsafe { IsIconic(window::handle(at)) }.as_bool()
+}
 
 /// Whether a full-screen program was in front when last looked at: once a
 /// second by [`watch`], and by [`check_now`].
@@ -104,10 +122,16 @@ pub fn check_now(own: isize) -> bool {
 fn note(own: isize, foreground: Foreground) {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     // SAFETY: GetForegroundWindow takes no arguments.
-    if unsafe { GetForegroundWindow() }.0 as isize == own {
-        return;
-    }
-    let full = is_full_screen(foreground);
+    let front = unsafe { GetForegroundWindow() }.0 as isize;
+    let full = if front == own {
+        // Unless that game has gone meanwhile, or no longer fills its
+        // display: nothing says so while Tiddy stays in front.
+        let game = FULL_SCREEN_WINDOW.load(std::sync::atomic::Ordering::Relaxed);
+        full_screen_in_front() && still_draws(game)
+    } else {
+        FULL_SCREEN_WINDOW.store(front, std::sync::atomic::Ordering::Relaxed);
+        is_full_screen(foreground)
+    };
     if FULL_SCREEN_IN_FRONT.swap(full, std::sync::atomic::Ordering::Relaxed) != full {
         // Threads that rest while a full-screen program is in front, and
         // wake again when it leaves, are told at once.
@@ -293,8 +317,33 @@ unsafe extern "system" fn watch_procedure(
         CHANGED.with(|changed| changed.set(true));
         return windows::Win32::Foundation::LRESULT(0);
     }
+    if message != 0 && message == SHELL_STARTED.load(std::sync::atomic::Ordering::Relaxed) {
+        // Explorer has started again, with an empty list.
+        register(window);
+        CHANGED.with(|changed| changed.set(true));
+    }
     // SAFETY: the arguments are passed on exactly as Windows gave them.
     unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// The message Explorer sends every window when it has started.
+static SHELL_STARTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Puts the watching `window` on the shell's list. Registered without a place
+/// on the screen: it takes no room from other windows, and only hears about
+/// full-screen programs.
+fn register(window: windows::Win32::Foundation::HWND) {
+    use windows::Win32::UI::Shell::{ABM_NEW, APPBARDATA, SHAppBarMessage};
+    let mut data = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: window,
+        uCallbackMessage: APPBAR_MESSAGE,
+        ..Default::default()
+    };
+    // SAFETY: the structure is fully set up for a window of this thread.
+    if unsafe { SHAppBarMessage(ABM_NEW, &mut data) } != 0 {
+        APPBAR.store(window.0 as isize, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Makes the hidden window the shell tells about full-screen programs, and
@@ -303,11 +352,10 @@ unsafe extern "system" fn watch_procedure(
 /// nothing runs inside any other program.
 fn listen() {
     use windows::Win32::UI::Accessibility::SetWinEventHook;
-    use windows::Win32::UI::Shell::{ABM_NEW, APPBARDATA, SHAppBarMessage};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-        EVENT_SYSTEM_MINIMIZESTART, RegisterClassW, WINEVENT_OUTOFCONTEXT, WNDCLASSW,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        ChangeWindowMessageFilterEx, CreateWindowExW, EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, MSGFLT_ALLOW, RegisterClassW,
+        RegisterWindowMessageW, WINEVENT_OUTOFCONTEXT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::w;
     // SAFETY: the class and window are this thread's own, with static
@@ -338,17 +386,14 @@ fn listen() {
             Some(instance),
             None,
         ) {
-            // Registered without a place on the screen: it takes no room
-            // from other windows, and only hears about full-screen programs.
-            let mut data = APPBARDATA {
-                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                hWnd: window,
-                uCallbackMessage: APPBAR_MESSAGE,
-                ..Default::default()
-            };
-            if SHAppBarMessage(ABM_NEW, &mut data) != 0 {
-                APPBAR.store(window.0 as isize, std::sync::atomic::Ordering::Relaxed);
+            let started = RegisterWindowMessageW(w!("TaskbarCreated"));
+            SHELL_STARTED.store(started, std::sync::atomic::Ordering::Relaxed);
+            // With administrator rights the window would not otherwise hear
+            // from an Explorer running without them.
+            for message in [started, APPBAR_MESSAGE] {
+                let _ = ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None);
             }
+            register(window);
         }
         for (first, last) in [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
@@ -435,7 +480,7 @@ pub(super) fn watch(
             // hangs, unless nothing can be shown over the game.
             let over_games =
                 !vigil.told() && HIDE_OVER_GAMES.load(std::sync::atomic::Ordering::Relaxed);
-            let hide = !win.panel_open() && hides(foreground, over_games);
+            let hide = keeps_away(foreground, over_games, win.panel_open(), win.is_summoned());
             if hide && !win.is_hidden() {
                 win.hide();
             } else if !hide && win.is_hidden() {
@@ -553,6 +598,23 @@ mod tests {
         assert!(hides(borderless, true));
         // An ordinary window never hides it, whatever the choice.
         assert!(!hides(foreground(false, false, false), true));
+    }
+
+    #[test]
+    fn a_pill_that_was_just_asked_for_stays_until_it_has_answered() {
+        let exclusive = Foreground {
+            exclusive: true,
+            ..foreground(true, true, false)
+        };
+        assert!(keeps_away(exclusive, false, false, false));
+        assert!(!keeps_away(exclusive, false, false, true));
+        assert!(!keeps_away(exclusive, false, true, false));
+    }
+
+    #[test]
+    fn a_game_that_is_gone_no_longer_counts_behind_the_panel() {
+        assert!(!still_draws(0));
+        assert!(!still_draws(0x7FFF_FFF1));
     }
 
     #[test]

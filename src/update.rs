@@ -300,11 +300,27 @@ pub fn install(source: &Source, version: Version, data_dir: &Path) -> Result<(),
     }
     let files = download(source, version, &programs_in(&folder))?;
     put_in_place(&folder, &files)?;
+    // The copy that starts as administrator has an ordinary one beside it,
+    // which the shortcuts name: the two stay the same version.
+    let elevated = crate::autostart::admin_install_path()
+        .is_some_and(|program| crate::autostart::same_file(&program, &folder.join(PROGRAM)));
+    let ordinary = crate::autostart::install_path().filter(|program| elevated && program.is_file());
+    if let Some(ordinary) = ordinary.as_deref().and_then(Path::parent) {
+        let there = programs_in(ordinary);
+        let files: Vec<_> = files.into_iter().filter(|(name, _)| there.contains(name)).collect();
+        let _ = crate::installer::place(ordinary, &files);
+    }
     let mut state: State = crate::store::load(data_dir, FILE);
     state.previous = Some(Version::running());
     state.declined = None;
     let _ = crate::store::save(data_dir, FILE, &state);
     Ok(())
+}
+
+/// Whether the version before the last update is still there. Setting Tiddy
+/// up again over an update takes it away.
+pub fn has_older() -> bool {
+    own_folder().is_ok_and(|folder| folder.join(marked(PROGRAM, "old")).is_file())
 }
 
 /// Puts the version before the last update back in place in `folder`.
@@ -315,6 +331,11 @@ fn put_back(folder: &Path) -> Result<(), String> {
     for name in [PROGRAM, HELPER] {
         let old = folder.join(marked(name, "old"));
         if !old.is_file() {
+            continue;
+        }
+        if !folder.join(name).exists() {
+            // An update was cut short between its two steps.
+            std::fs::rename(&old, folder.join(name)).map_err(|error| refused(&error))?;
             continue;
         }
         // The running program can be moved but not deleted, so the one
@@ -546,6 +567,15 @@ mod tests {
         assert_eq!(read(PROGRAM).unwrap(), b"two");
         assert_eq!(read("tiddy.old.exe").unwrap(), b"three");
         assert_eq!(read("tiddy.new.exe"), None);
+    }
+
+    #[test]
+    fn an_update_cut_short_between_its_two_steps_can_still_be_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        // The program was moved away, and the new one never took its place.
+        std::fs::write(dir.path().join(marked(PROGRAM, "old")), b"one").unwrap();
+        put_back(dir.path()).unwrap();
+        assert_eq!(std::fs::read(dir.path().join(PROGRAM)).unwrap(), b"one");
     }
 
     #[test]

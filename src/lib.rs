@@ -40,6 +40,7 @@ pub mod setup_window;
 pub mod sound;
 pub mod spotifast;
 pub mod spotifast_window;
+pub mod start;
 pub mod steam;
 pub mod store;
 pub mod taskbar;

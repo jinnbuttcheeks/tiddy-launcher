@@ -8,6 +8,8 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::trimmer::windows::{is_elevated, run_tool, system_dir};
+
 /// The name of the scheduled task, the Run list entry, the entry in Windows'
 /// list of apps, the shortcuts and the program folders.
 pub fn name() -> &'static str {
@@ -74,6 +76,7 @@ pub fn task_xml(exe: &Path, user: &str, admin: bool) -> String {
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
     <Enabled>true</Enabled>
   </Settings>
   <Actions Context="Author">
@@ -95,20 +98,15 @@ pub fn current_user() -> Option<String> {
     })
 }
 
+// Windows' own tools are named by their full path throughout: by name alone,
+// a program of that name beside Tiddy would be run in their place.
+
 fn schtasks(arguments: &[&str]) -> bool {
-    Command::new("schtasks")
-        .args(arguments)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .is_ok_and(|output| output.status.success())
+    run_tool("schtasks.exe", arguments).is_ok_and(|output| output.status.success())
 }
 
 fn reg(arguments: &[&str]) -> bool {
-    Command::new("reg")
-        .args(arguments)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .is_ok_and(|output| output.status.success())
+    run_tool("reg.exe", arguments).is_ok_and(|output| output.status.success())
 }
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -122,14 +120,10 @@ fn create_task(exe: &Path, admin: bool) -> bool {
     let xml = task_xml(exe, &user, admin);
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
-    // A task that starts its program with administrator rights is defined
-    // from a file beside that program, in a folder only administrators can
-    // write to. In the temporary folder another program could swap the file
-    // before Windows reads it.
-    let folder = match (admin, exe.parent()) {
-        (true, Some(folder)) => folder.to_path_buf(),
-        _ => std::env::temp_dir(),
+    let Some(folder) = definition_folder(is_elevated(), admin_install_path().as_deref()) else {
+        return false;
     };
+    let made = !folder.exists() && std::fs::create_dir_all(&folder).is_ok();
     let file = folder.join("tiddy-task.xml");
     if std::fs::write(&file, bytes).is_err() {
         return false;
@@ -143,7 +137,23 @@ fn create_task(exe: &Path, admin: bool) -> bool {
         "/F",
     ]);
     let _ = std::fs::remove_file(file);
+    if made {
+        let _ = std::fs::remove_dir(folder);
+    }
     created
+}
+
+/// Where the task's definition is written for Windows to read. With
+/// administrator rights that is a folder only administrators can write to,
+/// whatever the task: in the temporary folder another program could swap the
+/// file before Windows reads it, and have a task of its own made with those
+/// rights. `None` if there is no such folder.
+fn definition_folder(elevated: bool, admin_program: Option<&Path>) -> Option<PathBuf> {
+    if elevated {
+        admin_program?.parent().map(Path::to_path_buf)
+    } else {
+        Some(std::env::temp_dir())
+    }
 }
 
 /// Registers `exe` to start at sign-in. Tries a scheduled task first and
@@ -204,7 +214,9 @@ pub fn default_folder() -> Option<PathBuf> {
 /// Program Files, which only administrators can change. A program started
 /// with those rights must not sit where any other program could replace it.
 pub fn admin_install_path() -> Option<PathBuf> {
-    std::env::var_os("ProgramFiles").map(|base| PathBuf::from(base).join(name()).join("tiddy.exe"))
+    // From Windows itself: the environment can be changed by any program.
+    crate::apps::known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles)
+        .map(|base| base.join(name()).join("tiddy.exe"))
 }
 
 /// True if both files exist and hold the same bytes.
@@ -217,10 +229,7 @@ fn same_contents(a: &Path, b: &Path) -> bool {
 
 /// Whether the sign-in task starts the program at `exe`.
 fn task_starts(exe: &Path) -> bool {
-    Command::new("schtasks")
-        .args(["/Query", "/TN", name(), "/XML"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    run_tool("schtasks.exe", &["/Query", "/TN", name(), "/XML"])
         .is_ok_and(|out| {
             // The definition comes back as UTF-16 or as the console's own
             // encoding, depending on the Windows version.
@@ -275,7 +284,7 @@ pub fn register() -> Result<(PathBuf, Method), String> {
         if is_admin && task_starts(&admin_target) && same_contents(source, &admin_target) {
             return Ok((admin_target, Method::Task));
         }
-        if crate::trimmer::windows::is_elevated() {
+        if is_elevated() {
             register_installed(true)?;
         } else {
             // Writing under Program Files and making a task that runs as
@@ -288,7 +297,7 @@ pub fn register() -> Result<(PathBuf, Method), String> {
             Err("Windows did not change how Tiddy starts.".to_owned())
         };
     }
-    if is_admin && !crate::trimmer::windows::is_elevated() {
+    if is_admin && !is_elevated() {
         // Replacing a task that runs as administrator needs those rights.
         run_elevated(&running, "--register-user-task")?;
         return if is_admin_task() {
@@ -297,19 +306,25 @@ pub fn register() -> Result<(PathBuf, Method), String> {
             Ok((target, Method::Task))
         };
     }
-    if is_admin {
-        schtasks(&["/Delete", "/TN", name(), "/F"]);
-    }
     if same_file(&running, &admin_target) {
         // Going back to ordinary rights from the administrator copy: the
         // per-user copy is what starts from now on, so bring it up to date.
-        if let Some(folder) = target.parent() {
-            let _ = std::fs::create_dir_all(folder);
-        }
-        let _ = std::fs::copy(&running, &target);
+        bring_up_to_date(&target)?;
     }
     let method = enable(&target, false)?;
     Ok((target, method))
+}
+
+/// Puts the running program in place of the copy at `target`, unless that is
+/// the same already.
+pub fn bring_up_to_date(target: &Path) -> Result<(), String> {
+    let running = std::env::current_exe().map_err(|error| error.to_string())?;
+    if same_contents(&running, target) {
+        return Ok(());
+    }
+    let folder = target.parent().ok_or("The install path has no folder.")?;
+    std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    crate::installer::place(folder, &crate::installer::own_programs()?[..1])
 }
 
 /// Whether the owner asked for Tiddy to start with administrator rights.
@@ -321,10 +336,7 @@ pub fn wants_admin() -> bool {
 
 /// Whether the sign-in task starts Tiddy with administrator rights.
 pub fn is_admin_task() -> bool {
-    Command::new("schtasks")
-        .args(["/Query", "/TN", name(), "/XML"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    run_tool("schtasks.exe", &["/Query", "/TN", name(), "/XML"])
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(ADMIN_LEVEL))
 }
 
@@ -333,7 +345,7 @@ pub fn is_admin_task() -> bool {
 pub fn register_installed(admin: bool) -> Result<Method, String> {
     if !admin {
         let target = install_path().ok_or("The programs folder could not be found.")?;
-        schtasks(&["/Delete", "/TN", name(), "/F"]);
+        // It takes the place of the one there, which stays if it fails.
         return enable(&target, false);
     }
     // With administrator rights the program is started from Program Files,
@@ -348,7 +360,6 @@ pub fn register_installed(admin: bool) -> Result<Method, String> {
         // The helper stays with the ordinary copy, or where it was set up.
         crate::installer::place(folder, &programs[..1])?;
     }
-    schtasks(&["/Delete", "/TN", name(), "/F"]);
     enable(&target, true)
 }
 
@@ -393,11 +404,35 @@ pub fn start_task() -> bool {
 /// Starts Tiddy again through its sign-in task a moment from now, so that
 /// a change of rights takes effect. The caller exits straight after.
 pub fn restart_through_task() -> bool {
-    Command::new("cmd")
-        .args(["/C", "timeout /t 2 /nobreak >nul & schtasks /Run /TN", name()])
+    let tools = system_dir();
+    let line = format!(
+        r#"/S /C "{0}\timeout.exe /t 2 /nobreak >nul & {0}\schtasks.exe /Run /TN "{1}"""#,
+        tools.display(),
+        name()
+    );
+    let _ = std::fs::write(crate::store::data_dir().join(RESTART), b"");
+    Command::new(tools.join("cmd.exe"))
+        .raw_arg(line)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .is_ok()
+}
+
+/// Left behind by a Tiddy that has itself started again, for the next one to
+/// know that this is no start at sign-in.
+const RESTART: &str = "restarting";
+/// How long that note counts.
+const RESTART_COUNTS: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether the Tiddy before this one asked for this start a moment ago.
+pub fn take_restart(data_dir: &Path) -> bool {
+    let note = data_dir.join(RESTART);
+    let since = std::fs::metadata(&note)
+        .and_then(|note| note.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok());
+    let _ = std::fs::remove_file(note);
+    since.is_some_and(|since| since < RESTART_COUNTS)
 }
 
 pub fn same_file(a: &Path, b: &Path) -> bool {
@@ -440,6 +475,37 @@ mod tests {
         let xml = task_xml(Path::new(r"C:\Tiddy\tiddy.exe"), r"HOME-PC\jo", true);
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(!xml.contains("LeastPrivilege"));
+    }
+
+    #[test]
+    fn task_runs_at_the_ordinary_priority() {
+        // Without this Windows uses 7, below the ordinary, and every game
+        // started from Tiddy would inherit it.
+        assert!(xml().contains("<Priority>4</Priority>"));
+    }
+
+    #[test]
+    fn with_admin_rights_the_definition_is_never_where_others_can_write() {
+        let program = Path::new(r"C:\Program Files\Tiddy\tiddy.exe");
+        assert_eq!(
+            definition_folder(true, Some(program)).as_deref(),
+            Some(Path::new(r"C:\Program Files\Tiddy"))
+        );
+        assert_eq!(definition_folder(true, None), None);
+        assert_eq!(definition_folder(false, Some(program)), Some(std::env::temp_dir()));
+    }
+
+    #[test]
+    fn a_restart_is_known_once_and_only_for_a_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!take_restart(dir.path()));
+        std::fs::write(dir.path().join(RESTART), b"").unwrap();
+        assert!(take_restart(dir.path()));
+        assert!(!take_restart(dir.path()));
+        let old = std::fs::File::create(dir.path().join(RESTART)).unwrap();
+        old.set_modified(std::time::SystemTime::now() - 2 * RESTART_COUNTS).unwrap();
+        drop(old);
+        assert!(!take_restart(dir.path()));
     }
 
     #[test]

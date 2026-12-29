@@ -6,8 +6,9 @@
 //! the icon is added again.
 //!
 //! It costs nothing while idle: Explorer sends messages to Tiddy's own
-//! window, which a subclass of that window answers. There is no polling,
-//! no timer and no hook into any other process.
+//! window, which a subclass of that window answers. There is no polling and
+//! no hook into any other process. Only an icon that Explorer was too busy
+//! to take, as at sign-in, is offered again a few times, by a timer.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -20,7 +21,7 @@ use windows::Win32::UI::Shell::{
     NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, RemoveWindowSubclass,
     SetWindowSubclass, Shell_NotifyIconW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{HICON, WM_APP, WM_CONTEXTMENU};
+use windows::Win32::UI::WindowsAndMessaging::{HICON, WM_APP, WM_CONTEXTMENU, WM_TIMER};
 use windows::core::w;
 
 /// What the icon asks of the interface.
@@ -104,7 +105,42 @@ pub fn add(hwnd: isize, tip: &str, commands: Sender<TrayCommand>, ctx: egui::Con
         }
     }
     WINDOW.store(hwnd, Ordering::Relaxed);
-    show(window)
+    let added = show(window);
+    TRIES_LEFT.store(if added { 0 } else { TRIES }, Ordering::Relaxed);
+    if !added {
+        try_later(window);
+    }
+    added
+}
+
+/// How many more times an icon Explorer did not take is offered to it.
+static TRIES_LEFT: AtomicU32 = AtomicU32::new(0);
+const TRIES: u32 = 20;
+/// How long between two of those times, in milliseconds.
+const TRY_AGAIN: u32 = 3000;
+/// The number of the timer for that, apart from the others on the window.
+const TIMER: usize = 0x71DE;
+
+fn try_later(window: HWND) {
+    // SAFETY: a timer on Tiddy's own window that sends it a message; one set
+    // before under this number is replaced.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(window), TIMER, TRY_AGAIN, None);
+    }
+}
+
+/// Offers the icon once more, for the last time if none are left.
+fn try_again(window: HWND) {
+    // SAFETY: the timer is this window's own.
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(window), TIMER);
+    }
+    let left = TRIES_LEFT.load(Ordering::Relaxed).saturating_sub(1);
+    let added = show(window);
+    TRIES_LEFT.store(if added { 0 } else { left }, Ordering::Relaxed);
+    if !added && left > 0 {
+        try_later(window);
+    }
 }
 
 /// Takes the icon away. Safe to call from any thread, and when there is no
@@ -292,10 +328,15 @@ unsafe extern "system" fn tray_proc(
             }
             return LRESULT(0);
         }
+        if message == WM_TIMER && wparam.0 == TIMER {
+            try_again(hwnd);
+            return LRESULT(0);
+        }
         let created = TASKBAR_CREATED.load(Ordering::Relaxed);
         if created != 0 && message == created {
             // Explorer has restarted and forgotten the icon.
-            show(hwnd);
+            TRIES_LEFT.store(TRIES, Ordering::Relaxed);
+            try_again(hwnd);
         }
         DefSubclassProc(hwnd, message, wparam, lparam)
     }

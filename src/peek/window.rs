@@ -219,7 +219,7 @@ pub fn front_as(page: isize) -> isize {
 pub fn bring_forward(window: isize) -> bool {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        IsHungAppWindow, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
     };
     if !exists(window) {
         return false;
@@ -228,7 +228,8 @@ pub fn bring_forward(window: isize) -> bool {
     // makes them fail harmlessly.
     unsafe {
         if IsIconic(handle(window)).as_bool() {
-            let _ = ShowWindow(handle(window), SW_RESTORE);
+            // Not waited for: a window that hangs would hang Tiddy too.
+            let _ = ShowWindowAsync(handle(window), SW_RESTORE);
         }
         let _ = SetForegroundWindow(handle(window));
         if foreground() == window {
@@ -237,7 +238,11 @@ pub fn bring_forward(window: isize) -> bool {
         let front = foreground();
         let front_thread = GetWindowThreadProcessId(handle(front), None);
         let this_thread = GetCurrentThreadId();
-        if front_thread != 0 && front_thread != this_thread {
+        // Joined to a window that hangs, this thread would hang too.
+        if front_thread != 0
+            && front_thread != this_thread
+            && !IsHungAppWindow(handle(front)).as_bool()
+        {
             let _ = AttachThreadInput(this_thread, front_thread, true);
             let _ = SetForegroundWindow(handle(window));
             let _ = AttachThreadInput(this_thread, front_thread, false);

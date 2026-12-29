@@ -124,7 +124,7 @@ pub fn place(folder: &Path, programs: &[Program]) -> Result<(), String> {
             .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
             .map_err(failed)?;
     }
-    for (name, _) in programs {
+    for (at, (name, _)) in programs.iter().enumerate() {
         let (current, fresh, old) = (
             folder.join(name),
             folder.join(beside(name, "new")),
@@ -132,17 +132,24 @@ pub fn place(folder: &Path, programs: &[Program]) -> Result<(), String> {
         );
         // A program that is running can be moved, though not replaced.
         let moved = current.is_file();
-        if moved {
-            std::fs::rename(&current, &old).map_err(failed)?;
-        }
-        if let Err(error) = std::fs::rename(&fresh, &current) {
-            if moved {
-                let _ = std::fs::rename(&old, &current);
+        let swapped = if moved { std::fs::rename(&current, &old) } else { Ok(()) }.and_then(|()| {
+            std::fs::rename(&fresh, &current).inspect_err(|_| {
+                if moved {
+                    let _ = std::fs::rename(&old, &current);
+                }
+            })
+        });
+        if let Err(error) = swapped {
+            // Those before it go back too: the programs belong together.
+            for (done, _) in &programs[..at] {
+                let _ = std::fs::rename(folder.join(beside(done, "old")), folder.join(done));
             }
             return Err(failed(error));
         }
+    }
+    for (name, _) in programs {
         // Still there if it is running, and replaced the next time.
-        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::remove_file(folder.join(beside(name, "old")));
     }
     Ok(())
 }
@@ -956,6 +963,18 @@ mod tests {
         assert!(place(dir.path(), &programs).is_err());
         assert_eq!(std::fs::read(dir.path().join(PROGRAM)).unwrap(), b"one");
         assert!(!dir.path().join(beside(PROGRAM, "new")).exists());
+    }
+
+    #[test]
+    fn when_the_second_program_cannot_be_replaced_the_first_goes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(PROGRAM), b"one").unwrap();
+        // A folder with something in it where the second program goes.
+        std::fs::create_dir(dir.path().join(helper::EXE)).unwrap();
+        std::fs::write(dir.path().join(helper::EXE).join("x"), b"x").unwrap();
+        let programs = [(PROGRAM, b"two".to_vec()), (helper::EXE, b"help".to_vec())];
+        assert!(place(dir.path(), &programs).is_err());
+        assert_eq!(std::fs::read(dir.path().join(PROGRAM)).unwrap(), b"one");
     }
 
     #[test]

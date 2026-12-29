@@ -17,6 +17,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A program that reports another version than its release would offer the
+      # same update over and over.
+      - name: The tag is the version of the program
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ('${{ github.ref_name }}' -ne "v$version") { throw "The tag is ${{ github.ref_name }}, but Cargo.toml says $version." }
+
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal
 

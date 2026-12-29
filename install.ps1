@@ -30,15 +30,14 @@ foreach ($name in 'tiddy.exe', 'tiddy-helper.exe') {
     if (-not $wanted -or $wanted -ne $actual) { throw "$name does not match the release's checksum." }
 }
 
-# A copy that is running cannot be replaced.
-Get-Process tiddy -ErrorAction SilentlyContinue | Stop-Process -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 500
-
-& (Join-Path $folder 'tiddy.exe') --install | Out-Host
+# A copy that is running is asked to close, and what it changed is put back.
+# Tiddy has no console of its own, so it has to be waited for.
+$install = Start-Process (Join-Path $folder 'tiddy.exe') '--install' -Wait -PassThru
+if ($install.ExitCode -ne 0) { throw 'Tiddy could not be installed.' }
 $entry = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Tiddy' -ErrorAction SilentlyContinue
 $target = if ($entry.InstallLocation) { $entry.InstallLocation } else { Join-Path $env:LOCALAPPDATA 'Programs\Tiddy' }
 $installed = Join-Path $target 'tiddy.exe'
 if (-not (Test-Path $installed)) { throw 'Tiddy was not installed.' }
-Start-Process -FilePath $installed -ArgumentList '--welcome'
+Start-Process -FilePath $installed -ArgumentList '--start', '--welcome'
 Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue
 "Tiddy $($release.tag_name) is installed. Rest the pointer on the bar at the top of the screen."

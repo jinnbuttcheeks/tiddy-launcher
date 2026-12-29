@@ -253,8 +253,7 @@ pub fn spawn(win: Win, home: &str, exit: &str, asked: Sender<Asked>) -> Receiver
                     } else {
                         Asked::Tasks
                     };
-                    // The pill may be hidden for a full-screen program.
-                    win.show_quietly();
+                    win.summon();
                     let _ = asked.send(ask);
                     win.request_repaint();
                 }

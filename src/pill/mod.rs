@@ -1200,7 +1200,12 @@ impl PillApp {
             && !fullscreen::full_screen_in_front();
         let rect = origin.map(|(x, y)| (x + left, y + top, right - left, bottom - top));
         let key = (wanted, rect, (radius * scale).round() as i32);
-        if self.blur_key == Some(key) {
+        // The watching thread hides the blur too, without a word here.
+        let as_wanted = self
+            .backdrop
+            .as_ref()
+            .is_none_or(|blur| blur.is_showing() == (wanted && rect.is_some()));
+        if self.blur_key == Some(key) && as_wanted {
             return;
         }
         self.blur_key = Some(key);
@@ -5156,6 +5161,10 @@ impl eframe::App for PillApp {
             self.open_on_peek(&ctx);
         }
         self.follow_pointer();
+        if let Some(win) = &self.win {
+            // Before anything is taken in, so that no request falls between.
+            win.answered();
+        }
         self.take_tray_commands(&ctx, now);
         self.handle_input(&ctx, window, now);
         self.follow_sound(&ctx, now);

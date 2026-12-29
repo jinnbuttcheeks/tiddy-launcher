@@ -14,9 +14,11 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
-    IsWindow, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SetForegroundWindow,
-    ShowWindow, ShowWindowAsync,
+    IsWindow, SHOW_WINDOW_CMD, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    SetForegroundWindow, ShowWindow, ShowWindowAsync,
 };
+
+use crate::diagnostics::{Kind, note};
 
 /// Size of the primary display in egui points, and its scale factor.
 pub fn primary_display() -> ([f32; 2], f32) {
@@ -44,6 +46,9 @@ struct Shared {
     hidden: AtomicBool,
     /// True while the pill's panel is open.
     panel_open: AtomicBool,
+    /// The owner asked for Tiddy and the interface has not answered yet.
+    /// Until it has, the window is not hidden for a full-screen program.
+    summoned: AtomicBool,
 }
 
 /// A handle to Tiddy's window that other threads can use.
@@ -251,9 +256,7 @@ impl Win {
     pub fn come_home(&self) {
         match &self.home {
             Some(requests) => {
-                // The pill may be hidden for a full-screen program; it has to
-                // be showing before it can be given frames to draw.
-                self.show_quietly();
+                self.summon();
                 let _ = requests.send(());
             }
             None => bring_to_front(self.hwnd),
@@ -335,31 +338,68 @@ impl Win {
         }
     }
 
-    /// Hides the window without closing it.
-    pub fn hide(&self) {
-        self.shared.hidden.store(true, Ordering::Relaxed);
-        // SAFETY: the handle is Tiddy's own window.
-        unsafe {
-            let _ = ShowWindow(self.handle(), SW_HIDE);
+    /// The owner asks for Tiddy, which is about to be told. The pill may be
+    /// hidden for a full-screen program; it has to be showing before it can
+    /// be given frames to draw, and stay so until it has [`answered`].
+    ///
+    /// [`answered`]: Self::answered
+    pub fn summon(&self) {
+        self.shared.summoned.store(true, Ordering::SeqCst);
+        self.show_quietly();
+    }
+
+    /// The interface is about to take in whatever the owner asked for.
+    pub fn answered(&self) {
+        if self.shared.summoned.swap(false, Ordering::SeqCst) {
+            crate::quiet::ring();
         }
+    }
+
+    /// Whether the owner has asked for Tiddy and it has not answered yet.
+    pub fn is_summoned(&self) -> bool {
+        self.shared.summoned.load(Ordering::SeqCst)
+    }
+
+    /// Hides the window without closing it, unless the owner asks for it at
+    /// this very moment.
+    pub fn hide(&self) {
+        self.shared.hidden.store(true, Ordering::SeqCst);
+        self.show_as(SW_HIDE);
+        note(Kind::Window, || "hidden for a full-screen program".to_owned());
         crate::quiet::ring();
+        // Whoever asked just before saw a window that was not hidden yet.
+        if self.is_summoned() {
+            self.show_quietly();
+        }
     }
 
     /// Shows the window without taking the keyboard from the window in use.
     pub fn show_quietly(&self) {
-        if !self.shared.hidden.swap(false, Ordering::Relaxed) {
+        if !self.shared.hidden.swap(false, Ordering::SeqCst) {
             return;
         }
+        self.show_as(SW_SHOWNOACTIVATE);
+        note(Kind::Window, || "shown again".to_owned());
+        crate::quiet::ring();
+    }
+
+    /// Hides or shows the window. From another thread it is asked for and
+    /// not waited for, so that a busy interface never holds that thread up.
+    fn show_as(&self, how: SHOW_WINDOW_CMD) {
         // SAFETY: the handle is Tiddy's own window.
         unsafe {
-            let _ = ShowWindow(self.handle(), SW_SHOWNOACTIVATE);
+            let own = GetWindowThreadProcessId(self.handle(), None) == GetCurrentThreadId();
+            let _ = if own {
+                ShowWindow(self.handle(), how)
+            } else {
+                ShowWindowAsync(self.handle(), how)
+            };
         }
-        crate::quiet::ring();
     }
 
     /// True while the window is hidden for a full-screen program.
     pub fn is_hidden(&self) -> bool {
-        self.shared.hidden.load(Ordering::Relaxed)
+        self.shared.hidden.load(Ordering::SeqCst)
     }
 
     /// Tells the background threads whether the panel is open.
@@ -490,12 +530,9 @@ fn bring_to_front(hwnd: isize) {
     // handle whose window has since closed.
     unsafe {
         if IsIconic(hwnd).as_bool() {
-            // Waiting for a window that hangs would hang this thread too.
-            if IsHungAppWindow(hwnd).as_bool() {
-                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-            } else {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
+            // Never waited for: a window that hangs, or has only just begun
+            // to, would hang this thread too.
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
         let _ = SetForegroundWindow(hwnd);
     }

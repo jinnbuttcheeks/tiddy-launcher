@@ -45,10 +45,13 @@ impl Page {
 
 /// Opens the window on `page` and returns once it is closed.
 pub fn run(page: Page, args: &[String]) -> eframe::Result {
-    if page == Page::Remove && installer::move_aside() {
-        return Ok(());
-    }
-    if is_open_already() {
+    // Looked at before a copy is put aside, which would find it open too
+    // and be left behind.
+    let ended = is_open_elsewhere() || (page == Page::Remove && installer::move_aside());
+    if ended || is_open_already() {
+        if page == Page::Remove {
+            installer::clean_up_aside();
+        }
         return Ok(());
     }
     let test = args
@@ -97,6 +100,23 @@ pub fn run(page: Page, args: &[String]) -> eframe::Result {
         installer::clean_up_aside();
     }
     done
+}
+
+/// Whether another of these windows is open, without counting as one.
+fn is_open_elsewhere() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    use windows::core::w;
+    // SAFETY: the name is a static null-terminated string, and the handle is
+    // closed again at once.
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("Local\\TiddySetupWindow")) } {
+        Ok(mutex) => {
+            // SAFETY: as above.
+            let _ = unsafe { CloseHandle(mutex) };
+            true
+        }
+        Err(error) => error.code() == ERROR_ACCESS_DENIED.to_hresult(),
+    }
 }
 
 /// Whether another of these windows is open. Two would get in each other's

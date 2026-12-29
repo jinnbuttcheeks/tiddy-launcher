@@ -38,6 +38,7 @@ fn main() -> eframe::Result {
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
     }
+    tiddy::start::at_ordinary_priority();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let value_of = |flag: &str| {
@@ -50,7 +51,7 @@ fn main() -> eframe::Result {
     // Tiddy is a windowed program, so it has no console of its own. When it
     // is run with a flag from a terminal, borrow that terminal so the
     // flag's output is visible there.
-    if args.iter().any(|a| a.starts_with("--")) {
+    if tiddy::start::prints(&args) {
         // SAFETY: the call takes a constant. It fails harmlessly when there
         // is no parent console or output is already redirected.
         unsafe {
@@ -62,9 +63,19 @@ fn main() -> eframe::Result {
     if has("--install") {
         // Copy Tiddy to its per-user programs folder and register that copy
         // to start at sign-in.
+        // One that is running is asked to close first, so that it puts
+        // back what it changed.
+        for path in [tiddy::autostart::install_path(), tiddy::autostart::admin_install_path()] {
+            if let Some(path) = path.filter(|_| !tiddy::autostart::is_pretend()) {
+                tiddy::installer::stop(&path);
+            }
+        }
         match tiddy::autostart::install() {
             Ok((path, method)) => println!("Installed to {} ({method:?})", path.display()),
-            Err(error) => println!("Install failed: {error}"),
+            Err(error) => {
+                println!("Install failed: {error}");
+                std::process::exit(1);
+            }
         }
         return Ok(());
     }
@@ -81,12 +92,16 @@ fn main() -> eframe::Result {
         let on = has("--admin-on");
         let data_dir = tiddy::store::data_dir();
         let mut settings: tiddy::settings::Settings = tiddy::store::load(&data_dir, "settings.json");
-        settings.run_as_admin = on;
+        let before = std::mem::replace(&mut settings.run_as_admin, on);
         let _ = tiddy::store::save(&data_dir, "settings.json", &settings);
         match tiddy::autostart::install() {
             Ok(_) if on => println!("Tiddy will start as administrator. Close it and start it from its task, or sign in again."),
             Ok(_) => println!("Tiddy will start without administrator rights."),
-            Err(error) => println!("Not changed: {error}"),
+            Err(error) => {
+                settings.run_as_admin = before;
+                let _ = tiddy::store::save(&data_dir, "settings.json", &settings);
+                println!("Not changed: {error}");
+            }
         }
         return Ok(());
     }
@@ -194,7 +209,7 @@ fn main() -> eframe::Result {
     }
     if args
         .iter()
-        .any(|a| a.starts_with("--trimmer-") || a == "--dump-trimmer" || a.contains("-helper"))
+        .any(|a| a.starts_with("--trimmer-") || a == "--dump-trimmer" || (a.starts_with("--") && a.contains("-helper")))
     {
         trimmer_command(&args);
         return Ok(());
@@ -379,10 +394,20 @@ fn main() -> eframe::Result {
     if let Some(process) = updated {
         tiddy::update::wait_for(process);
     }
-    // Holding Shift while Tiddy starts skips it, as a way out if it ever
-    // misbehaves at sign-in.
+    if let Some(folder) = value_of("--control").map(PathBuf::from) {
+        // A test copy never works on the owner's own settings and records.
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let owner = tiddy::apps::known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData);
+        if tiddy::start::is_owners(local.as_deref(), owner.as_deref()) {
+            // SAFETY: no other thread has been started yet.
+            unsafe { std::env::set_var("LOCALAPPDATA", folder.join("data")) };
+        }
+    }
+    // Holding Shift while Tiddy starts at sign-in skips it.
     // SAFETY: GetAsyncKeyState takes a key code and has no preconditions.
-    if unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) } < 0 {
+    let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) } < 0;
+    let restarting = !has("--control") && tiddy::autostart::take_restart(&tiddy::store::data_dir());
+    if tiddy::start::is_skipped(&args, shift, restarting) {
         return Ok(());
     }
     // The first run on a PC opens the setup window, unless Tiddy was already

@@ -126,7 +126,7 @@ impl PillApp {
             "version={running} | newer={} | notice={} | older={} | working={}",
             shown(state.newer(running)),
             shown(state.worth_pointing_out(running)),
-            shown(state.older(running)),
+            shown(state.older(running).filter(|_| crate::update::has_older())),
             self.updates.work.is_some(),
         )
     }
@@ -295,7 +295,7 @@ impl PillApp {
                 button("   Look now".into(), looked),
             ),
         ];
-        if let Some(older) = state.older(Version::running()) {
+        if let Some(older) = state.older(Version::running()).filter(|_| crate::update::has_older()) {
             rows.push((
                 DesktopAction::GoBack,
                 button(
