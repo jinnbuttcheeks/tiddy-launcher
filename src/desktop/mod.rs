@@ -28,11 +28,38 @@ pub struct RecordedIcon {
     pub y: i32,
 }
 
+/// What the displays were like when icon positions were read. Positions are
+/// measured from the corner of a view that spans every display, so they mean
+/// something else once that changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Screen {
+    /// Where the view's corner is on the screen.
+    pub origin: Point,
+    /// The primary display's size in pixels, and its scale.
+    pub size: Point,
+    pub percent: u32,
+    /// Every display as `(left, top, right, bottom)` on the screen.
+    pub displays: Vec<(i32, i32, i32, i32)>,
+}
+
+impl Screen {
+    /// Whether a position in the view is on one of the displays.
+    fn shows(&self, at: Point) -> bool {
+        let (x, y) = (at.0 + self.origin.0, at.1 + self.origin.1);
+        self.displays
+            .iter()
+            .any(|(left, top, right, bottom)| (*left..*right).contains(&x) && (*top..*bottom).contains(&y))
+    }
+}
+
 /// The owner's own layout, as it was before Tiddy first arranged the icons.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Record {
     pub icons: Vec<RecordedIcon>,
+    /// The displays at the time. `None` in a record of an earlier version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen: Option<Screen>,
 }
 
 /// Something that can report and set icon positions. The real desktop is one;
@@ -42,6 +69,14 @@ pub trait IconView {
     fn positions(&self) -> Vec<(String, Point)>;
     /// Moves the icon with `key`. Returns false if there is no such icon.
     fn place(&mut self, key: &str, to: Point) -> bool;
+    /// As [`Self::place`] for many icons, with the answer for each.
+    fn place_all(&mut self, targets: &[(String, Point)]) -> Vec<bool> {
+        targets.iter().map(|(key, to)| self.place(key, *to)).collect()
+    }
+    /// What the displays are like, if that can be told.
+    fn screen(&self) -> Option<Screen> {
+        None
+    }
 }
 
 /// True when there is a layout to put back.
@@ -60,33 +95,76 @@ pub fn arrange(view: &mut dyn IconView, data_dir: &Path, targets: &[(String, Poi
                 .into_iter()
                 .map(|(key, (x, y))| RecordedIcon { key, x, y })
                 .collect(),
+            screen: view.screen(),
         };
         if store::save(data_dir, RECORD, &record).is_err() {
             // Without a record there would be no way back, so do nothing.
             return 0;
         }
     }
-    targets
-        .iter()
-        .filter(|(key, to)| view.place(key, *to))
-        .count()
+    view.place_all(targets).into_iter().filter(|moved| *moved).count()
 }
 
-/// Puts every recorded icon that is still on the desktop back where it was,
-/// leaves icons that have appeared since alone, and then forgets the record.
-/// Returns how many icons were put back.
-pub fn put_back(view: &mut dyn IconView, data_dir: &Path) -> usize {
+/// How far recorded positions have to move to mean the same places on the
+/// screen, or why they cannot.
+fn shift(then: &Screen, now: &Screen) -> Result<Point, String> {
+    if (then.size, then.percent) != (now.size, now.percent) {
+        let ((width, height), percent) = (then.size, then.percent);
+        return Err(format!(
+            "Those icon places are for a main display of {width} by {height} at {percent} %. Set it to that first."
+        ));
+    }
+    Ok((then.origin.0 - now.origin.0, then.origin.1 - now.origin.1))
+}
+
+/// Puts every recorded icon that is still on the desktop back where it was
+/// and leaves icons that have appeared since alone. Returns how many icons
+/// were put back.
+///
+/// The record is forgotten once every icon in it has been seen to. If the
+/// displays are not as they were, icons on a display that is there go to the
+/// same place on it; if any cannot, the record is kept and the error says
+/// why.
+pub fn put_back(view: &mut dyn IconView, data_dir: &Path) -> Result<usize, String> {
     if !has_record(data_dir) {
-        return 0;
+        return Ok(0);
     }
     let record: Record = store::load(data_dir, RECORD);
-    let restored = record
-        .icons
-        .iter()
-        .filter(|icon| view.place(&icon.key, (icon.x, icon.y)))
-        .count();
+    // Records of earlier versions do not say what the displays were like.
+    let screens = record.screen.as_ref().zip(view.screen());
+    let (x, y) = match &screens {
+        Some((then, now)) => shift(then, now)?,
+        None => (0, 0),
+    };
+    let there: std::collections::HashSet<String> =
+        view.positions().into_iter().map(|(key, _)| key).collect();
+    let mut away = 0;
+    let mut targets = Vec::new();
+    for icon in record.icons.iter().filter(|icon| there.contains(&icon.key)) {
+        let to = (icon.x + x, icon.y + y);
+        if let Some((then, now)) = &screens
+            && then.shows((icon.x, icon.y))
+            && !now.shows(to)
+        {
+            away += 1;
+        } else {
+            targets.push((icon.key.clone(), to));
+        }
+    }
+    let restored = view.place_all(&targets).into_iter().filter(|moved| *moved).count();
+    if away > 0 {
+        return Err(format!(
+            "Put {restored} icons back. {away} more were on a display that is off now: turn it on and try again."
+        ));
+    }
+    if restored < targets.len() {
+        return Err(format!(
+            "Windows moved only {restored} of {} icons. Try again.",
+            targets.len()
+        ));
+    }
     let _ = std::fs::remove_file(data_dir.join(RECORD));
-    restored
+    Ok(restored)
 }
 
 /// The desktop's grid in pixels: where cell (0, 0) is and how far apart
@@ -207,14 +285,16 @@ pub fn tidy(data_dir: &Path, games: &group::GameIndex) -> Result<String, String>
         .iter()
         .filter_map(|(icon, _, to)| to.map(|to| (icon.key.clone(), to)))
         .collect();
-    arrange(&mut desktop, data_dir, &targets);
+    if arrange(&mut desktop, data_dir, &targets) == 0 && !targets.is_empty() {
+        return Err("The icons could not be moved.".to_owned());
+    }
     Ok(planned.summary())
 }
 
 /// Puts the real desktop's icons back. Returns how many were moved.
 pub fn put_back_now(data_dir: &Path) -> Result<usize, String> {
     let mut desktop = view::Desktop::open().ok_or("The desktop could not be reached.")?;
-    Ok(put_back(&mut desktop, data_dir))
+    put_back(&mut desktop, data_dir)
 }
 
 /// The names of everything in the desktop folders, sorted. A change in this
@@ -404,6 +484,16 @@ pub fn put_back_rustyfiles(data_dir: &Path) -> Result<String, String> {
 static KEEP_TIDY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static KEEP_TIDY_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The settings as they are saved now, or `before` if there are none.
+fn settings_now(data_dir: &Path, before: &crate::settings::Settings) -> crate::settings::Settings {
+    const FILE: &str = "settings.json";
+    if data_dir.join(FILE).is_file() {
+        store::load(data_dir, FILE)
+    } else {
+        before.clone()
+    }
+}
+
 /// Turns "Keep tidy" on or off. While on, a background thread re-tidies the
 /// desktop when an icon is added to or removed from either desktop folder.
 /// It does not react to the owner dragging icons around.
@@ -511,6 +601,9 @@ pub fn set_keep_tidy(on: bool, data_dir: std::path::PathBuf, settings: crate::se
             known = now;
             // Give Explorer a moment to put the new icon on the desktop.
             std::thread::sleep(std::time::Duration::from_secs(2));
+            // The thread lives for months, so the settings it was started
+            // with may be long out of date.
+            let settings = settings_now(&data_dir, &settings);
             let content = crate::content::load(&data_dir, &settings);
             let extra: Vec<std::path::PathBuf> = settings
                 .game_folders
@@ -533,12 +626,16 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         icons: Vec<(String, Point)>,
+        screen: Option<Screen>,
+        /// Icons Windows will not move.
+        stuck: Vec<String>,
     }
 
     impl Fake {
         fn with(icons: &[(&str, Point)]) -> Self {
             Self {
                 icons: icons.iter().map(|(k, p)| ((*k).to_owned(), *p)).collect(),
+                ..Self::default()
             }
         }
 
@@ -552,7 +649,14 @@ mod tests {
             self.icons.clone()
         }
 
+        fn screen(&self) -> Option<Screen> {
+            self.screen.clone()
+        }
+
         fn place(&mut self, key: &str, to: Point) -> bool {
+            if self.stuck.iter().any(|stuck| stuck == key) {
+                return false;
+            }
             match self.icons.iter_mut().find(|(k, _)| k == key) {
                 Some(icon) => {
                     icon.1 = to;
@@ -591,7 +695,7 @@ mod tests {
         arrange(&mut view, dir.path(), &targets(&[("a", (0, 0))]));
         arrange(&mut view, dir.path(), &targets(&[("a", (900, 900))]));
         assert_eq!(view.at("a"), Some((900, 900)));
-        assert_eq!(put_back(&mut view, dir.path()), 1);
+        assert_eq!(put_back(&mut view, dir.path()), Ok(1));
         // Back to the owner's own position, not Tiddy's first arrangement.
         assert_eq!(view.at("a"), Some((10, 10)));
     }
@@ -609,7 +713,7 @@ mod tests {
         view.icons.retain(|(key, _)| key != "leaves");
         view.icons.push(("new".to_owned(), (700, 700)));
 
-        assert_eq!(put_back(&mut view, dir.path()), 1);
+        assert_eq!(put_back(&mut view, dir.path()), Ok(1));
         assert_eq!(view.at("stays"), Some((10, 10)));
         assert_eq!(view.at("new"), Some((700, 700)));
         assert!(!has_record(dir.path()));
@@ -619,8 +723,102 @@ mod tests {
     fn putting_back_with_no_record_does_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let mut view = Fake::with(&[("a", (10, 10))]);
-        assert_eq!(put_back(&mut view, dir.path()), 0);
+        assert_eq!(put_back(&mut view, dir.path()), Ok(0));
         assert_eq!(view.at("a"), Some((10, 10)));
+    }
+
+    const MAIN: (i32, i32, i32, i32) = (0, 0, 3840, 2160);
+    /// A second display to the left of the main one.
+    const SIDE: (i32, i32, i32, i32) = (-1920, 0, 0, 1080);
+
+    fn screen(displays: &[(i32, i32, i32, i32)]) -> Screen {
+        Screen {
+            origin: (displays.iter().map(|display| display.0).min().unwrap(), 0),
+            size: (3840, 2160),
+            percent: 150,
+            displays: displays.to_vec(),
+        }
+    }
+
+    #[test]
+    fn icons_go_back_to_the_same_place_when_the_second_display_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        // The view begins at the second display, 1920 pixels to the left.
+        let mut view = Fake::with(&[("main", (1930, 10)), ("side", (20, 20))]);
+        view.screen = Some(screen(&[MAIN, SIDE]));
+        arrange(&mut view, dir.path(), &targets(&[("main", (0, 0)), ("side", (0, 100))]));
+
+        view.screen = Some(screen(&[MAIN]));
+        let said = put_back(&mut view, dir.path()).unwrap_err();
+        assert!(said.contains("1 more"), "{said}");
+        assert_eq!(view.at("main"), Some((10, 10)));
+        // Its place is not on any display now, so it is left, and remembered.
+        assert_eq!(view.at("side"), Some((0, 100)));
+        assert!(has_record(dir.path()));
+
+        view.screen = Some(screen(&[MAIN, SIDE]));
+        assert_eq!(put_back(&mut view, dir.path()), Ok(2));
+        assert_eq!(view.at("main"), Some((1930, 10)));
+        assert_eq!(view.at("side"), Some((20, 20)));
+        assert!(!has_record(dir.path()));
+    }
+
+    #[test]
+    fn places_for_another_resolution_or_scale_are_kept_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut view = Fake::with(&[("a", (3000, 10))]);
+        view.screen = Some(screen(&[MAIN]));
+        arrange(&mut view, dir.path(), &targets(&[("a", (0, 0))]));
+        for (size, percent) in [((1920, 1440), 150), ((3840, 2160), 100)] {
+            view.screen = Some(Screen {
+                size,
+                percent,
+                ..screen(&[MAIN])
+            });
+            assert!(put_back(&mut view, dir.path()).unwrap_err().contains("3840 by 2160 at 150 %"));
+            assert_eq!(view.at("a"), Some((0, 0)));
+            assert!(has_record(dir.path()));
+        }
+    }
+
+    #[test]
+    fn a_record_of_an_earlier_version_is_still_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = r#"{"icons": [{"key": "a", "x": 10, "y": 20}]}"#;
+        std::fs::write(dir.path().join(RECORD), old).unwrap();
+        let mut view = Fake::with(&[("a", (0, 0))]);
+        view.screen = Some(screen(&[MAIN]));
+        assert_eq!(put_back(&mut view, dir.path()), Ok(1));
+        assert_eq!(view.at("a"), Some((10, 20)));
+        assert!(!has_record(dir.path()));
+    }
+
+    #[test]
+    fn the_record_is_kept_while_windows_will_not_move_an_icon() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut view = Fake::with(&[("a", (10, 10)), ("b", (20, 20))]);
+        arrange(&mut view, dir.path(), &targets(&[("a", (0, 0)), ("b", (0, 100))]));
+        view.stuck.push("b".to_owned());
+        assert!(put_back(&mut view, dir.path()).is_err());
+        view.stuck.clear();
+        assert_eq!(put_back(&mut view, dir.path()), Ok(2));
+        assert_eq!(view.at("b"), Some((20, 20)));
+    }
+
+    #[test]
+    fn keep_tidy_goes_by_the_settings_of_the_moment() {
+        use crate::settings::Settings;
+        let dir = tempfile::tempdir().unwrap();
+        let with = |folder: &str| Settings {
+            game_folders: vec![folder.to_owned()],
+            ..Settings::default()
+        };
+        let first = with("C:/Old");
+        assert_eq!(settings_now(dir.path(), &first).game_folders, first.game_folders);
+        for folder in ["C:/New", "C:/Newer"] {
+            store::save(dir.path(), "settings.json", &with(folder)).unwrap();
+            assert_eq!(settings_now(dir.path(), &first).game_folders, [folder.to_owned()]);
+        }
     }
 
     #[test]
