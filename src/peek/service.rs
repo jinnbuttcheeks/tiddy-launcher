@@ -31,8 +31,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GW_HWNDPREV, GWL_EXSTYLE, GetCursorPos, GetMessageW, GetSystemMetrics,
     GetWindow, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, KillTimer, MSG, PM_NOREMOVE,
-    PeekMessageW, PostThreadMessageW, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_APP,
-    WM_HOTKEY, WM_TIMER, WS_EX_NOACTIVATE,
+    PeekMessageW, PostThreadMessageW, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_APP, WM_HOTKEY, WM_TIMER,
+    WS_EX_NOACTIVATE,
 };
 
 use super::browser;
@@ -617,14 +618,21 @@ impl State {
             status.last_return = Some((back, since.elapsed().as_millis()));
         }
         if !back {
-            self.notice("Click the game to continue");
+            self.ask_for_a_click(to);
         }
     }
 
-    fn notice(&mut self, text: &str) {
+    /// Asks for a click on the game, on screen only: the panel has closed,
+    /// and the line would be out of date when it opens again. `to` is the
+    /// game's window, or 0 if it is not known.
+    fn ask_for_a_click(&self, to: isize) {
         let display = self.display_for(window::foreground());
-        overlay::notice(display.rect, text, display.scale);
-        self.tell(text);
+        overlay::notice(
+            display.rect,
+            "Click the game to continue",
+            display.scale,
+            to,
+        );
     }
 
     /// Takes the page out of sight: hidden and paused, or, while it is
@@ -667,10 +675,7 @@ impl State {
         if crate::pill::fullscreen::should_hide(crate::pill::fullscreen::read(self.own)) {
             return;
         }
-        let opening = self
-            .opened
-            .as_ref()
-            .is_none();
+        let opening = self.opened.as_ref().is_none();
         if !self.ensure_open(id) {
             self.publish();
             return;
@@ -730,7 +735,7 @@ impl State {
                 browser::ask_to_yield(target);
                 self.hand_back(to, started);
             }
-            Keyboard::Nowhere => self.notice("Click the game to continue"),
+            Keyboard::Nowhere => self.ask_for_a_click(0),
         }
         self.put_away();
         if self.pinned.is_some() {

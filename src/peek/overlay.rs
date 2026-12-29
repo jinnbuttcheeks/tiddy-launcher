@@ -7,12 +7,14 @@
 //! and no memory for them. They draw only when Windows asks them to paint;
 //! the page in the panel is a live thumbnail that Windows itself composes,
 //! so there is no work per frame. The notice alone has a timer, which runs
-//! only while it is shown and ends it.
+//! for its few seconds at most and ends it as soon as it is out of date.
 //!
 //! All of them must be made and dropped on the thread whose message loop
 //! serves them: Peek's service thread.
 
+use std::cell::Cell;
 use std::sync::Once;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -28,12 +30,15 @@ use windows::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HWND_TOPMOST,
-    KillTimer, LWA_ALPHA, MA_NOACTIVATE, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    IsWindowVisible, KillTimer, LWA_ALPHA, MA_NOACTIVATE, RegisterClassW, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -45,6 +50,18 @@ const CLASS: PCWSTR = w!("TiddyPeekOverlay");
 const HIT_TRANSPARENT: isize = -1;
 /// The notice's timer.
 const NOTICE_TIMER: usize = 1;
+/// How often the notice looks whether it is out of date, in milliseconds.
+const NOTICE_LOOK_MS: u32 = 40;
+/// The notice waits this long before it shows: a window that is just coming
+/// to the front by itself needs no click.
+const NOTICE_DELAY: Duration = Duration::from_millis(150);
+/// The longest a notice stays when nothing is clicked.
+const NOTICE_LONGEST: Duration = Duration::from_secs(4);
+
+thread_local! {
+    /// The notice this thread has up, or 0.
+    static NOTICE: Cell<isize> = const { Cell::new(0) };
+}
 
 /// Colours, as Windows takes them (`0x00BBGGRR`).
 mod colour {
@@ -65,7 +82,57 @@ enum Paint {
         scale: f32,
     },
     /// A line of text on a dark pill.
-    Notice { text: Vec<u16>, scale: f32 },
+    Notice {
+        text: Vec<u16>,
+        scale: f32,
+        since: Instant,
+        stay: Stay,
+    },
+}
+
+/// What the notice does after a look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Wait,
+    Show,
+    End,
+}
+
+/// Decides how long the notice stays: until a mouse button is pressed
+/// anywhere, or until the window it asks for is in front.
+struct Stay {
+    /// The window the owner is asked to click, or 0 if it is not known.
+    wanted: isize,
+    /// Whether a button was down at the last look. The press that put the
+    /// page away may still be held; it does not count.
+    down: bool,
+}
+
+impl Stay {
+    fn look(&mut self, age: Duration, down: bool, front: isize) -> Next {
+        let pressed = down && !self.down;
+        self.down = down;
+        let there = self.wanted != 0 && front == self.wanted;
+        if pressed || there || age >= NOTICE_LONGEST {
+            Next::End
+        } else if age >= NOTICE_DELAY {
+            Next::Show
+        } else {
+            Next::Wait
+        }
+    }
+}
+
+/// Whether any mouse button is down, or was pressed since the last call, so
+/// a click shorter than the time between two looks counts too.
+fn any_button() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+        .into_iter()
+        // SAFETY: a plain query of the mouse's state. Every button is asked,
+        // which clears what each remembers.
+        .fold(false, |any, key| {
+            (unsafe { GetAsyncKeyState(i32::from(key.0)) } != 0) | any
+        })
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -89,10 +156,7 @@ unsafe extern "system" fn procedure(
         }
         WM_TIMER if wparam.0 == NOTICE_TIMER => {
             // SAFETY: the window is this thread's own.
-            unsafe {
-                let _ = KillTimer(Some(window), NOTICE_TIMER);
-                let _ = DestroyWindow(window);
-            }
+            unsafe { look_at_notice(window) };
             LRESULT(0)
         }
         WM_NCDESTROY => {
@@ -103,11 +167,45 @@ unsafe extern "system" fn procedure(
                 if data != 0 {
                     drop(Box::from_raw(data as *mut Paint));
                 }
+                if NOTICE.get() == window::raw(window) {
+                    NOTICE.set(0);
+                }
                 DefWindowProcW(window, message, wparam, lparam)
             }
         }
         // SAFETY: passed on exactly as Windows gave them.
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+/// One look at whether the notice should show, stay or go.
+///
+/// # Safety
+///
+/// `window` is a notice made by this thread.
+unsafe fn look_at_notice(window: HWND) {
+    // SAFETY: the user data is the Paint set at creation, alive until
+    // WM_NCDESTROY; the borrow ends before any call that sends messages.
+    unsafe {
+        let data = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Paint;
+        let next = match data.as_mut() {
+            Some(Paint::Notice { stay, since, .. }) => {
+                stay.look(since.elapsed(), any_button(), window::foreground())
+            }
+            _ => Next::End,
+        };
+        match next {
+            Next::Wait => {}
+            Next::Show => {
+                if !IsWindowVisible(window).as_bool() {
+                    let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+                }
+            }
+            Next::End => {
+                let _ = KillTimer(Some(window), NOTICE_TIMER);
+                let _ = DestroyWindow(window);
+            }
+        }
     }
 }
 
@@ -234,7 +332,7 @@ unsafe fn paint(window: HWND) {
                 SelectObject(dc, old);
                 let _ = DeleteObject(title_font.into());
             }
-            Some(Paint::Notice { text, scale }) => {
+            Some(Paint::Notice { text, scale, .. }) => {
                 fill(&client, colour::STRIP);
                 let text_font = font(12.0, *scale, true);
                 let old = SelectObject(dc, HGDIOBJ(text_font.0));
@@ -449,9 +547,11 @@ impl Drop for ViewPanel {
     }
 }
 
-/// Shows `text` for a few seconds at the top of `display`, then takes it
-/// away by itself.
-pub fn notice(display: Rect, text: &str, scale: f32) {
+/// Shows `text` at the top of `display` until a mouse button is pressed
+/// anywhere, until `wanted` (0 if not known) is in front, or for a few
+/// seconds at most. It replaces a notice that is still up.
+pub fn notice(display: Rect, text: &str, scale: f32, wanted: isize) {
+    destroy(NOTICE.get());
     let width = ((text.chars().count() as f32 * 7.4 + 48.0) * scale).round() as i32;
     let height = (36.0 * scale).round() as i32;
     let rect = Rect::from_size(
@@ -467,20 +567,141 @@ pub fn notice(display: Rect, text: &str, scale: f32) {
         Paint::Notice {
             text: wide(text),
             scale,
+            since: Instant::now(),
+            stay: Stay {
+                wanted,
+                down: any_button(),
+            },
         },
     ) else {
         return;
     };
-    show_on_top(made, rect);
+    NOTICE.set(made);
     // SAFETY: our own window; the timer ends with it.
     unsafe {
-        SetTimer(Some(window::handle(made)), NOTICE_TIMER, 4000, None);
+        SetTimer(
+            Some(window::handle(made)),
+            NOTICE_TIMER,
+            NOTICE_LOOK_MS,
+            None,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn the_notice_ends_at_the_first_click() {
+        let mut stay = Stay {
+            wanted: 10,
+            down: false,
+        };
+        assert_eq!(stay.look(ms(40), false, 20), Next::Wait);
+        assert_eq!(stay.look(ms(160), false, 20), Next::Show);
+        assert_eq!(stay.look(ms(200), true, 20), Next::End);
+    }
+
+    #[test]
+    fn a_button_still_held_from_before_does_not_end_the_notice() {
+        let mut stay = Stay {
+            wanted: 10,
+            down: true,
+        };
+        assert_eq!(stay.look(ms(160), true, 20), Next::Show);
+        assert_eq!(stay.look(ms(200), false, 20), Next::Show);
+        assert_eq!(stay.look(ms(240), true, 20), Next::End);
+    }
+
+    #[test]
+    fn the_notice_is_not_needed_once_the_game_is_in_front() {
+        let mut stay = Stay {
+            wanted: 10,
+            down: false,
+        };
+        assert_eq!(stay.look(ms(40), false, 10), Next::End);
+        // Without a known window only a click or the time ends it.
+        let mut unknown = Stay {
+            wanted: 0,
+            down: false,
+        };
+        assert_eq!(unknown.look(ms(200), false, 0), Next::Show);
+        assert_eq!(unknown.look(NOTICE_LONGEST, false, 0), Next::End);
+    }
+
+    /// Shows a real notice on the second display and clicks. Needs the
+    /// owner's screen: run it by name with `--ignored`. `TIDDY_CLICK` is
+    /// where to click, as `x,y`, on a window made for the test.
+    #[test]
+    #[ignore = "shows a window and clicks the mouse"]
+    fn a_real_notice_goes_away_at_a_real_click() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, mouse_event,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SetCursorPos,
+        };
+        // Serves the window for `time`; returns when it ended, if it did.
+        fn serve(made: isize, time: Duration) -> Option<Duration> {
+            let started = Instant::now();
+            while started.elapsed() < time {
+                let mut message = MSG::default();
+                // SAFETY: this thread's own messages.
+                unsafe {
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&message);
+                    }
+                }
+                if !window::exists(made) {
+                    return Some(started.elapsed());
+                }
+                std::thread::sleep(ms(2));
+            }
+            None
+        }
+        let display = Rect::new(-1920, 0, 0, 1080);
+        notice(display, "Click the game to continue", 1.0, 0);
+        let first = NOTICE.get();
+        assert_eq!(serve(first, ms(600)), None);
+        // SAFETY: a plain query.
+        assert!(unsafe { IsWindowVisible(window::handle(first)) }.as_bool());
+        // A second notice replaces the first.
+        notice(display, "Click the game to continue", 1.0, 0);
+        let second = NOTICE.get();
+        assert!(!window::exists(first) && first != second);
+        assert_eq!(serve(second, ms(600)), None);
+        if let Ok(place) = std::env::var("TIDDY_CLICK") {
+            let (x, y) = place.split_once(',').expect("x,y");
+            // SAFETY: a click on the window made for this test.
+            unsafe {
+                SetCursorPos(x.parse().unwrap(), y.parse().unwrap()).unwrap();
+                mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+                mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+            }
+            let gone = serve(second, ms(1000));
+            println!("gone after the click: {gone:?}");
+            assert!(gone.is_some_and(|after| after < ms(200)));
+        }
+        // The window asked for is in front: it never shows, and it ends.
+        notice(
+            display,
+            "Click the game to continue",
+            1.0,
+            window::foreground(),
+        );
+        let third = NOTICE.get();
+        assert!(serve(third, ms(140)).is_some());
+        // Nothing clicked: it ends by itself.
+        notice(display, "Click the game to continue", 1.0, 0);
+        let last = serve(NOTICE.get(), ms(5000));
+        println!("gone by itself: {last:?}");
+        assert!(last.is_some_and(|after| after < ms(4300)));
+    }
 
     #[test]
     fn the_page_fills_the_panel_without_stretching() {
