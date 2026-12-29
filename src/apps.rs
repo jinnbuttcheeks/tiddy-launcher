@@ -451,7 +451,7 @@ pub fn icon_png(source: &Path, cache_dir: &Path) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     source.to_string_lossy().to_lowercase().hash(&mut hasher);
-    let out = cache_dir.join(format!("icon-{:016x}.png", hasher.finish()));
+    let out = cache_dir.join(format!("app-{:016x}.png", hasher.finish()));
     if out.is_file() {
         return Some(out);
     }
@@ -464,13 +464,20 @@ pub fn icon_png(source: &Path, cache_dir: &Path) -> Option<PathBuf> {
         .save_with_format(&unfinished, image::ImageFormat::Png)
         .ok()?;
     std::fs::rename(&unfinished, &out).ok()?;
+    // Up to 0.7 it had another name, and may be one of the wrong ones that
+    // `shell_icon` tells of.
+    let _ = std::fs::remove_file(cache_dir.join(format!("icon-{:016x}.png", hasher.finish())));
     Some(out)
 }
 
 const ICON_PX: i32 = 256;
 
 /// Asks the Windows shell for an item's icon as straight-alpha RGBA pixels.
+/// One at a time: asked by several threads at once, Windows gives some of
+/// them a small icon in a frame in place of the large one there is.
 fn shell_icon(source: &Path) -> Option<Vec<u8>> {
+    static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = ASKING.lock();
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
@@ -553,6 +560,76 @@ fn bgra_premultiplied_to_rgba(mut pixels: Vec<u8>) -> Vec<u8> {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// Whether an icon is a small one in the middle of a thin frame.
+    fn framed(icon: &[u8]) -> bool {
+        let alpha = |x: usize, y: usize| icon[(y * ICON_PX as usize + x) * 4 + 3];
+        let clear = (20..236).all(|x| (20..60).all(|y| alpha(x, y) == 0));
+        clear && (0..256).any(|x| alpha(x, 0) != 0)
+    }
+
+    /// The programs whose icons come out framed when `threads` ask. Windows
+    /// answers the same from then on, so only the first time counts.
+    fn framed_with(threads: usize) -> String {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut apps = scan(&start_menu_dirs());
+        merge(&mut apps, packaged());
+        let next = AtomicUsize::new(0);
+        let found = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    while let Some(app) = apps.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if shell_icon(&app.shortcut).is_some_and(|icon| framed(&icon)) {
+                            found.lock().unwrap().push(app.name.clone());
+                        }
+                    }
+                });
+            }
+        });
+        let mut found = found.into_inner().unwrap();
+        found.sort();
+        format!("framed: {found:?}")
+    }
+
+    /// Some programs have no large icon, so what one thread gets is what is
+    /// right. Each count of threads needs a process of its own.
+    #[test]
+    #[ignore = "reads the icons of this PC's programs"]
+    fn icons_asked_for_at_once_are_those_asked_for_one_at_a_time() {
+        const THREADS: &str = "TIDDY_TEST_ICON_THREADS";
+        if let Ok(threads) = std::env::var(THREADS) {
+            println!("{}", framed_with(threads.parse().unwrap()));
+            return;
+        }
+        let with = |threads: &str| {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["icons_asked_for_at_once", "--ignored", "--nocapture"])
+                .env(THREADS, threads)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            let line = text.lines().find(|line| line.contains("framed: "));
+            line.unwrap_or_else(|| panic!("{text}")).to_owned()
+        };
+        let right = with("1");
+        for _ in 0..3 {
+            assert_eq!(with("4"), right);
+        }
+    }
+
+    #[test]
+    fn an_icon_an_older_version_kept_is_made_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = std::env::current_exe().unwrap();
+        let made = icon_png(&program, dir.path()).unwrap();
+        let old = made.with_file_name(
+            made.file_name().unwrap().to_str().unwrap().replace("app-", "icon-"),
+        );
+        fs::rename(&made, &old).unwrap();
+        assert_eq!(icon_png(&program, dir.path()), Some(made.clone()));
+        assert!(made.is_file() && !old.exists());
+    }
 
     fn touch(path: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
