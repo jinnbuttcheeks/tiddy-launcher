@@ -108,6 +108,16 @@ impl Stats {
 const SIGNATURE: u32 = 0x4D41_484D;
 /// Length of each text field in an entry.
 const TEXT: usize = 260;
+/// How much of a name is read: more than the longest one Tiddy looks for, so
+/// that a longer name is never taken for it.
+const NAME_READ: usize = 32;
+/// Where the time of the last reading is, in seconds.
+const TIME_AT: usize = 20;
+/// How long the time may stand still before the block is opened anew. An
+/// Afterburner that was ended rather than closed leaves its last readings
+/// behind for as long as anybody has the block open, and Tiddy may be the
+/// last one who has.
+const STANDS_STILL: std::time::Duration = std::time::Duration::from_secs(8);
 /// Where an entry's value is: after its name, unit, both again in the
 /// owner's language, and its number format.
 const VALUE_AT: usize = TEXT * 5;
@@ -148,7 +158,7 @@ const LARGEST: usize = 8 * 1024 * 1024;
 pub fn read() -> Option<Stats> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Memory::{
-        FILE_MAP_READ, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
+        FILE_MAP_READ, MEM_COMMIT, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
         VirtualQuery,
     };
     use windows::core::w;
@@ -166,7 +176,11 @@ pub fn read() -> Option<Stats> {
                 &mut about,
                 std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
             );
-            let length = if known == 0 { 0 } else { about.RegionSize.min(LARGEST) };
+            let length = if known == 0 || about.State != MEM_COMMIT {
+                0
+            } else {
+                about.RegionSize.min(LARGEST)
+            };
             let bytes = std::slice::from_raw_parts(view.Value.cast::<u8>(), length).to_vec();
             let _ = UnmapViewOfFile(view);
             bytes
@@ -177,7 +191,7 @@ pub fn read() -> Option<Stats> {
 }
 
 /// Where in Afterburner's block each reading Tiddy shows sits: the block's
-/// layout, and the entry index of each reading, found by name once.
+/// layout, and the entry index of each reading, found by name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Layout {
     header: usize,
@@ -193,12 +207,21 @@ impl Layout {
     /// Finds the readings in a copy of the block's header and entries, the
     /// same way [`parse`] does.
     pub fn find(block: &[u8]) -> Option<Layout> {
-        if number(block, 0)? != SIGNATURE {
+        let bytes = |at: usize, count: usize| Some(block.get(at..at.checked_add(count)?)?.to_vec());
+        let layout = Self::find_in(bytes)?;
+        (layout.length() <= block.len()).then_some(layout)
+    }
+
+    /// The same in a block that `bytes` copies parts of. Only the header and
+    /// the beginning of each entry's name are asked for.
+    fn find_in(bytes: impl Fn(usize, usize) -> Option<Vec<u8>>) -> Option<Layout> {
+        let start = bytes(0, 20)?;
+        if number(&start, 0)? != SIGNATURE {
             return None;
         }
-        let header = number(block, 8)? as usize;
-        let count = number(block, 12)? as usize;
-        let size = number(block, 16)? as usize;
+        let header = number(&start, 8)? as usize;
+        let count = number(&start, 12)? as usize;
+        let size = number(&start, 16)? as usize;
         if size < VALUE_AT + 4 || count > 4096 {
             return None;
         }
@@ -209,8 +232,8 @@ impl Layout {
             ..Layout::default()
         };
         for index in 0..count {
-            let entry = block.get(header + index * size..header + (index + 1) * size)?;
-            let slot = match text(&entry[..TEXT]) {
+            let name = bytes(header.checked_add(index.checked_mul(size)?)?, NAME_READ)?;
+            let slot = match text(&name) {
                 // With more than one graphics card the first is numbered.
                 "GPU temperature" | "GPU1 temperature" => &mut layout.gpu_temp,
                 "CPU temperature" => &mut layout.cpu_temp,
@@ -237,71 +260,93 @@ impl Layout {
 }
 
 /// Afterburner's block, kept open between reads. Each read looks at the
-/// header and the few values Tiddy shows, instead of copying the whole
-/// block; the entries are searched by name again only when the block's
-/// layout changes.
+/// header, the names and the few values Tiddy shows, instead of copying the
+/// whole block. The names are read every time: Afterburner puts its graphs in
+/// another order, with the same number of them, when its owner changes them.
 #[derive(Default)]
 pub struct Reader {
     /// The mapping's handle and the address and length of its view.
     open: Option<(isize, usize, usize)>,
-    layout: Option<Layout>,
+    /// The time in the block, and when Tiddy first saw it.
+    ticked: Option<(u32, std::time::Instant)>,
+}
+
+/// The readings in the block that `bytes` copies parts of, and the time in
+/// it. `None` when it is not Afterburner's, or Afterburner has closed.
+fn readings_in(bytes: impl Fn(usize, usize) -> Option<Vec<u8>>) -> Option<(Stats, Option<u32>)> {
+    let layout = Layout::find_in(&bytes)?;
+    let value = |index: Option<usize>| -> Option<f32> {
+        let value = f32::from_le_bytes(bytes(layout.value_at(index?), 4)?.try_into().ok()?);
+        // Afterburner marks a reading it could not take with the largest
+        // number there is.
+        (value.is_finite() && value < f32::MAX).then_some(value)
+    };
+    let stats = Stats {
+        gpu_temp: value(layout.gpu_temp),
+        cpu_temp: value(layout.cpu_temp),
+        fps: value(layout.fps),
+        gpu_load: value(layout.gpu_load),
+    };
+    let time = (layout.header >= TIME_AT + 4)
+        .then(|| bytes(TIME_AT, 4).and_then(|raw| number(&raw, 0)))
+        .flatten();
+    Some((stats, time))
+}
+
+/// Whether a block whose time is `time` at `now` has stood still for too
+/// long. `ticked` is what was seen before. A block without a time is taken
+/// to be kept up to date.
+fn stands_still(
+    ticked: &mut Option<(u32, std::time::Instant)>,
+    time: Option<u32>,
+    now: std::time::Instant,
+) -> bool {
+    let Some(time) = time.filter(|&time| time != 0) else {
+        return false;
+    };
+    match ticked {
+        Some((seen, since)) if *seen == time => now.saturating_duration_since(*since) >= STANDS_STILL,
+        _ => {
+            *ticked = Some((time, now));
+            false
+        }
+    }
 }
 
 impl Reader {
     /// The readings right now. `None` when Afterburner is not running.
     pub fn read(&mut self) -> Option<Stats> {
+        let (stats, time) = self.look()?;
+        if !stands_still(&mut self.ticked, time, std::time::Instant::now()) {
+            return Some(stats);
+        }
+        // Nobody may be keeping the block any more but this. Let go of, it is
+        // gone then; if it is still there, Afterburner has it.
+        self.close();
+        self.look().map(|(stats, time)| {
+            self.ticked = time.map(|time| (time, std::time::Instant::now()));
+            stats
+        })
+    }
+
+    fn look(&mut self) -> Option<(Stats, Option<u32>)> {
         if self.open.is_none() {
             self.open = open_block();
-            self.layout = None;
         }
         let (_, address, length) = self.open?;
-        let bytes = |at: usize, count: usize| -> Option<Vec<u8>> {
-            (at + count <= length).then(|| {
+        let seen = readings_in(|at, count| {
+            (at.checked_add(count)? <= length).then(|| {
                 // SAFETY: the range lies inside the mapped view, which stays
                 // mapped until `close`. Afterburner may be writing it at the
                 // same time; the bytes are copied out and checked before use.
                 unsafe { std::slice::from_raw_parts((address + at) as *const u8, count).to_vec() }
             })
-        };
-        let header = bytes(0, 20);
-        let current = header.as_deref().and_then(|header| {
-            (number(header, 0)? == SIGNATURE).then_some((
-                number(header, 8)? as usize,
-                number(header, 12)? as usize,
-                number(header, 16)? as usize,
-            ))
         });
-        let Some((header, count, size)) = current else {
+        if seen.is_none() {
             // Afterburner has closed and marked its block so.
             self.close();
-            return None;
-        };
-        let known = self
-            .layout
-            .as_ref()
-            .is_some_and(|l| (l.header, l.count, l.size) == (header, count, size));
-        if !known {
-            let whole = header.checked_add(count.checked_mul(size)?)?;
-            self.layout = bytes(0, whole).as_deref().and_then(Layout::find);
         }
-        let layout = self.layout.clone()?;
-        if layout.length() > length {
-            self.close();
-            return None;
-        }
-        let value = |index: Option<usize>| -> Option<f32> {
-            let raw = bytes(layout.value_at(index?), 4)?;
-            let value = f32::from_le_bytes(raw.try_into().ok()?);
-            // Afterburner marks a reading it could not take with the
-            // largest number there is.
-            (value.is_finite() && value < f32::MAX).then_some(value)
-        };
-        Some(Stats {
-            gpu_temp: value(layout.gpu_temp),
-            cpu_temp: value(layout.cpu_temp),
-            fps: value(layout.fps),
-            gpu_load: value(layout.gpu_load),
-        })
+        seen
     }
 
     /// Lets go of the block.
@@ -318,7 +363,7 @@ impl Reader {
                 let _ = CloseHandle(HANDLE(mapping as *mut _));
             }
         }
-        self.layout = None;
+        self.ticked = None;
     }
 }
 
@@ -333,7 +378,7 @@ impl Drop for Reader {
 fn open_block() -> Option<(isize, usize, usize)> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Memory::{
-        FILE_MAP_READ, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
+        FILE_MAP_READ, MEM_COMMIT, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
         VirtualQuery,
     };
     use windows::core::w;
@@ -348,7 +393,9 @@ fn open_block() -> Option<(isize, usize, usize)> {
                 Some(view.Value),
                 &mut about,
                 std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-            ) != 0;
+            ) != 0
+            // Memory that was only set aside cannot be read.
+            && about.State == MEM_COMMIT;
         if !known {
             if !view.Value.is_null() {
                 let _ = UnmapViewOfFile(view);
@@ -516,6 +563,45 @@ mod tests {
         assert_eq!(stats.line(), "55\u{b0}");
         // No game drawing: the frame rate reads zero.
         assert!(!parse(&block(&[("Framerate", 0.0)])).unwrap().in_game());
+    }
+
+    #[test]
+    fn a_reading_that_moves_to_another_place_is_followed() {
+        let read = |block: Vec<u8>| {
+            readings_in(|at, count| Some(block.get(at..at.checked_add(count)?)?.to_vec()))
+        };
+        let (before, time) = read(block(&[("GPU temperature", 60.0), ("Framerate", 144.0)])).unwrap();
+        assert_eq!((before.gpu_temp, before.fps, time), (Some(60.0), Some(144.0), Some(0)));
+        // As many graphs as before, in another order.
+        let (after, _) = read(block(&[("Framerate", 120.0), ("GPU temperature", 61.0)])).unwrap();
+        assert_eq!((after.gpu_temp, after.fps), (Some(61.0), Some(120.0)));
+        // A longer name is another reading.
+        let (other, _) = read(block(&[("Framerate 1% Low and then some more text", 9.0)])).unwrap();
+        assert_eq!(other.fps, None);
+        // Closed, cut short, or with sizes that make no sense.
+        let mut closed = block(&[("Framerate", 1.0)]);
+        closed[0] = 0;
+        assert!(read(closed).is_none());
+        assert!(read(block(&[("Framerate", 1.0)])[..30].to_vec()).is_none());
+        let mut huge = block(&[("Framerate", 1.0)]);
+        huge[8..12].fill(0xff);
+        huge[16..20].fill(0xff);
+        assert!(read(huge).is_none());
+    }
+
+    #[test]
+    fn a_block_nobody_keeps_up_to_date_is_noticed() {
+        let start = std::time::Instant::now();
+        let after = |seconds| start + std::time::Duration::from_secs(seconds);
+        let mut ticked = None;
+        for second in 0..100 {
+            assert!(!stands_still(&mut ticked, Some(1000 + second as u32), after(second)));
+        }
+        assert!(!stands_still(&mut ticked, Some(1099), after(105)));
+        assert!(stands_still(&mut ticked, Some(1099), after(107)));
+        // No time to go by.
+        assert!(!stands_still(&mut ticked, None, after(500)));
+        assert!(!stands_still(&mut ticked, Some(0), after(500)));
     }
 
     #[test]

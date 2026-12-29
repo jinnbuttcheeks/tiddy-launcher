@@ -633,7 +633,7 @@ pub struct PillApp {
 impl PillApp {
     pub fn new(cc: &eframe::CreationContext<'_>, launch: PillLaunch) -> Self {
         crate::quiet::name_this_thread("tiddy-ui");
-        cc.egui_ctx.set_fonts(fonts::definitions());
+        fonts::install(&cc.egui_ctx);
         let data_dir = store::data_dir();
         let settings: Settings = store::load(&data_dir, "settings.json");
         crate::diagnostics::start(&data_dir, settings.diagnostic_log);
@@ -1081,8 +1081,10 @@ impl PillApp {
     /// room round it, so a change of look while running places it again.
     fn place_window(&mut self, ctx: &egui::Context) {
         // The display may have changed since the last frame.
-        if let Some(display) = crate::placement::display() {
-            self.monitor = Some(display.monitor);
+        if let Some(display) = crate::placement::display()
+            && self.monitor.replace(display.monitor) != Some(display.monitor)
+        {
+            self.peek.send(crate::peek::service::Command::Displays);
         }
         let open = self.shell.window_open();
         let form = self.settings.look.theme().form;
@@ -3058,8 +3060,7 @@ impl PillApp {
             (Zone::Games | Zone::Apps, Nav::Down)
                 if open > 0
                     && (focus.zone == Zone::Games
-                        || focus.app / content::HOME_APP_COLUMNS
-                            == (apps - 1) / content::HOME_APP_COLUMNS) =>
+                        || row_below(focus.app, content::HOME_APP_COLUMNS, apps).is_none()) =>
             {
                 focus.zone = Zone::Open;
             }
@@ -3076,8 +3077,10 @@ impl PillApp {
             (Zone::Apps, Nav::Up) if focus.app >= content::HOME_APP_COLUMNS => {
                 focus.app -= content::HOME_APP_COLUMNS;
             }
-            (Zone::Apps, Nav::Down) if focus.app + content::HOME_APP_COLUMNS < apps => {
-                focus.app += content::HOME_APP_COLUMNS;
+            (Zone::Apps, Nav::Down) => {
+                if let Some(below) = row_below(focus.app, content::HOME_APP_COLUMNS, apps) {
+                    focus.app = below;
+                }
             }
             (Zone::Apps, Nav::Up) if games > 0 => {
                 focus.zone = Zone::Games;
@@ -5245,10 +5248,35 @@ impl eframe::App for PillApp {
     }
 }
 
+/// The tile under tile `from` in a grid of `count` tiles, or the last tile if
+/// the next row is shorter. `None` in the last row.
+fn row_below(from: usize, columns: usize, count: usize) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    (from / columns < last / columns).then(|| (from + columns).min(last))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::theme::Look;
+
+    #[test]
+    fn down_always_reaches_a_shorter_last_row() {
+        // Ten in a row, two under them.
+        assert_eq!(row_below(1, 10, 12), Some(11));
+        assert_eq!(row_below(5, 10, 12), Some(11));
+        assert_eq!(row_below(10, 10, 12), None);
+        assert_eq!(row_below(11, 10, 12), None);
+        assert_eq!(row_below(3, 10, 30), Some(13));
+        assert_eq!(row_below(0, 10, 0), None);
+        for count in 0..60 {
+            for from in 0..count {
+                let below = row_below(from, 10, count);
+                assert_eq!(below.is_none(), from / 10 == (count - 1) / 10);
+                assert!(below.is_none_or(|to| to < count && to / 10 == from / 10 + 1));
+            }
+        }
+    }
 
     #[test]
     fn the_about_line_tells_the_blurs_state_only_in_a_glass_look() {

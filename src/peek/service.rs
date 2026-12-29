@@ -132,6 +132,8 @@ pub enum Command {
     Placement { id: u64, placement: Placement },
     /// Goes back to the saved address of the reference that is open.
     Home,
+    /// The displays changed: a page that waits out of sight may be in sight.
+    Displays,
     /// A reference was removed: if the browser holds it, the browser ends.
     Removed { id: u64 },
     /// Answers once every request before it has been carried out.
@@ -406,6 +408,12 @@ impl State {
                     browser::go(opened.window, &opened.address);
                 }
             }
+            Command::Displays => {
+                if self.pinned.is_some() && self.docked.is_none() {
+                    self.put_away();
+                    self.show_pin();
+                }
+            }
             Command::Pin { id, game } => self.toggle_pin(id, game.as_deref()),
             Command::Shortcut(action) => self.shortcut(action),
             Command::Placement { id, placement } => {
@@ -595,15 +603,26 @@ impl State {
     }
 
     /// Starts the browser and waits for its window.
-    fn start_browser(&self) -> Result<(isize, String), String> {
+    fn start_browser(&mut self) -> Result<(isize, String), String> {
         let class = browser::start(self.own, &self.data_dir)?;
         let started = Instant::now();
         while started.elapsed() < LAUNCH_WAIT {
             if let Some(window) = browser::find(&class) {
                 return Ok((window, class));
             }
+            // Whoever ends Peek waits for this thread.
+            self.later_placement_waiting();
+            if self
+                .pending
+                .iter()
+                .any(|command| matches!(command, Command::Stop))
+            {
+                close_when_it_comes(class);
+                return Err("Peek was switched off".to_owned());
+            }
             std::thread::sleep(LAUNCH_LOOK);
         }
+        close_when_it_comes(class);
         Err("Peek's browser did not start in time".to_owned())
     }
 
@@ -947,6 +966,19 @@ impl State {
         self.close_opened();
         self.publish();
     }
+}
+
+/// Ends a browser nobody waits for any more, should its window still come.
+fn close_when_it_comes(class: String) {
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        while started.elapsed() < LAUNCH_WAIT * 2 {
+            if let Some(window) = browser::find(&class) {
+                return browser::close(window);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
 }
 
 /// Ends the browser as Tiddy closes, from any thread.

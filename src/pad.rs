@@ -190,6 +190,54 @@ pub fn direction(buttons: u16, stick_x: i16, stick_y: i16) -> Option<Nav> {
     })
 }
 
+/// How far the stick has to come back before a direction it is held in ends,
+/// and by how many quarters another direction has to be the stronger one to
+/// take over. A stick is never quite still: without these, one held near
+/// halfway or along a diagonal would step with every reading.
+const STICK_RELEASE: i32 = STICK_THRESHOLD * 3 / 4;
+const STICK_TURN_QUARTERS: i32 = 5;
+
+/// The direction held on the D-pad or the left stick, when `before` was held
+/// at the reading before.
+fn steady_direction(before: Option<Nav>, buttons: u16, stick_x: i16, stick_y: i16) -> Option<Nav> {
+    const DPAD: u16 = DPAD_UP | DPAD_DOWN | DPAD_LEFT | DPAD_RIGHT;
+    let (x, y) = (i32::from(stick_x), i32::from(stick_y));
+    let along = match before {
+        Some(Nav::Right) => x,
+        Some(Nav::Left) => -x,
+        Some(Nav::Up) => y,
+        Some(Nav::Down) => -y,
+        _ => 0,
+    };
+    let across = if matches!(before, Some(Nav::Left | Nav::Right)) { y.abs() } else { x.abs() };
+    if buttons & DPAD == 0 && along >= STICK_RELEASE && across * 4 <= along * STICK_TURN_QUARTERS {
+        return before;
+    }
+    direction(buttons, stick_x, stick_y)
+}
+
+/// The Menu button. It acts when it is let go, and only if View was not
+/// pressed with it: the two together are the Home chord, and one of them is
+/// always down first.
+#[derive(Debug, Clone, Default)]
+struct MenuButton {
+    alone: bool,
+}
+
+impl MenuButton {
+    /// Feeds one reading; `pressed` says that Menu went down with it. Returns
+    /// whether Menu was pressed and let go on its own.
+    fn update(&mut self, pressed: bool, buttons: u16) -> bool {
+        if pressed {
+            self.alone = true;
+        }
+        if buttons & VIEW != 0 {
+            self.alone = false;
+        }
+        buttons & MENU == 0 && std::mem::take(&mut self.alone)
+    }
+}
+
 /// The right stick, whose pushes are the music's buttons. One push is one
 /// press: the stick has to come back towards the middle before the next.
 #[derive(Debug, Clone, Default)]
@@ -262,6 +310,7 @@ pub struct Reading {
 pub struct PadState {
     previous_buttons: u16,
     repeat: NavRepeat,
+    menu: MenuButton,
     songs: SongStick,
     chord: ChordTracker,
     /// True until the first reading after connecting, so buttons already held
@@ -283,6 +332,7 @@ impl PadState {
         Self {
             previous_buttons: 0,
             repeat: NavRepeat::default(),
+            menu: MenuButton::default(),
             songs: SongStick::default(),
             chord: ChordTracker::new(hold_ms),
             fresh: true,
@@ -301,6 +351,7 @@ impl PadState {
             // comes to the front with a button still down.
             self.fresh = true;
             self.repeat = NavRepeat::default();
+            self.menu = MenuButton::default();
         } else if self.fresh {
             self.fresh = false;
             // Treat whatever is held right now as already handled.
@@ -308,9 +359,16 @@ impl PadState {
             self.repeat.update(held, now_ms);
             self.songs.update(reading.right_x, reading.right_y);
         } else {
-            let held = direction(reading.buttons, reading.stick_x, reading.stick_y);
+            let held =
+                steady_direction(self.repeat.held, reading.buttons, reading.stick_x, reading.stick_y);
             navigation.extend(self.repeat.update(held, now_ms));
-            navigation.extend(map_buttons(self.previous_buttons, reading.buttons));
+            let mut pressed = map_buttons(self.previous_buttons, reading.buttons);
+            let went_down = pressed.contains(&Nav::Menu);
+            pressed.retain(|&nav| nav != Nav::Menu);
+            navigation.extend(pressed);
+            if self.menu.update(went_down, reading.buttons) {
+                navigation.push(Nav::Menu);
+            }
             navigation.extend(self.songs.update(reading.right_x, reading.right_y));
         }
         self.previous_buttons = reading.buttons;
@@ -769,6 +827,62 @@ mod tests {
         pad.update(at(0, 0), false, 1028);
         pad.update(at(30000, 0), true, 1044);
         assert_eq!(pad.update(at(30000, 0), true, 1060).navigation, []);
+    }
+
+    #[test]
+    fn menu_acts_when_let_go_and_never_as_a_part_of_the_home_chord() {
+        let mut pad = PadState::new(1000);
+        let mut feed = |buttons, now| pad.update(held(buttons), true, now).navigation;
+        assert_eq!(feed(0, 0), []);
+        assert_eq!(feed(MENU, 16), []);
+        assert_eq!(feed(MENU, 32), []);
+        assert_eq!(feed(0, 48), [Nav::Menu]);
+        assert_eq!(feed(0, 64), []);
+        // Menu a moment before View, and let go in either order.
+        for last in [MENU, VIEW] {
+            assert_eq!(feed(MENU, 100), []);
+            assert_eq!(feed(CHORD, 116), []);
+            assert_eq!(feed(CHORD, 2000), []);
+            assert_eq!(feed(last, 2016), []);
+            assert_eq!(feed(0, 2032), []);
+        }
+        // Held while Tiddy goes to the back, it does nothing later.
+        assert_eq!(feed(MENU, 3000), []);
+        pad.update(held(MENU), false, 3016);
+        pad.update(held(MENU), true, 3032);
+        assert_eq!(pad.update(held(0), true, 3048).navigation, []);
+    }
+
+    #[test]
+    fn a_trembling_stick_takes_no_steps_of_its_own() {
+        let at = |stick_x, stick_y| Reading {
+            connected: true,
+            stick_x,
+            stick_y,
+            ..Reading::default()
+        };
+        for noise in [[(20000, 19900), (19900, 20000)], [(16500, 0), (16200, 0)]] {
+            let mut pad = PadState::new(1000);
+            pad.update(at(0, 0), true, 0);
+            let mut steps = Vec::new();
+            for reading in 1..=40_u64 {
+                let (x, y) = noise[reading as usize % 2];
+                // The first is past the threshold.
+                let (x, y) = if reading == 1 { noise[0] } else { (x, y) };
+                for step in pad.update(at(x, y), true, reading * 16).navigation {
+                    steps.push((step, reading * 16));
+                }
+            }
+            // One at once, one after the pause, then the steady run.
+            assert_eq!(steps, [(Nav::Right, 16), (Nav::Right, 416), (Nav::Right, 544)]);
+        }
+        // A real turn is taken at once, and so is letting go.
+        let mut pad = PadState::new(1000);
+        pad.update(at(0, 0), true, 0);
+        assert_eq!(pad.update(at(30000, 0), true, 16).navigation, [Nav::Right]);
+        assert_eq!(pad.update(at(12000, 28000), true, 32).navigation, [Nav::Up]);
+        assert_eq!(pad.update(at(0, 9000), true, 48).navigation, []);
+        assert_eq!(pad.update(at(0, 30000), true, 64).navigation, [Nav::Up]);
     }
 
     #[test]

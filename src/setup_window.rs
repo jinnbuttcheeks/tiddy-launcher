@@ -91,7 +91,7 @@ pub fn run(page: Page, args: &[String]) -> eframe::Result {
         page.title(),
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_fonts(fonts::definitions());
+            fonts::install(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             Ok(Box::new(SetupWindow::new(page, test)))
         }),

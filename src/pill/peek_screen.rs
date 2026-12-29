@@ -164,6 +164,19 @@ fn keys_command(settings: &Settings) -> Command {
     }
 }
 
+/// The longest end of `text` that `fits`, and at least its last character.
+/// Asks only a few times, however long the text is.
+fn longest_end(text: &str, fits: impl Fn(&str) -> bool) -> &str {
+    let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    let cut = starts.partition_point(|&at| !fits(&text[at..]));
+    let at = starts
+        .get(cut)
+        .or(starts.last())
+        .copied()
+        .unwrap_or_default();
+    &text[at..]
+}
+
 /// Whether the pointer counts as on the panel: on Tiddy's own part of it,
 /// or on the page shown in it.
 pub fn pointer_on_panel(on_tiddy: bool, page_shown: bool, on_page: bool) -> bool {
@@ -200,6 +213,8 @@ impl PeekUi {
         service.send(Command::Games(
             all_games.iter().map(GameMatch::of).collect(),
         ));
+        // The new thread counts from the start again.
+        self.seen = 0;
         self.seen_opens = 0;
         self.service = Some(service);
         true
@@ -1321,20 +1336,13 @@ impl PeekUi {
         }
         // The end of a long address is what was just typed: it is kept in
         // view.
-        let mut shown: &str = &self.text;
-        while shown.len() > 1
-            && painter
-                .layout_no_wrap(shown.to_owned(), font.clone(), theme.ink)
+        let shown = longest_end(&self.text, |end| {
+            painter
+                .layout_no_wrap(end.to_owned(), font.clone(), theme.ink)
                 .size()
                 .x
-                > width
-        {
-            let mut next = 1;
-            while !shown.is_char_boundary(next) {
-                next += 1;
-            }
-            shown = &shown[next..];
-        }
+                <= width
+        });
         let drawn = w::text(
             painter,
             baseline,
@@ -1369,6 +1377,23 @@ pub(super) fn contrast_ink(ground: Color32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_of_a_long_address_is_found_with_a_few_looks() {
+        let looks = std::cell::Cell::new(0);
+        let fits = |end: &str| {
+            looks.set(looks.get() + 1);
+            end.chars().count() <= 40
+        };
+        let long = format!("https://example.com/{}", "\u{e9}a".repeat(1014));
+        assert_eq!(longest_end(&long, fits).chars().count(), 40);
+        assert!(long.ends_with(longest_end(&long, fits)));
+        assert!(looks.get() < 40, "{}", looks.get());
+        assert_eq!(longest_end("short", fits), "short");
+        assert_eq!(longest_end("", fits), "");
+        // Not even one fits: the last stays.
+        assert_eq!(longest_end("ab\u{e9}", |_| false), "\u{e9}");
+    }
 
     fn with_references() -> PeekUi {
         let mut ui = PeekUi {
