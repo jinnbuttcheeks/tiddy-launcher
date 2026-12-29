@@ -3,7 +3,7 @@
 How Tiddy is measured, what it costs today, and what must not get worse.
 All figures were measured on 28 December 2026 on one PC (Windows 11, 240 Hz
 display, 18 games and 139 apps unless a line says otherwise). They are
-medians unless marked. "Before" is commit `76e8330`.
+medians unless marked. "Before" is the last build before the work on 3.0.
 
 ## Measuring
 

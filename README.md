@@ -9,13 +9,13 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 
 ![Rust](https://img.shields.io/badge/Rust-100%25-b7410e?style=flat-square)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078d4?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-315%20passing-2ea043?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-494%20passing-2ea043?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-8b949e?style=flat-square)
 ![Controller](https://img.shields.io/badge/controller-supported-6e40c9?style=flat-square)
 
 <br>
 
-<img src="docs/screenshots/home.png" alt="The Home tab: recent games, pinned apps, search" width="720">
+<img src="docs/screenshots/home.png" alt="The Home tab: recent games, pinned apps, search and the focused game's page" width="860">
 
 </div>
 
@@ -31,7 +31,7 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 - **Home**: the games you played last and the apps you pinned, in the order you arrange them
 - **Library**: every game in one grid: Steam, non-Steam shortcuts, Xbox app, anything you add, filtered to all games, Steam's own or the rest
 - **Apps**: every installed app, Store apps included
-- **Search**: start typing on Home
+- **Search**: start typing on Home; it also takes [quick commands](#quick-commands) such as `vol 40` or `tidy`
 
 </td>
 <td width="50%" valign="top">
@@ -52,6 +52,8 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 - **Covers found for you**, by title, for games that have none; step through other covers or use your own picture
 - **Controller in admin games**: Steam is kept running as administrator, so Steam Input reaches games that need those rights
 - **In-game readings** on the pill while a game is running, from MSI Afterburner: graphics card and processor temperatures, graphics card load and frame rate, each one yours to show or leave out
+- **A setup for each game**: its own sound output, a quieter Discord, and your notes
+- **Peek**: a guide, wiki or map in the panel or pinned over the game, in a browser of Tiddy's own
 
 </td>
 <td width="50%" valign="top">
@@ -69,7 +71,7 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 </table>
 
 <div align="center">
-<img src="docs/screenshots/library.png" alt="The Library tab: every game with its cover" width="720">
+<img src="docs/screenshots/library.png" alt="The Library tab: every game with its cover" width="860">
 </div>
 
 ## Install
@@ -114,6 +116,7 @@ Tiddy uses these when they are there and works the same without them.
 | If you have | Tiddy adds |
 |---|---|
 | Steam | Your library, your non-Steam shortcuts, covers |
+| Microsoft Edge WebView2, part of Windows 11 | Peek, the browser in the panel |
 | MSI Afterburner | Temperatures, graphics card load and frame rate on the pill during games |
 | RustyFiles | The Files tile opens it instead of File Explorer |
 | A controller | Everything, without the keyboard |
@@ -136,6 +139,8 @@ Tiddy uses these when they are there and works the same without them.
 | Pin to Home, or unpin | `Del` | Menu |
 | Arrange the pins on Home | `Alt` and an arrow key, or drag a pin | Left stick click, then the D-pad |
 | Hide, or show again | `F2`, middle-click | X |
+| Open Peek, once it is on | `Alt+Q` | |
+| Pin Peek's page over the game, or take it away | `Alt+Shift+Q` | |
 | Move between Apps and Library | `F3` | Left stick click |
 | Change the Library's filter | `F5`, click the filter | Y |
 | Change a volume on Sound | Left and right arrow keys, drag the slider | D-pad |
@@ -151,7 +156,26 @@ Tiddy uses these when they are there and works the same without them.
 The footer of the panel always shows the keys for the tab you are on, and
 switches to controller buttons when you pick up a controller.
 
-Both global hotkeys can be changed in `%LOCALAPPDATA%\Tiddy\settings.json`.
+The hotkeys can be changed in `%LOCALAPPDATA%\Tiddy\settings.json`.
+
+## Quick commands
+
+Type these into the search on Home. Type `?` to see a few of them.
+
+| Type | What it does |
+|---|---|
+| `vol 40`, `vol up`, `mute` | Changes the volume of the PC |
+| `mixer` | Opens the Sound tab |
+| `temp` | Says the temperatures and the frame rate |
+| `tidy`, `put back` | Arranges the desktop icons, or puts them back |
+| `bar` | Shows or hides the taskbar |
+| `dl`, `docs`, `pics`, `vids` | Opens that folder |
+| `close` and an app's name | Asks that app to close, as its own close button does |
+| `sleep`, `restart`, `shutdown`, `sign out` | What they say |
+
+Whatever ends something asks for a second press first. Short names find
+games and apps too, and what you picked for the same letters comes first the
+next time.
 
 ## The right-click menu
 
@@ -233,6 +257,45 @@ and most browsers do. Windows tells Tiddy when the song changes, so nothing
 is checked on a timer, and Tiddy listens only while the pill is under the
 pointer or the panel is open. Nothing about your music is saved or sent.
 **Settings**, **Show music** turns it off.
+
+## Peek
+
+Keep a guide, a wiki or a map at hand without leaving the game. Turn on
+**Tiddy Peek** in **Settings**, open the Peek tab on the rail and add an
+address. The page opens right there in the panel, and goes away with it
+when the pointer leaves.
+
+<div align="center">
+<img src="docs/screenshots/peek.png" alt="The Peek tab showing a web page inside the panel" width="860">
+<br>
+<sub>The page shown is the <a href="https://tybayn.github.io/phasmo-cheat-sheet/">Unofficial Phasmophobia Cheat Sheet</a> by its own authors.</sub>
+</div>
+
+- **Pin over game** keeps the page in a corner over a borderless game, as a
+  picture that takes no clicks. Its corner, size and opacity are in the
+  menu you get by right-clicking the page's tab.
+- **Type in page** gives the page the keyboard. The game gets it back when
+  the panel closes; if Windows does not allow that, Tiddy asks for one
+  click on the game.
+- A page can be for every game or only for one, and each game can have the
+  page it shows first.
+
+The browser is Tiddy's own window around WebView2, the engine Microsoft
+Edge is built on and that comes with Windows 11. It has no taskbar button,
+and it always runs with ordinary rights, even when Tiddy runs as
+administrator. It starts when you first look at a page, is muted and paused
+while out of sight, and closes after 20 minutes unused or with Tiddy. A
+short built-in list blocks the large advertising and tracking networks; it
+does not block every advertisement. Pages cannot download files, use the
+camera or microphone, or open other programs. Your logins from other
+browsers are not there.
+
+Measured in one still scene of Phasmophobia at about 417 frames per second,
+three runs of 20 seconds each: with a page open over the game 0.4 % fewer
+frames, pinned 0.1 % fewer, and no measurable difference once put away.
+Other games, moving pages and a fully loaded graphics card were not
+measured. A page takes memory while it is kept: between 123 and 295 MB
+paused for the three sites tried.
 
 ## Running something as administrator
 
@@ -353,15 +416,23 @@ idle as a running program gets.
   when a full-screen program is in front.
 - **Nothing on disk or network at rest.** Covers are looked up once per
   game, only when the panel has been opened.
+- **Nothing from what is off.** Peek has no thread, window or browser until
+  you turn it on.
+
+How this is measured, and the results, are in
+[docs/performance.md](docs/performance.md).
 
 ## Safety
 
 - **Optimize never touches** Defender, the firewall, networking, audio,
   graphics or controller drivers. Every change is recorded and can be put
   back from the same screen.
-- **Only your game titles leave the PC**, and only to the public searches of
-  Steam's shop and the Microsoft Store, to find covers. A Store app is looked
-  up by the Store's own name for it. Downloads are HTTPS only.
+- **By itself, Tiddy sends only your game titles**, and only to the public
+  searches of Steam's shop and the Microsoft Store, to find covers. A Store
+  app is looked up by the Store's own name for it. Downloads are HTTPS only.
+  There is no telemetry.
+- **Peek goes online as any browser does**, only when you turn it on and open
+  a page: to the sites you add and whatever those pages load.
 - **MSI Afterburner is read, not changed.** Tiddy adds one file to
   RivaTuner's profile folder so the overlay does not draw on Tiddy itself.
 - **Running as administrator is off by default.** It is for games that
@@ -401,6 +472,10 @@ src/
   ui/          the looks and their tokens, grids, search, springs, fonts,
                the Optimize list
   tray.rs      the icon in the notification area
+  peek/        the browser, the pinned page and the saved references
+  profiles/    what changes while a game runs, and putting it back
+  commands.rs  the quick commands
+  sound.rs, mixer.rs, music.rs  volumes, outputs and the song that is playing
   trimmer/     the Optimize catalog, its helper and its undo journal
   desktop/     reading and arranging desktop icons
   steam.rs     Steam libraries and non-Steam shortcuts
@@ -415,7 +490,7 @@ src/
 cargo test
 ```
 
-315 unit tests.
+494 unit tests.
 
 ## License
 
@@ -423,5 +498,5 @@ cargo test
 
 <div align="center">
 <br>
-<sub>eframe / egui · the <code>windows</code> crate · no web view, no runtime</sub>
+<sub>eframe / egui · the <code>windows</code> crate · WebView2 for Peek only</sub>
 </div>

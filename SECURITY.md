@@ -12,7 +12,7 @@ By default Tiddy runs with your ordinary rights, from
 same rights. It keeps its settings and lists as JSON in
 `%LOCALAPPDATA%\Tiddy`.
 
-**Run as administrator** (Desktop tab) is off unless you turn it on. It is
+**Run as administrator** (Settings tab) is off unless you turn it on. It is
 for games that will not start without administrator rights. With it on:
 
 - **Tiddy runs from Program Files.** The copy that Windows starts with
@@ -35,6 +35,23 @@ for games that will not start without administrator rights. With it on:
   program the shortcut points to, by its path, and only if that program is
   on the approved list.
 
+## Peek's browser
+
+Peek is off unless you turn it on in Settings. Its pages are shown by
+WebView2, the engine of Microsoft Edge, in a separate process.
+
+- **It never runs as administrator.** When Tiddy does, the browser is still
+  started with ordinary rights.
+- **Pages can only open web addresses and files you add.** Downloads,
+  permission requests such as camera and location, and links that would
+  start another program are refused.
+- **It has its own profile,** in `%LOCALAPPDATA%\Tiddy\peek-browser`. It does
+  not read another browser's logins, cookies or history. Saving passwords
+  and filling in forms are switched off. Cookies from the pages you open are
+  kept there until you delete the folder.
+- **Updates to the engine** come from Microsoft through Windows, not from
+  Tiddy.
+
 ## What remains your call
 
 These follow from what the features are for. They are listed so the choice
@@ -44,7 +61,7 @@ is an informed one.
   folders your account can write to. A program running as you could replace
   an approved game's file, and it would start with administrator rights the
   next time you open it from Tiddy. Approve only what you need.
-- **Steam as administrator** (Desktop tab, off by default, shown only in
+- **Steam as administrator** (Settings tab, off by default, shown only in
   administrator mode). Steam cannot pass a controller to a game that has
   more rights than Steam. With this on, Tiddy keeps Steam running with
   administrator rights, and then everything Steam starts has them, including
@@ -62,6 +79,11 @@ is an informed one.
 
 ## What leaves the PC
 
-Only the titles of games that have no cover, sent to Steam's public shop
-search to find one. Requests and downloads are HTTPS only. Nothing else is
-sent anywhere, and there is no telemetry.
+By itself, Tiddy sends only the titles of games that have no cover, and for a
+game from the Microsoft Store its package name, to the public searches of
+Steam's shop and the Microsoft Store. Requests and downloads are HTTPS only,
+and Tiddy has no telemetry.
+
+With Peek on, the pages you open connect to their own sites and to whatever
+those pages load. The engine is Microsoft's and may contact Microsoft as Edge
+does, for example to check an address with SmartScreen.

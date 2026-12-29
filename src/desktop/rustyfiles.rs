@@ -1111,6 +1111,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    /// Written by RustyFiles, with made-up names.
     const REAL: &str = include_str!("fixtures/rustyfiles-layout.json");
     const MAIN: &str =
         r"\\?\DISPLAY#MON0001#1&1a2b3c4&0&UID1#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
@@ -1195,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn the_real_layout_reads_and_writes_back_unchanged() {
+    fn a_layout_as_rustyfiles_writes_it_reads_and_writes_back_unchanged() {
         let layout = Layout::parse(REAL).unwrap();
         assert_eq!(layout.version(), Some(1));
         assert!(!layout.auto_arrange());
