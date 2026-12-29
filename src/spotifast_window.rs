@@ -8,14 +8,25 @@
 //! Tiddy ends it is minimized on the desktop, with its frame and the place
 //! it had, so nothing is lost with Tiddy. Tiddy never closes it.
 //!
+//! Spotifast's toolkit writes the window's styles anew whenever it changes one
+//! of them, and with them comes the button on the taskbar. A taskbar learns
+//! of a change like that only from a window that is hidden and shown again, so
+//! that is how it is put right.
+//!
+//! While the window is put away, Spotifast still takes it for one that is
+//! seen, and brings it to the front instead of showing it when the owner opens
+//! Spotifast itself. A second thread waits for that, asleep until Windows
+//! reports it, and makes it an ordinary window again.
+//!
 //! One thread does the moving, since a window that does not answer can hold
 //! up whoever moves it. The thread is made when the tab is first opened,
 //! waits without waking while the window is not in the panel, and looks at
 //! the pointer and the window every few hundredths of a second while it is.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -23,13 +34,14 @@ use serde::{Deserialize, Serialize};
 use windows::Win32::UI::WindowsAndMessaging::{
     GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetWindow, GetWindowLongPtrW,
     GetWindowPlacement, HWND_NOTOPMOST, HWND_TOPMOST, IsHungAppWindow, IsIconic,
-    SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT,
-    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+    SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
+    WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
 };
 
+use crate::diagnostics::{self, Kind};
 use crate::peek::dock::{self, Keyboard};
 use crate::peek::overlay;
 use crate::peek::service::{is_above, mouse_button_down};
@@ -53,6 +65,14 @@ const CORRECT: Duration = Duration::from_millis(150);
 /// How long the keyboard is taken back from a window that has just been
 /// opened: Spotifast asks for it more than once while it opens.
 const SETTLE: Duration = Duration::from_secs(3);
+/// How often a window that did not answer is tried again.
+const AGAIN: Duration = Duration::from_secs(1);
+/// How long Tiddy's own end waits for the thread that moves the window.
+const LAST_WAIT: Duration = Duration::from_millis(700);
+/// How often in [`CYCLE_TIME`] the window may be hidden and shown to get its
+/// button off the taskbar.
+const CYCLES: usize = 5;
+const CYCLE_TIME: Duration = Duration::from_secs(60);
 /// Remembers what the window was like while Tiddy has it, so a Tiddy that
 /// ended unexpectedly can give it back at the next start.
 const RECORD: &str = "spotifast-window.json";
@@ -62,6 +82,12 @@ const RECORD: &str = "spotifast-window.json";
 const CHANGED: u32 = WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_APPWINDOW.0;
 /// Those bits while it is in the panel.
 const IN_PANEL: u32 = WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0;
+
+/// Whether a window with this extended style has, or may have been given, a
+/// button on the taskbar.
+fn on_taskbar(extended: u32) -> bool {
+    extended & WS_EX_APPWINDOW.0 != 0 || extended & WS_EX_TOOLWINDOW.0 == 0
+}
 
 /// Spotifast's window as it was before Tiddy moved it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -78,9 +104,69 @@ struct Held {
     maximized: bool,
 }
 
+impl Held {
+    /// What is to be given back for a window that looks like `self` now, if
+    /// `before` was noted for it. A window that still looks the way it does in
+    /// the panel tells nothing about how its owner had it.
+    fn or_before(self, before: Option<Self>) -> Self {
+        if self.extended != IN_PANEL || self.frame & WS_CAPTION.0 == WS_CAPTION.0 {
+            return self;
+        }
+        match before {
+            Some(before) if (before.window, before.process) == (self.window, self.process) => {
+                before
+            }
+            _ => Self {
+                frame: WS_OVERLAPPEDWINDOW.0,
+                extended: WS_EX_APPWINDOW.0,
+                ..self
+            },
+        }
+    }
+}
+
+type Record = Option<(Held, Option<PathBuf>)>;
+
 /// The window Tiddy has, in the panel or hidden, for putting it back as
-/// Tiddy closes.
-static HELD: Mutex<Option<(Held, Option<PathBuf>)>> = Mutex::new(None);
+/// Tiddy closes. Locked while the window is moved, so that Tiddy never ends
+/// halfway through a move.
+static HELD: Mutex<Record> = Mutex::new(None);
+/// Tiddy is closing: the window is given back and must not be taken again.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+fn held() -> MutexGuard<'static, Record> {
+    HELD.lock().unwrap_or_else(|broken| broken.into_inner())
+}
+
+/// The lock on `mutex`, unless it takes longer than `patience`.
+fn lock_within<T>(mutex: &Mutex<T>, patience: Duration) -> Option<MutexGuard<'_, T>> {
+    let started = Instant::now();
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(broken)) => return Some(broken.into_inner()),
+            Err(TryLockError::WouldBlock) if started.elapsed() >= patience => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// How often the window was hidden and shown lately. If something keeps
+/// writing its styles anew, Tiddy does not flicker with it for ever.
+#[derive(Default)]
+struct Cycles(Vec<Instant>);
+
+impl Cycles {
+    fn may(&mut self, now: Instant) -> bool {
+        self.0
+            .retain(|&then| now.saturating_duration_since(then) < CYCLE_TIME);
+        let may = self.0.len() < CYCLES;
+        if may {
+            self.0.push(now);
+        }
+        may
+    }
+}
 
 /// What the interface can read.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -110,6 +196,10 @@ enum Command {
     Park { return_to: isize },
     /// Gives it the keyboard.
     Keyboard,
+    /// Spotifast did something with a window that was put away.
+    Stirred,
+    /// Tiddy no longer needs the thread.
+    End,
 }
 
 /// The thread, from the interface's side. It ends when this is dropped.
@@ -124,6 +214,7 @@ impl Service {
         let (sender, receiver) = channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let shared = Arc::clone(&status);
+        let stirred = sender.clone();
         std::thread::Builder::new()
             .name("tiddy-spotifast".to_owned())
             .spawn(move || {
@@ -136,6 +227,10 @@ impl Service {
                     next: None,
                     postponed: None,
                     docked: None,
+                    stirred,
+                    watch: None,
+                    unfinished: false,
+                    cycles: Cycles::default(),
                 }
                 .run();
             })
@@ -170,6 +265,12 @@ impl Service {
     }
 }
 
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.sender.send(Command::End);
+    }
+}
+
 /// The window while it is in the panel.
 struct Docked {
     window: isize,
@@ -192,6 +293,13 @@ struct Worker {
     /// What could not be shown yet, because a game covers the display.
     postponed: Option<(Rect, Option<PathBuf>)>,
     docked: Option<Docked>,
+    /// For the watch, which reports to this thread like everybody else.
+    stirred: Sender<Command>,
+    /// Waits for Spotifast to open a window that was put away.
+    watch: Option<Watch>,
+    /// The window did not answer when it was to be put away.
+    unfinished: bool,
+    cycles: Cycles,
 }
 
 impl Worker {
@@ -214,6 +322,15 @@ impl Worker {
                     Err(RecvTimeoutError::Timeout) => Command::Show { page, shortcut },
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
+            } else if self.unfinished {
+                match self.receiver.recv_timeout(AGAIN) {
+                    Ok(command) => command,
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.put_away();
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             } else {
                 match self.receiver.recv() {
                     Ok(command) => command,
@@ -224,6 +341,8 @@ impl Worker {
                 Command::Show { page, shortcut } => self.show(page, shortcut.as_deref()),
                 Command::Park { return_to } => self.park(return_to),
                 Command::Keyboard => self.give_keyboard(),
+                Command::Stirred => self.stirred(),
+                Command::End => break,
             }
         }
         self.park(0);
@@ -286,13 +405,21 @@ impl Worker {
             // One that was put away and is still hidden is remembered as it
             // was before; one that is seen is as its owner has it.
             if held_window() != Some(target) || window::is_visible(target) {
-                let Some(held) = look(target) else {
+                let Some(now) = look(target) else {
                     return self.refuse("Spotifast's window could not be moved");
                 };
-                hold(held, &self.data_dir);
+                let before = held().as_ref().map(|(before, _)| *before);
+                hold(now.or_before(before), &self.data_dir);
             }
+            diagnostics::note(Kind::Spotifast, || {
+                format!("window {target:#x} goes into the panel at {page:?}")
+            });
         }
-        lay(target, page, self.own, new);
+        self.watch = None;
+        self.unfinished = false;
+        if !lay(target, page, self.own, new) {
+            return;
+        }
         self.docked = Some(Docked {
             window: target,
             page,
@@ -318,7 +445,7 @@ impl Worker {
         let started = Instant::now();
         while started.elapsed() < PATIENCE {
             match self.receiver.recv_timeout(LOOK) {
-                Ok(Command::Keyboard) => {}
+                Ok(Command::Keyboard | Command::Stirred) => {}
                 Ok(command) => {
                     self.next = Some(command);
                     return Ok(None);
@@ -344,8 +471,63 @@ impl Worker {
             }
             _ => {}
         }
-        put_away();
+        self.put_away();
         self.tell(|status| *status = Status::default());
+    }
+
+    /// Hides the window, already with the frame and the place it had, so it
+    /// is an ordinary one if Spotifast itself shows it again. Tiddy still has
+    /// it, and tries again later if it does not answer.
+    fn put_away(&mut self) {
+        let place = held();
+        let Some((held, _)) = *place else {
+            self.unfinished = false;
+            return;
+        };
+        if ENDING.load(Ordering::Acquire) {
+            return;
+        }
+        let done = restore(held, false);
+        drop(place);
+        if !done && !self.unfinished {
+            diagnostics::unexpected(Kind::Spotifast, || {
+                format!(
+                    "window {:#x} does not answer and could not be put away",
+                    held.window
+                )
+            });
+        }
+        self.unfinished = !done;
+        if done {
+            diagnostics::note(Kind::Spotifast, || {
+                format!("window {:#x} is put away", held.window)
+            });
+            self.watch = Watch::start(held.process, self.stirred.clone());
+        }
+    }
+
+    /// Something happened to a window of Spotifast's while the one Tiddy has
+    /// is put away. Brought to the front or shown, it was asked for outside
+    /// Tiddy, and is an ordinary window from then on.
+    fn stirred(&mut self) {
+        if self.docked.is_some() || self.unfinished {
+            return;
+        }
+        let Some(target) = held_window() else {
+            return;
+        };
+        let (seen, front) = (window::is_visible(target), window::foreground() == target);
+        if !seen && !front {
+            return;
+        }
+        self.watch = None;
+        diagnostics::note(Kind::Spotifast, || {
+            format!("window {target:#x} was opened outside Tiddy (seen: {seen}, in front: {front})")
+        });
+        let_go(!seen);
+        if front {
+            window::bring_forward(target);
+        }
     }
 
     fn give_keyboard(&mut self) {
@@ -386,7 +568,28 @@ impl Worker {
         let minimized = is_minimized(target);
         if (minimized || !is_laid(target, page, own)) && docked.corrected.elapsed() >= CORRECT {
             docked.corrected = Instant::now();
-            lay(target, page, own, minimized);
+            let extended = extended_style(target);
+            let button = on_taskbar(extended);
+            let unseen = minimized || (button && self.cycles.may(Instant::now()));
+            let had_keyboard = window::front_as(target) == target;
+            let say = || {
+                format!(
+                    "window {target:#x} is put right: minimized {minimized}, taskbar button {button}, hidden for it {unseen}, style {:#x}, extended {extended:#x}, at {:?}, wanted {page:?}",
+                    style(target),
+                    window::rect(target),
+                )
+            };
+            if button {
+                diagnostics::unexpected(Kind::Spotifast, say);
+            } else {
+                diagnostics::note(Kind::Spotifast, say);
+            }
+            lay(target, page, own, unseen);
+            // Hidden, it lost the keyboard.
+            if unseen && had_keyboard && !minimized {
+                window::bring_forward(target);
+                order_below(target, own);
+            }
         }
         if (down && on_page)
             || docked
@@ -423,7 +626,7 @@ fn find() -> Option<isize> {
 
 /// The window Tiddy has, as long as it is the same one.
 fn held_window() -> Option<isize> {
-    let held = HELD.lock().ok()?.as_ref()?.0;
+    let held = held().as_ref()?.0;
     (window::exists(held.window) && window::process_id(held.window) == held.process)
         .then_some(held.window)
 }
@@ -483,7 +686,6 @@ fn set_styles(target: isize, plain: u32, extended: u32) {
 
 /// What the window is like now, before it is moved into the panel.
 fn look(target: isize) -> Option<Held> {
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED;
     let placed = placement(target)?;
     let to_maximized = placed.flags.contains(WPF_RESTORETOMAXIMIZED) && is_minimized(target);
     Some(Held {
@@ -501,10 +703,12 @@ fn hold(held: Held, data_dir: &Path) {
     if held_window() != Some(held.window) {
         give_back(true);
     }
-    let kept = crate::store::save(data_dir, RECORD, &Some(held)).is_ok();
-    if let Ok(mut place) = HELD.lock() {
-        *place = Some((held, kept.then(|| data_dir.join(RECORD))));
+    let mut place = self::held();
+    if ENDING.load(Ordering::Acquire) {
+        return;
     }
+    let kept = crate::store::save(data_dir, RECORD, &Some(held)).is_ok();
+    *place = Some((held, kept.then(|| data_dir.join(RECORD))));
 }
 
 /// Whether the window lies on `page` as Tiddy laid it, with nothing of
@@ -522,12 +726,19 @@ fn is_laid(target: isize, page: Rect, own: isize) -> bool {
 /// Lays the window on `page` without its frame, just below Tiddy's window,
 /// which has a hole there. It never gets the keyboard by this, and a click
 /// on it does not give it the keyboard either. With `unseen` it is out of
-/// sight until it is in place.
-fn lay(target: isize, page: Rect, own: isize, unseen: bool) {
+/// sight until it is in place, and a button it has on the taskbar goes.
+/// Returns whether it was laid: not any more once Tiddy is closing.
+fn lay(target: isize, page: Rect, own: isize, unseen: bool) -> bool {
+    let _place = held();
+    if ENDING.load(Ordering::Acquire) {
+        return false;
+    }
     let hwnd = window::handle(target);
     // SAFETY: plain calls on a window that may close at any time, which
     // makes them fail harmlessly.
     unsafe {
+        // Before the styles: a taskbar is told that a window went only if it
+        // was one with a button when it was hidden.
         if unseen {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
@@ -561,6 +772,7 @@ fn lay(target: isize, page: Rect, own: isize, unseen: bool) {
             SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         );
     }
+    true
 }
 
 fn order_below(target: isize, own: isize) {
@@ -578,23 +790,40 @@ fn order_below(target: isize, own: isize) {
     }
 }
 
-/// Hides the window, already with the frame and the place it had, so it is
-/// an ordinary one if Spotifast itself shows it again. Tiddy still has it.
-fn put_away() {
-    if let Ok(place) = HELD.lock()
-        && let Some((held, _)) = place.as_ref()
-    {
-        restore(*held, false);
+/// Lets go of a window that was put away and has its frame and place again,
+/// and shows it if `show`.
+fn let_go(show: bool) {
+    let mut place = held();
+    if ENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let Some((held, record)) = place.take() else {
+        return;
+    };
+    if show {
+        let how = if held.maximized {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_SHOWNOACTIVATE
+        };
+        // SAFETY: a plain call on a window that may close at any time.
+        unsafe {
+            let _ = ShowWindow(window::handle(held.window), how);
+        }
+    }
+    if let Some(record) = record {
+        let _ = std::fs::remove_file(record);
     }
 }
 
 /// Gives the window its frame and its place on the desktop back and lets go
 /// of it, minimized, or hidden without `minimize`.
 fn give_back(minimize: bool) {
-    // Kept locked to the end, so that Tiddy cannot end halfway through.
-    let Ok(mut place) = HELD.lock() else {
-        return;
-    };
+    give_back_from(held(), minimize);
+}
+
+/// Keeps the lock to the end, so that Tiddy cannot end halfway through.
+fn give_back_from(mut place: MutexGuard<'static, Record>, minimize: bool) {
     let Some((held, record)) = place.take() else {
         return;
     };
@@ -622,12 +851,20 @@ fn restore(held: Held, minimize: bool) -> bool {
         if IsHungAppWindow(hwnd).as_bool() {
             return false;
         }
+        // First what decides about its button: if a taskbar has one after
+        // all, it is told of the window's going only as long as the window is
+        // one that has a button.
+        set_styles(
+            target,
+            style(target),
+            (extended_style(target) & !CHANGED) | held.extended,
+        );
         let _ = ShowWindow(hwnd, SW_HIDE);
         let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, still);
         set_styles(
             target,
             (style(target) & !WS_OVERLAPPEDWINDOW.0) | held.frame,
-            (extended_style(target) & !CHANGED) | held.extended,
+            extended_style(target),
         );
         let _ = SetWindowPos(
             hwnd,
@@ -672,7 +909,100 @@ pub fn restore_after_crash(data_dir: &Path) {
 
 /// Puts the window back as Tiddy closes, from any thread.
 pub fn on_exit() {
-    give_back(true);
+    ENDING.store(true, Ordering::Release);
+    // A window that does not answer may hold up the thread that moves it. What
+    // it was like is in the file then, for the next start.
+    if let Some(place) = lock_within(&HELD, LAST_WAIT) {
+        give_back_from(place, true);
+    }
+}
+
+/// Sleeps in a thread of its own until a window of Spotifast's is shown or
+/// brought to the front. Ends when dropped.
+struct Watch {
+    thread: u32,
+}
+
+thread_local! {
+    static STIRRED: std::cell::RefCell<Option<Sender<Command>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl Watch {
+    fn start(process: u32, stirred: Sender<Command>) -> Option<Self> {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GetMessageW, MSG,
+            PM_NOREMOVE, PeekMessageW, WINEVENT_OUTOFCONTEXT,
+        };
+        let (ready, started) = channel();
+        std::thread::Builder::new()
+            .name("tiddy-spotifast-watch".to_owned())
+            .spawn(move || {
+                STIRRED.set(Some(stirred));
+                let mut message = MSG::default();
+                // SAFETY: hooks for one other process that report to this
+                // thread, which serves its messages until it is told to quit
+                // and takes the hooks out again.
+                unsafe {
+                    // Makes the queue the request to quit is put in.
+                    let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+                    let hooks = [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_SHOW].map(|event| {
+                        SetWinEventHook(
+                            event,
+                            event,
+                            None,
+                            Some(on_stir),
+                            process,
+                            0,
+                            WINEVENT_OUTOFCONTEXT,
+                        )
+                    });
+                    let _ = ready.send(GetCurrentThreadId());
+                    while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                        DispatchMessageW(&message);
+                    }
+                    for hook in hooks.into_iter().filter(|hook| !hook.is_invalid()) {
+                        let _ = UnhookWinEvent(hook);
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            thread: started.recv().ok()?,
+        })
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+        // SAFETY: the thread waits for exactly this and does not end before.
+        unsafe {
+            let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe extern "system" fn on_stir(
+    _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    _event: u32,
+    _window: windows::Win32::Foundation::HWND,
+    object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // Only windows themselves, not the parts of one.
+    if object == 0 {
+        STIRRED.with_borrow(|stirred| {
+            if let Some(stirred) = stirred {
+                let _ = stirred.send(Command::Stirred);
+            }
+        });
+    }
 }
 
 /// The game has to be clicked, since Windows did not let Tiddy give it the
@@ -715,6 +1045,272 @@ mod tests {
             crate::store::load::<Option<Held>>(dir.path(), RECORD),
             Some(held)
         );
+    }
+
+    fn a_window(frame: u32, extended: u32) -> Held {
+        Held {
+            window: 7,
+            process: 8,
+            frame,
+            extended,
+            place: Rect::from_size(10, 20, 900, 700),
+            maximized: false,
+        }
+    }
+
+    #[test]
+    fn the_look_in_the_panel_is_never_taken_for_the_owners() {
+        let own = a_window(WS_OVERLAPPEDWINDOW.0, WS_EX_APPWINDOW.0);
+        let in_panel = Held {
+            place: Rect::from_size(400, 60, 800, 500),
+            ..a_window(0, IN_PANEL)
+        };
+        // Noted before: that counts, with the place the window had.
+        assert_eq!(in_panel.or_before(Some(own)), own);
+        // Not noted, or for another window: an ordinary one.
+        for before in [None, Some(Held { window: 9, ..own })] {
+            let given_back = in_panel.or_before(before);
+            assert_eq!(given_back.frame, WS_OVERLAPPEDWINDOW.0);
+            assert_eq!(given_back.extended, WS_EX_APPWINDOW.0);
+            assert_eq!(given_back.window, 7);
+        }
+        // The owner's own changes are kept.
+        let changed = Held {
+            maximized: true,
+            ..own
+        };
+        assert_eq!(changed.or_before(Some(own)), changed);
+    }
+
+    #[test]
+    fn a_style_with_a_button_on_the_taskbar_is_known() {
+        assert!(!on_taskbar(IN_PANEL));
+        assert!(!on_taskbar(IN_PANEL | WS_EX_TOPMOST.0));
+        // As its toolkit writes it, and as an ordinary window has it.
+        assert!(on_taskbar(WS_EX_APPWINDOW.0));
+        assert!(on_taskbar(IN_PANEL | WS_EX_APPWINDOW.0));
+        assert!(on_taskbar(0));
+    }
+
+    #[test]
+    fn hiding_it_for_the_taskbar_has_a_limit() {
+        let mut cycles = Cycles::default();
+        let start = Instant::now();
+        let done = (0..10_000)
+            .filter(|&tick| cycles.may(start + CORRECT * tick))
+            .count();
+        // 1500 seconds, 60 at a time.
+        assert_eq!(done, 25 * CYCLES);
+        assert!(cycles.0.len() <= CYCLES);
+    }
+
+    #[test]
+    fn a_lock_that_is_taken_is_not_waited_for_for_ever() {
+        let mutex = Mutex::new(1);
+        let taken = mutex.lock().unwrap();
+        assert!(lock_within(&mutex, Duration::from_millis(20)).is_none());
+        drop(taken);
+        assert_eq!(*lock_within(&mutex, Duration::ZERO).unwrap(), 1);
+    }
+
+    /// What the shell is told about a window, which is what puts its button
+    /// on the taskbar and takes it off, and what Spotifast's toolkit does to a
+    /// window in the panel. Needs a desktop: shows two small windows on the
+    /// display to the left for a moment, and never takes the keyboard.
+    #[test]
+    #[ignore = "shows windows for a moment"]
+    fn the_taskbar_is_told_when_a_button_has_to_go() {
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
+            PeekMessageW, RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW,
+            SW_SHOWNA, WNDCLASSW, WS_POPUP, WS_VISIBLE,
+        };
+        use windows::core::{PCWSTR, w};
+        const GONE: usize = 2;
+        const MADE: usize = 1;
+        unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            // SAFETY: passes on what Windows gave.
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        fn told(message: u32, target: isize) -> Vec<usize> {
+            std::thread::sleep(Duration::from_millis(150));
+            let (mut seen, mut next) = (Vec::new(), MSG::default());
+            // SAFETY: serves this thread's own messages.
+            while unsafe { PeekMessageW(&mut next, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if next.message == message && next.lParam.0 == target {
+                    seen.push(next.wParam.0 & 0x7fff);
+                }
+                unsafe { DispatchMessageW(&next) };
+            }
+            seen
+        }
+        let page = Rect::from_size(-1800, 80, 320, 200);
+        // SAFETY: windows of this thread's own, destroyed at the end.
+        unsafe {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(plain),
+                lpszClassName: w!("Window Class"),
+                ..Default::default()
+            };
+            // The other test may have made it already.
+            RegisterClassW(&class);
+            let make = |extended, style, parent| {
+                CreateWindowExW(
+                    extended,
+                    w!("Window Class"),
+                    PCWSTR::null(),
+                    style,
+                    page.left,
+                    page.top,
+                    page.width(),
+                    page.height(),
+                    parent,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let listener = make(Default::default(), WS_POPUP, None);
+            assert!(RegisterShellHookWindow(listener).as_bool());
+            let shell = RegisterWindowMessageW(w!("SHELLHOOK"));
+            let own = make(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                WS_POPUP | WS_VISIBLE,
+                None,
+            );
+            let window = make(WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, None);
+            let _ = ShowWindow(window, SW_SHOWNA);
+            let (own_raw, target) = (own.0 as isize, window.0 as isize);
+            assert!(told(shell, target).contains(&MADE), "no taskbar was told");
+            let held = look(target).unwrap();
+
+            // Into the panel: the button goes.
+            assert!(lay(target, page, own_raw, true));
+            let news = told(shell, target);
+            assert_eq!(news.last(), Some(&GONE), "{news:?}");
+            assert!(is_laid(target, page, own_raw));
+
+            // The toolkit writes its styles anew.
+            let rewrite = || {
+                set_styles(
+                    target,
+                    style(target) | WS_OVERLAPPEDWINDOW.0,
+                    (extended_style(target) & !CHANGED) | WS_EX_APPWINDOW.0,
+                );
+            };
+            rewrite();
+            let before = told(shell, target);
+            // As it was put right before: nobody hears that the button is to
+            // go.
+            lay(target, page, own_raw, false);
+            let quiet = told(shell, target);
+            println!("after the rewrite {before:?}, put right without hiding {quiet:?}");
+            assert!(!quiet.contains(&GONE), "{quiet:?}");
+
+            rewrite();
+            told(shell, target);
+            assert!(on_taskbar(extended_style(target)));
+            lay(target, page, own_raw, true);
+            let news = told(shell, target);
+            assert_eq!(news.last(), Some(&GONE), "{news:?}");
+            assert!(is_laid(target, page, own_raw));
+
+            // Put away, with a button left behind on the taskbar.
+            assert!(restore(held, false));
+            let news = told(shell, target);
+            assert_eq!(news.last(), Some(&GONE), "{news:?}");
+            assert!(!window::is_visible(target));
+            assert_eq!(style(target) & WS_OVERLAPPEDWINDOW.0, held.frame);
+            assert_eq!(extended_style(target) & CHANGED, held.extended);
+
+            for each in [window, own, listener] {
+                let _ = DestroyWindow(each);
+            }
+        }
+    }
+
+    /// A window that was put away and is shown by its own program is an
+    /// ordinary one again, which Tiddy's end leaves alone.
+    #[test]
+    #[ignore = "shows a window for a moment"]
+    fn a_window_opened_outside_tiddy_is_let_go() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SW_SHOWNA, WNDCLASSW,
+        };
+        use windows::core::{PCWSTR, w};
+        unsafe extern "system" fn plain(
+            h: windows::Win32::Foundation::HWND,
+            m: u32,
+            w: windows::Win32::Foundation::WPARAM,
+            l: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            // SAFETY: passes on what Windows gave.
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(plain),
+            lpszClassName: w!("Window Class"),
+            ..Default::default()
+        };
+        // SAFETY: a window of this thread's own, destroyed at the end.
+        let window = unsafe {
+            RegisterClassW(&class);
+            CreateWindowExW(
+                WS_EX_APPWINDOW,
+                w!("Window Class"),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                -1800,
+                80,
+                320,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let target = window.0 as isize;
+        // SAFETY: as above.
+        let _ = unsafe { ShowWindow(window, SW_SHOWNA) };
+        let dir = tempfile::tempdir().unwrap();
+        hold(look(target).unwrap(), dir.path());
+        assert!(dir.path().join(RECORD).exists());
+        let (sender, receiver) = channel();
+        let mut worker = Worker {
+            ctx: egui::Context::default(),
+            own: 0,
+            data_dir: dir.path().to_owned(),
+            status: Arc::default(),
+            receiver,
+            next: None,
+            postponed: None,
+            docked: None,
+            stirred: sender,
+            watch: None,
+            unfinished: false,
+            cycles: Cycles::default(),
+        };
+        worker.put_away();
+        assert!(!worker.unfinished && worker.watch.is_some());
+        assert!(!window::is_visible(target));
+        // Nothing happened to it yet.
+        worker.stirred();
+        assert_eq!(held_window(), Some(target));
+
+        // SAFETY: as above.
+        let _ = unsafe { ShowWindow(window, SW_SHOWNA) };
+        let stirred = worker.receiver.recv_timeout(Duration::from_secs(2));
+        assert!(matches!(stirred, Ok(Command::Stirred)));
+        worker.stirred();
+        assert_eq!(held_window(), None);
+        assert!(worker.watch.is_none() && !dir.path().join(RECORD).exists());
+        assert!(window::is_visible(target) && on_taskbar(extended_style(target)));
+        // SAFETY: as above.
+        let _ = unsafe { DestroyWindow(window) };
     }
 
     #[test]
