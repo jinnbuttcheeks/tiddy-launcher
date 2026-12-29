@@ -277,7 +277,13 @@ impl PillApp {
     pub(super) fn menu_open(&self) -> bool {
         self.browse.power_open()
             || self.item_menu.is_some()
-            || (self.browse.screen == Screen::Tasks && self.tasks.covered())
+            || self.task_covers()
+    }
+
+    /// Whether a menu or a sheet of an open app has the input: over the
+    /// Tasks list, or over Home.
+    pub(super) fn task_covers(&self) -> bool {
+        matches!(self.browse.screen, Screen::Tasks | Screen::Home) && self.tasks.covered()
     }
 
     fn focus_menu_row(&mut self, index: usize) {

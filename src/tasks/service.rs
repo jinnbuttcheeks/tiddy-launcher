@@ -17,6 +17,10 @@ enum Order {
     Pause(bool),
 }
 
+/// How many times only the windows are looked at before everything is
+/// looked at again, though no window has changed.
+const FULL: u32 = 10;
+
 /// The running thread. Letting this go ends it, and with it every handle
 /// and counter it had open.
 pub struct Service {
@@ -30,6 +34,19 @@ impl Service {
         let (orders, taken) = channel();
         let (tell, news) = channel();
         crate::quiet::spawn("tiddy-tasks", move || run(&taken, &tell, every, wake));
+        Self { orders, news }
+    }
+
+    /// The same for something that only shows which apps are open. It looks
+    /// at the windows, `every` so often, and at everything else only when
+    /// one of those has changed. It calls `wake` only when there is news,
+    /// and never opens the graphics card's counters.
+    pub fn light(every: Duration, wake: impl Fn() + Send + 'static) -> Self {
+        let (orders, taken) = channel();
+        let (tell, news) = channel();
+        crate::quiet::spawn("tiddy-open-apps", move || {
+            run_light(&taken, &tell, every, wake);
+        });
         Self { orders, news }
     }
 
@@ -87,9 +104,58 @@ fn run(orders: &Receiver<Order>, tell: &Sender<View>, every: Duration, wake: imp
     }
 }
 
+fn run_light(orders: &Receiver<Order>, tell: &Sender<View>, every: Duration, wake: impl Fn()) {
+    let mut reader = Reader::default();
+    let mut seen = None;
+    let mut asked = false;
+    let mut same = 0;
+    loop {
+        let windows = super::read::windows();
+        same += 1;
+        if asked || same >= FULL || seen.as_ref() != Some(&windows) {
+            let first = seen.is_none();
+            (seen, asked, same) = (Some(windows), false, 0);
+            if tell.send(reader.look()).is_err() {
+                return;
+            }
+            wake();
+            if first {
+                crate::quiet::background_thread();
+            }
+        }
+        match orders.recv_timeout(every) {
+            Ok(Order::Now) => {
+                asked = true;
+                std::thread::sleep(LEAST);
+            }
+            Ok(Order::Pause(_)) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_light_one_answers_when_asked_and_ends_when_let_go() {
+        let (woke, wakes) = channel();
+        let service = Service::light(Duration::from_secs(60), move || {
+            let _ = woke.send(());
+        });
+        let wait = Duration::from_secs(20);
+        wakes.recv_timeout(wait).expect("a look");
+        service.now();
+        wakes.recv_timeout(wait).expect("a look when asked");
+        let view = service.news.try_iter().last().expect("a view");
+        assert!(view.processes().count() > 0 && view.totals.gpu.is_none());
+        drop(service);
+        assert_eq!(
+            wakes.recv_timeout(wait),
+            Err(RecvTimeoutError::Disconnected)
+        );
+    }
 
     #[test]
     fn it_looks_while_it_is_wanted_and_ends_when_let_go() {

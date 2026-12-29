@@ -385,6 +385,8 @@ pub mod size {
     pub const FOOTER: f32 = 46.0;
     /// A row in a list.
     pub const ROW: f32 = 50.0;
+    /// The same where more has to fit under them.
+    pub const ROW_CLOSE: f32 = 44.0;
     /// An icon in the rail.
     pub const RAIL_ICON: f32 = 36.0;
     /// A pinned app's icon on Home.

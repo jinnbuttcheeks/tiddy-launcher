@@ -153,6 +153,10 @@ enum Choice {
     Unprotect,
     /// Takes an app off the list of what Tiddy closed.
     Forget,
+    /// Leaves an app out of Home's row of open apps, or not any more.
+    OnHome,
+    /// From that row to the app on this tab.
+    ShowInTasks,
 }
 
 struct Menu {
@@ -203,7 +207,11 @@ pub(super) type Reopened = Vec<(Closed, Came)>;
 
 pub(super) struct TasksTab {
     service: Option<Service>,
-    view: Option<View>,
+    /// It looks for Home's row of open apps, and not for this tab.
+    pub(super) home: bool,
+    /// The app to begin on, when Home's row leads here.
+    lead: Option<Key>,
+    pub(super) view: Option<View>,
     /// A newer view, kept back while a menu or a sheet is open.
     next: Option<View>,
     page: Page,
@@ -225,10 +233,10 @@ pub(super) struct TasksTab {
     /// What came of the orders given.
     done: (Sender<Said>, Receiver<Said>),
     /// The apps with an order under way, and what it is.
-    busy: HashMap<Key, &'static str>,
+    pub(super) busy: HashMap<Key, &'static str>,
     /// The apps Tiddy knows how to start, by their program, and how many
     /// there were when that was worked out.
-    known: Known,
+    pub(super) known: Known,
     known_of: Option<usize>,
     known_news: Option<Receiver<Known>>,
     /// The apps Tiddy has closed since it started, the last one first.
@@ -244,13 +252,15 @@ pub(super) struct TasksTab {
     /// The owner's lists for the Prepare page, once they have been read.
     lists: Option<Lists>,
     /// The apps that are games, or fill the screen as one.
-    games: HashSet<Key>,
+    pub(super) games: HashSet<Key>,
 }
 
 impl Default for TasksTab {
     fn default() -> Self {
         Self {
             service: None,
+            home: false,
+            lead: None,
             view: None,
             next: None,
             page: Page::Apps,
@@ -298,6 +308,11 @@ impl TasksTab {
     /// Whether typing searches the list.
     pub(super) fn takes_text(&self) -> bool {
         !self.holds() && self.page != Page::Overview
+    }
+
+    /// Gives an app the focus, for what is done from Home's row.
+    pub(super) fn focus_on(&mut self, key: Key) {
+        self.focus = Spot::Row(Id::App(key));
     }
 
     fn searched(&mut self) {
@@ -388,7 +403,8 @@ impl TasksTab {
                 }
             }
         };
-        match self.page {
+        let page = if self.home { Page::Apps } else { self.page };
+        match page {
             Page::Apps => list(&mut view.apps.iter().collect()),
             Page::Background => {
                 let (system, own): (Vec<_>, Vec<_>) =
@@ -942,8 +958,12 @@ const REFRESH: [(u64, &str); 4] = [
     (5000, "Every 5 seconds"),
 ];
 
+/// How often Home's row looks for windows that came or went.
+const HOME_REFRESH: Duration = Duration::from_secs(1);
+
 impl PillApp {
-    /// Has the thread there while the tab is on screen, and takes what it
+    /// Has the thread there while the tab, or Home's row of open apps, is
+    /// on screen, and takes what it
     /// and the orders under way have to say.
     pub(super) fn follow_tasks(&mut self, ctx: &egui::Context, now: f64) {
         while let Ok((key, text, well)) = self.tasks.done.1.try_recv() {
@@ -975,14 +995,18 @@ impl PillApp {
             self.tasks.fill();
         }
         self.follow_closed(now);
-        let showing = self.browse.screen == Screen::Tasks
-            && self.shell.phase() != Phase::Closed
-            && self.shell.wants_open();
-        if !showing {
+        let open = self.shell.phase() != Phase::Closed && self.shell.wants_open();
+        let on_home =
+            self.browse.screen == Screen::Home && self.setup.is_none() && self.has_open_row();
+        let showing = open && (self.browse.screen == Screen::Tasks || on_home);
+        if !showing || self.tasks.home != on_home {
             if self.tasks.service.take().is_some() {
                 // Nothing of it is kept, and the next opening starts fresh.
+                self.drop_open_row();
                 let tab = &mut self.tasks;
-                tab.leave();
+                if !showing {
+                    tab.leave();
+                }
                 (tab.view, tab.next) = (None, None);
                 tab.rows = Vec::new();
                 tab.closes = Vec::new();
@@ -990,17 +1014,27 @@ impl PillApp {
                 (tab.paused, tab.free, tab.first) = (false, false, 0);
                 tab.focus = Spot::Pages;
             }
+            self.tasks.home = showing && on_home;
+        }
+        if !showing {
             return;
         }
         if self.tasks.service.is_none() {
             let wake = ctx.clone();
             let every = Duration::from_millis(self.settings.tasks_refresh_ms.clamp(500, 10_000));
-            self.tasks.service = Some(Service::start(every, move || wake.request_repaint()));
-            self.learn_programs(ctx);
+            self.tasks.service = Some(match on_home {
+                true => Service::light(HOME_REFRESH, move || wake.request_repaint()),
+                false => Service::start(every, move || wake.request_repaint()),
+            });
+            if on_home {
+                self.start_open_row();
+            }
             if self.tasks.lists.is_none() {
                 self.tasks.lists = Some(crate::store::load(&self.data_dir, prepare::FILE));
             }
         }
+        // The list of apps can still be loading when Home first opens.
+        self.learn_programs(ctx);
         let tab = &mut self.tasks;
         if let Some(view) = tab
             .service
@@ -1041,9 +1075,14 @@ impl PillApp {
                 .collect();
             let fresh = tab.view.replace(view).is_none();
             tab.fill();
-            if fresh && let Some(first) = tab.rows.first() {
-                tab.focus = Spot::Row(first.id);
+            if fresh {
+                let lead = tab.lead.take().map(Id::App);
+                let led = tab.rows.iter().position(|row| Some(row.id) == lead);
+                if let Some(row) = tab.rows.get(led.unwrap_or(0)) {
+                    tab.focus = Spot::Row(row.id);
+                }
             }
+            self.fill_open_row();
         }
     }
 
@@ -1054,6 +1093,7 @@ impl PillApp {
             self.tasks.known = known;
             self.tasks.known_news = None;
             self.tasks.fill();
+            self.fill_open_row();
         }
         while let Ok(closed) = self.tasks.closed_news.1.try_recv() {
             for mut one in closed {
@@ -1106,11 +1146,12 @@ impl PillApp {
     /// Works out which programs the apps in Tiddy's list start, on another
     /// thread, unless that is known.
     fn learn_programs(&mut self, ctx: &egui::Context) {
-        let apps = self.content.all_apps.clone();
-        if self.tasks.known_of == Some(apps.len()) {
+        let count = self.content.all_apps.len();
+        if count == 0 || self.tasks.known_of == Some(count) {
             return;
         }
-        self.tasks.known_of = Some(apps.len());
+        let apps = self.content.all_apps.clone();
+        self.tasks.known_of = Some(count);
         let (tell, news) = channel();
         self.tasks.known_news = Some(news);
         let wake = ctx.clone();
@@ -1305,7 +1346,7 @@ impl PillApp {
     }
 
     /// Asks the focused row's app, or its one window, to close.
-    fn close_task(&mut self, ctx: &egui::Context, now: f64) {
+    pub(super) fn close_task(&mut self, ctx: &egui::Context, now: f64) {
         let Some((id, app)) = self
             .tasks
             .row()
@@ -1329,6 +1370,17 @@ impl PillApp {
             );
         }
         let order = Order::Close(closing(&app, window));
+        // A stray click on Home's icons must not end a round.
+        if self.tasks.home && self.tasks.games.contains(&key) {
+            self.tasks.sheet = Some(Sheet {
+                title: format!("Close {name}?"),
+                text: "The game is asked to close. What it has not saved may be lost.".to_owned(),
+                order: Some((name, order)),
+                yes: "Close game",
+                on_yes: false,
+            });
+            return;
+        }
         if window.is_none() && app.windows.len() > 1 {
             let titles: Vec<&str> = app
                 .windows
@@ -1348,7 +1400,7 @@ impl PillApp {
     }
 
     /// Shows what ending the focused row would do, before it is done.
-    fn ask_to_end(&mut self, whole_tree: bool, now: f64) {
+    pub(super) fn ask_to_end(&mut self, whole_tree: bool, now: f64) {
         let Some((id, app)) = self
             .tasks
             .row()
@@ -1466,7 +1518,7 @@ impl PillApp {
         });
     }
 
-    fn open_task_menu(&mut self, at: Option<Pos2>) {
+    pub(super) fn open_task_menu(&mut self, at: Option<Pos2>) {
         let Some(id) = self
             .tasks
             .row()
@@ -1569,6 +1621,29 @@ impl PillApp {
         if matches!(id, Id::App(_)) && !app.is_system() && !own {
             rows.extend(guard);
         }
+        let program = prepare::identity(&path);
+        if matches!(id, Id::App(_)) && !own && !program.is_empty() && self.has_open_row() {
+            let left_out = &self.settings.open_left_out;
+            let left_out = left_out.iter().any(|one| one.program == program);
+            let title = if left_out {
+                "Show on Home"
+            } else {
+                "Leave off Home"
+            };
+            rows.push((Choice::OnHome, title.to_owned()));
+        }
+        if self.tasks.home {
+            // The short menu: the rest is on the Tasks tab.
+            let rare = [
+                Choice::EndTree,
+                Choice::CopyId,
+                Choice::CopyPath,
+                Choice::Protect,
+                Choice::Unprotect,
+            ];
+            rows.retain(|(choice, _)| !rare.contains(choice));
+            rows.push((Choice::ShowInTasks, "Show in Tasks".to_owned()));
+        }
         self.tasks.menu = Some(Menu {
             id,
             rows,
@@ -1594,6 +1669,20 @@ impl PillApp {
                 self.tasks.closed.remove(place);
             }
             return self.tasks.fill();
+        }
+        if *choice == Choice::OnHome {
+            if let Some(entry) = self.tasks.entry(menu.id) {
+                self.leave_off_home(entry, now);
+            }
+            return;
+        }
+        if *choice == Choice::ShowInTasks {
+            self.go(Screen::Tasks, ctx);
+            self.tasks.show(Page::Apps);
+            if let Id::App(key) = menu.id {
+                self.tasks.lead = Some(key);
+            }
+            return;
         }
         let Some(app) = self.tasks.app(menu.id) else {
             return;
@@ -1625,7 +1714,11 @@ impl PillApp {
             Choice::Properties => self.about_task(),
             Choice::CopyId => self.copy(&number.to_string(), "Copied the process ID", now),
             Choice::CopyPath => self.copy(&path, "Copied the program's path", now),
-            Choice::Protect | Choice::Unprotect | Choice::Forget => {}
+            Choice::Protect
+            | Choice::Unprotect
+            | Choice::Forget
+            | Choice::OnHome
+            | Choice::ShowInTasks => {}
             Choice::Pin => {
                 if let Some(app) = self.tasks.known.get(&path.to_lowercase()).cloned() {
                     usage::set_pin(&self.data_dir, &app.id, true);
@@ -1647,7 +1740,7 @@ impl PillApp {
         }
     }
 
-    fn switch_to_task(&mut self, ctx: &egui::Context, name: String, at: isize) {
+    pub(super) fn switch_to_task(&mut self, ctx: &egui::Context, name: String, at: isize) {
         self.give(ctx, None, name, Order::Switch(at));
         // The window gets the keyboard, and not the one before it.
         self.close(false);
@@ -2087,6 +2180,7 @@ impl PillApp {
             ),
             (DesktopAction::HangNotice, self.hang_row()),
             (DesktopAction::OfferReopen, self.offer_row()),
+            self.open_apps_row(),
             (
                 DesktopAction::TasksRefresh,
                 DesktopRow {
@@ -2118,6 +2212,7 @@ impl PillApp {
             }
             DesktopAction::HangNotice => self.step_hang_notice(),
             DesktopAction::OfferReopen => self.settings.offer_reopen = !self.settings.offer_reopen,
+            DesktopAction::OpenApps => self.settings.open_apps = self.settings.open_apps.next(),
             DesktopAction::TasksRefresh => {
                 let at = REFRESH
                     .iter()
@@ -2818,7 +2913,7 @@ impl PillApp {
         }
     }
 
-    fn draw_task_menu(&mut self, frame: &Frame<'_>, card: Rect) {
+    pub(super) fn draw_task_menu(&mut self, frame: &Frame<'_>, card: Rect) {
         let Some(menu) = &self.tasks.menu else { return };
         use crate::ui::theme::size;
         const LINE: f32 = 32.0;
@@ -2865,7 +2960,7 @@ impl PillApp {
         }
     }
 
-    fn draw_task_sheet(&mut self, frame: &Frame<'_>, card: Rect) {
+    pub(super) fn draw_task_sheet(&mut self, frame: &Frame<'_>, card: Rect) {
         let Some(sheet) = &self.tasks.sheet else {
             return;
         };

@@ -12,6 +12,7 @@ mod hidden;
 mod hung;
 mod item_menu;
 mod music_tab;
+mod open_row;
 mod others;
 pub mod panel;
 pub mod peek_screen;
@@ -191,6 +192,8 @@ enum DesktopAction {
     HangNotice,
     /// Whether it offers to open apps again after a game.
     OfferReopen,
+    /// Whether Home shows the open apps.
+    OpenApps,
     /// Settings: one of the readings, shown or not.
     ShowGpuTemp,
     ShowCpuTemp,
@@ -514,6 +517,8 @@ pub struct PillApp {
     hang: hung::HangNotice,
     /// What it offers once a game is over.
     offer: reopen::ReopenOffer,
+    /// The apps that are open, on Home.
+    open_row: open_row::OpenRow,
     /// What the Tasks tab's hotkeys asked for.
     tasks_asked: Receiver<hotkeys::Asked>,
     /// What others hear: the Sound tab's other page, and the sending.
@@ -760,6 +765,7 @@ impl PillApp {
             tasks_asked,
             others: others::Others::default(),
             item_menu: None,
+            open_row: open_row::OpenRow::default(),
             music: None,
             made_up_songs: false,
             pointer_leaves: false,
@@ -1488,6 +1494,7 @@ impl PillApp {
             Screen::Home => match self.home.zone {
                 Zone::Games => ItemRef::Game(c.games.get(self.home.game)?),
                 Zone::Apps => ItemRef::App(c.apps.get(self.home.app)?),
+                Zone::Open => return None,
             },
             Screen::Library => match screens::library_item(&self.shown_games, self.browse.library.focus)? {
                 LibraryItem::Game(game) => ItemRef::Game(game),
@@ -1740,6 +1747,7 @@ impl PillApp {
                     self.say(format!("Pinned {} to Home", app.name), now);
                 }
             }
+            Zone::Open => return,
         }
         self.start_loading(ctx);
     }
@@ -1825,8 +1833,10 @@ impl PillApp {
 
     /// Hide on Home: hide the focused game or app.
     fn home_hide(&mut self, ctx: &egui::Context, now: f64) {
-        if self.home.zone == Zone::Games {
-            return self.hide_home_game(ctx, now);
+        match self.home.zone {
+            Zone::Games => return self.hide_home_game(ctx, now),
+            Zone::Open => return,
+            Zone::Apps => {}
         }
         let Some(app) = self.content.apps.get(self.home.app).cloned() else {
             return;
@@ -2577,7 +2587,7 @@ impl PillApp {
                 self.save_settings();
                 self.peek.keys_changed(&self.settings);
             }
-            DesktopAction::Tasks | DesktopAction::TasksKey(_) | DesktopAction::TasksRefresh | DesktopAction::HangNotice | DesktopAction::OfferReopen => {
+            DesktopAction::Tasks | DesktopAction::TasksKey(_) | DesktopAction::TasksRefresh | DesktopAction::HangNotice | DesktopAction::OfferReopen | DesktopAction::OpenApps => {
                 self.change_tasks(action, now);
             }
             DesktopAction::Extras => match open_extras() {
@@ -2769,9 +2779,9 @@ impl PillApp {
         if self.item_menu.is_some() {
             return self.act_in_item_menu(nav, ctx, now);
         }
-        // What lies over the Tasks list has every key to itself.
-        let on_tasks = self.browse.screen == Screen::Tasks && !self.browse.power_open();
-        if on_tasks && self.tasks.covered() {
+        // What lies over the Tasks list, or over Home's open apps, has every
+        // key to itself.
+        if self.task_covers() && !self.browse.power_open() {
             return self.tasks_act(nav, ctx, now);
         }
         if matches!(nav, Nav::Next | Nav::Prev) {
@@ -2786,6 +2796,9 @@ impl PillApp {
         }
         if self.setup.is_some() {
             return self.setup_act(nav, now);
+        }
+        if self.in_open_row() && self.act_in_open_row(nav, ctx, now) {
+            return;
         }
         let on_home = self.browse.screen == Screen::Home;
         if (nav == Nav::Setup || (nav == Nav::Search && on_home)) && self.setup_offered() {
@@ -2852,6 +2865,8 @@ impl PillApp {
                             self.open_app(&app, now);
                         }
                     }
+                    // Taken care of before.
+                    Zone::Open => {}
                 },
                 Nav::Menu => self.home_pin(ctx, now),
                 Nav::Hide => self.home_hide(ctx, now),
@@ -2995,12 +3010,29 @@ impl PillApp {
     fn home_step(&mut self, nav: Nav) {
         let games = self.content.games.len();
         let apps = self.content.apps.len();
+        let open = self.open_row.len();
         let focus = &mut self.home;
         match (focus.zone, nav) {
             // The games are a list; the pinned apps are a grid under it.
             (Zone::Games, Nav::Up) => focus.game = focus.game.saturating_sub(1),
             (Zone::Games, Nav::Down) if focus.game + 1 < games => focus.game += 1,
             (Zone::Games, Nav::Down) if apps > 0 => focus.zone = Zone::Apps,
+            // The open apps are one row under them all.
+            (Zone::Games | Zone::Apps, Nav::Down)
+                if open > 0
+                    && (focus.zone == Zone::Games
+                        || focus.app / content::HOME_APP_COLUMNS
+                            == (apps - 1) / content::HOME_APP_COLUMNS) =>
+            {
+                focus.zone = Zone::Open;
+            }
+            (Zone::Open, Nav::Left) => focus.open = focus.open.saturating_sub(1),
+            (Zone::Open, Nav::Right) => focus.open = (focus.open + 1).min(open.saturating_sub(1)),
+            (Zone::Open, Nav::Up) if apps > 0 => focus.zone = Zone::Apps,
+            (Zone::Open, Nav::Up) if games > 0 => {
+                focus.zone = Zone::Games;
+                focus.game = games - 1;
+            }
             (Zone::Apps, Nav::Left) => focus.app = focus.app.saturating_sub(1),
             (Zone::Apps, Nav::Right) => focus.app = (focus.app + 1).min(apps.saturating_sub(1)),
             // The pinned apps wrap onto more rows; the games are above the first.
@@ -3098,7 +3130,7 @@ impl PillApp {
         }
         // Notes being typed keep it open too.
         if self.opened_by_hover
-            && !(self.browse.screen == Screen::Tasks && self.tasks.holds())
+            && !(matches!(self.browse.screen, Screen::Tasks | Screen::Home) && self.tasks.holds())
             && !self.writing_notes()
             && !self.dragging_volume()
             && self.shell.phase() == Phase::Open {
@@ -3151,6 +3183,7 @@ impl PillApp {
         let focused = match self.browse.screen {
             Screen::Home if !self.query.is_empty() => Target::Item(self.result_focus),
             Screen::Home if self.home.zone == Zone::Games => Target::Game(self.home.game),
+            Screen::Home if self.home.zone == Zone::Open => Target::Open(self.home.open),
             Screen::Home => Target::App(self.home.app),
             Screen::Library => Target::Item(self.browse.library.focus),
             Screen::Apps => Target::Item(self.browse.apps.focus),
@@ -3179,6 +3212,7 @@ impl PillApp {
             && self.query.is_empty()
             && !self.menu_open()
             && self.home.zone == Zone::Apps;
+        let open_apps = self.in_open_row();
         self.enter_repeats = false;
         let music = self.song().is_some();
         ctx.input(|i| {
@@ -3221,6 +3255,8 @@ impl PillApp {
                     }
                 }
             }
+            // The open apps on Home take the keys of the Tasks tab.
+            let tasks = tasks || open_apps;
             let (enter, delete) = if tasks {
                 // Delete closes, and with Shift it ends. Neither pins.
                 let ends = i.modifiers.shift;
@@ -3253,7 +3289,7 @@ impl PillApp {
             }
             // The keyboard's own way to ask for an item's menu.
             menu_key = i.modifiers.shift && i.key_pressed(Key::F10);
-            find = tasks && i.modifiers.ctrl && i.key_pressed(Key::F);
+            find = tasks && !open_apps && i.modifiers.ctrl && i.key_pressed(Key::F);
             if i.key_pressed(Key::Tab) {
                 actions.push(if i.modifiers.shift {
                     Nav::Prev
@@ -3359,6 +3395,8 @@ impl PillApp {
             self.opened_by_hover = false;
             if tasks {
                 self.task_menu_key();
+            } else if open_apps {
+                self.open_row_menu(None);
             } else {
                 // Beside the item, where it was last drawn.
                 let at = self.focused_hit().unwrap_or_else(|| ctx.content_rect().center());
@@ -3498,6 +3536,15 @@ impl PillApp {
                 return;
             }
         }
+        if self.browse.screen == Screen::Home && self.task_covers() {
+            // A menu or a sheet of an open app. A right click outside it
+            // opens the next one.
+            let touched = moved || clicked || menu_click;
+            self.tasks_pointer(ctx, target, pos, touched, clicked, menu_click, false, 0.0, now);
+            if !menu_click || self.task_covers() {
+                return;
+            }
+        }
         if self.drag_pin(ctx, pos, now) {
             return;
         }
@@ -3518,6 +3565,11 @@ impl PillApp {
         } else {
             (moved && !wheeling) || clicked || menu_click || hide_click
         };
+        if self.browse.screen == Screen::Home
+            && self.open_row_pointer(ctx, target, pos, touched, clicked, menu_click, hide_click, now)
+        {
+            return;
+        }
         match target {
             Some(Target::Tab(index)) => {
                 if clicked && let Some(screen) = Screen::ALL.get(index) {
@@ -3729,6 +3781,11 @@ impl PillApp {
                 .into_iter()
                 .map(|(on_pad, on_keys, does)| key(on_pad, on_keys, does))
                 .collect(),
+            Screen::Home if self.task_covers() => self
+                .tasks_hints()
+                .into_iter()
+                .map(|(on_pad, on_keys, does)| key(on_pad, on_keys, does))
+                .collect(),
             Screen::Home if self.command_waits(now) => confirm,
             Screen::Home
                 if !self.query.is_empty()
@@ -3755,6 +3812,12 @@ impl PillApp {
                     close,
                 ]
             }
+            Screen::Home if self.home.zone == Zone::Open => vec![
+                key("A", "Enter", "Switch to"),
+                key("X", "Del", "Close"),
+                key("\u{2261}", "Shift+F10", "More"),
+                key("B", "Esc", "Close panel"),
+            ],
             Screen::Home if self.home.zone == Zone::Games => {
                 vec![key("A", "Enter", "Open"), setup, as_admin, pin, hide, close]
             }
@@ -4118,6 +4181,7 @@ impl PillApp {
                     drag: self.pin_drag,
                     admin: &self.admin_marks,
                     profiles: &self.profiles,
+                    open: self.open_row.view(&self.settings, &self.tasks.busy, self.pad_last),
                 },
                 &mut self.images,
                 &mut self.springs,
@@ -4261,6 +4325,7 @@ impl PillApp {
             (Screen::Home, Zone::Apps) if beside_pane => {
                 self.content.apps.get(self.home.app).map(|app| app.name.clone())
             }
+            (Screen::Home, Zone::Open) if beside_pane => self.open_name(),
             _ => None,
         };
         // On the Peek and Music tabs the page takes the footer's place, and
@@ -4290,6 +4355,21 @@ impl PillApp {
             );
         }
         self.draw_item_menu(ui.painter(), &theme, tint, card, alpha);
+        if self.browse.screen == Screen::Home {
+            let frame = Frame {
+                area: panel::content_area(card),
+                ui,
+                alpha,
+                enter,
+                fade: tab_fade,
+                dt,
+                icon_cache: &icon_cache,
+                theme,
+                accent: tint,
+            };
+            self.draw_task_menu(&frame, card);
+            self.draw_task_sheet(&frame, card);
+        }
         if is_message {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
@@ -4318,6 +4398,7 @@ impl PillApp {
                 });
         }
         match self.browse.screen {
+            Screen::Home if self.task_covers() => self.tasks_focused_name(),
             Screen::Home if !self.query.is_empty() => match self.results.get(self.result_focus) {
                 Some(Found::Game(i)) => c.all_games.get(*i).map(|g| g.name.clone()),
                 Some(Found::App(i)) => c.all_apps.get(*i).map(|a| a.name.clone()),
@@ -4327,6 +4408,7 @@ impl PillApp {
             Screen::Home => match self.home.zone {
                 Zone::Games => c.games.get(self.home.game).map(|g| g.name.clone()),
                 Zone::Apps => c.apps.get(self.home.app).map(|a| a.name.clone()),
+                Zone::Open => self.open_name().map(|name| format!("Open: {name}")),
             },
             Screen::Library => {
                 screens::library_item(&self.shown_games, self.browse.library.focus).map(
@@ -4500,11 +4582,15 @@ impl PillApp {
                         if let (Some(x), Some(y)) = (place(), place()) {
                             let pos = Pos2::new(x, y);
                             self.control_events.push(egui::Event::PointerMoved(pos));
-                            if does == "right" {
+                            if matches!(does, "right" | "middle") {
+                                let button = match does {
+                                    "right" => egui::PointerButton::Secondary,
+                                    _ => egui::PointerButton::Middle,
+                                };
                                 for pressed in [true, false] {
                                     self.control_events.push(egui::Event::PointerButton {
                                         pos,
-                                        button: egui::PointerButton::Secondary,
+                                        button,
                                         pressed,
                                         modifiers: egui::Modifiers::NONE,
                                     });
@@ -4793,6 +4879,7 @@ impl PillApp {
         );
         let state = format!("{state}{}\n", self.updates_in_words());
         let state = format!("{state}hang={}\noffer={}\n", self.hang.in_words(), self.offer.in_words());
+        let state = format!("{state}open_row={}\n", self.open_row_in_words());
         let state = format!("{state}panel={:?} | held={:?}\n", self.panel_area(), self.held_area);
         let pinned: Vec<&str> = c.apps.iter().map(|app| app.name.as_str()).collect();
         let state = format!(

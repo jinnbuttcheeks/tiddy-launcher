@@ -35,6 +35,8 @@ const RADIUS: f32 = 12.0;
 pub enum Zone {
     Games,
     Apps,
+    /// The apps that are open.
+    Open,
 }
 
 /// Where the focus is on the Home tab. Each row remembers its own position.
@@ -43,6 +45,7 @@ pub struct HomeFocus {
     pub zone: Zone,
     pub game: usize,
     pub app: usize,
+    pub open: usize,
 }
 
 impl Default for HomeFocus {
@@ -51,6 +54,7 @@ impl Default for HomeFocus {
             zone: Zone::Games,
             game: 0,
             app: 0,
+            open: 0,
         }
     }
 }

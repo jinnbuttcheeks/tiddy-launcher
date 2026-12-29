@@ -5,6 +5,7 @@
 use eframe::egui::{Align2, Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 
 use super::hit::{Hit, Target};
+use super::open_row;
 use super::panel::{self, Found, Frame, HomeFocus, Zone};
 use crate::content::Content;
 use crate::images::Images;
@@ -65,7 +66,7 @@ fn hairline(painter: &Painter, from: Pos2, to: Pos2, colour: Color32) {
 }
 
 /// A label in small capitals, the way sections and units are named.
-fn caps(painter: &Painter, pos: Pos2, anchor: Align2, text: &str, colour: Color32) -> Rect {
+pub(super) fn caps(painter: &Painter, pos: Pos2, anchor: Align2, text: &str, colour: Color32) -> Rect {
     w::text(
         painter,
         pos,
@@ -291,7 +292,7 @@ fn fading_picture(painter: &Painter, texture: &eframe::egui::TextureHandle, rect
 }
 
 /// The pane's button: filled with the accent, dark words on it.
-fn action(painter: &Painter, rect: Rect, label: &str, accent: Color32, alpha: f32) {
+pub(super) fn action(painter: &Painter, rect: Rect, label: &str, accent: Color32, alpha: f32) {
     let ink = Color32::from_rgb(8, 8, 10).gamma_multiply(alpha);
     painter.rect_filled(rect, radius::ROW, accent.gamma_multiply(alpha));
     let words = w::text(
@@ -307,7 +308,7 @@ fn action(painter: &Painter, rect: Rect, label: &str, accent: Color32, alpha: f3
 
 /// One line of the pane: what it is on the left, how it stands or which
 /// key changes it on the right, a hairline above.
-fn fact(painter: &Painter, left: f32, right: f32, y: f32, name: &str, value: &str, theme: &Theme, alpha: f32) {
+pub(super) fn fact(painter: &Painter, left: f32, right: f32, y: f32, name: &str, value: &str, theme: &Theme, alpha: f32) {
     hairline(
         painter,
         Pos2::new(left, y - 17.0),
@@ -354,6 +355,8 @@ pub struct HomeView<'a> {
     pub admin: &'a std::collections::HashSet<String>,
     /// The games' own setups and notes.
     pub profiles: &'a crate::profiles::Profiles,
+    /// The apps that are open, if they are to be shown.
+    pub open: Option<open_row::OpenView<'a>>,
 }
 
 /// A pinned app being dragged to a new place on Home.
@@ -419,9 +422,11 @@ pub fn home(
         );
         y += size::ROW;
     }
+    // The games move closer together to make room for the open apps.
+    let tall = if view.open.is_some() { size::ROW_CLOSE } else { size::ROW };
     for (index, game) in view.content.games.iter().enumerate() {
         let focused = view.focus.zone == Zone::Games && index == view.focus.game;
-        let row = Rect::from_min_max(Pos2::new(left - 10.0, y), Pos2::new(right, y + size::ROW));
+        let row = Rect::from_min_max(Pos2::new(left - 10.0, y), Pos2::new(right, y + tall));
         if focused {
             painter.rect_filled(row, radius::ROW, frame.c(theme.selected));
             painter.rect_stroke(
@@ -481,10 +486,10 @@ pub fn home(
             rect: row,
             target: Target::Game(index),
         });
-        y += size::ROW;
+        y += tall;
     }
 
-    y += 18.0;
+    y += if view.open.is_some() { 16.0 } else { 18.0 };
     caps(&painter, Pos2::new(left, y), Align2::LEFT_CENTER, "Pinned", frame.c(theme.low));
     y += 14.0;
     let columns = crate::content::HOME_APP_COLUMNS;
@@ -530,6 +535,11 @@ pub fn home(
             rect: tile,
             target: Target::App(index),
         });
+    }
+    if let Some(open) = &view.open {
+        let rows = view.content.apps.len().div_ceil(columns);
+        let at = Pos2::new(left, y + rows as f32 * cell + 14.0);
+        open_row::draw(frame, &painter, view, open, at, right, images, hits);
     }
     if let Some(drag) = view.drag {
         // A bar in the gap the pin will drop into: before the tile there, or
@@ -578,12 +588,17 @@ pub fn home(
                 app_pane(&pane_painter, frame, view, pane, app, images, hits);
             }
         }
+        Zone::Open => {
+            if let Some(open) = &view.open {
+                open_row::pane(&pane_painter, frame, view, open, pane, images, hits);
+            }
+        }
     }
 }
 
 /// The pane's ground: a step above the panel, lit from the top by the
 /// accent, with a hairline at its left.
-fn pane_ground(painter: &Painter, frame: &Frame<'_>, view: &HomeView<'_>, pane: Rect) {
+pub(super) fn pane_ground(painter: &Painter, frame: &Frame<'_>, view: &HomeView<'_>, pane: Rect) {
     let theme = view.theme;
     let corners = eframe::egui::CornerRadius {
         nw: 0,

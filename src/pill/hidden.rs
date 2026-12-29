@@ -1,5 +1,6 @@
 //! The page in Settings that lists the hidden games and apps, the one place
-//! where they are still named, and brings them back.
+//! where they are still named, and brings them back. The apps left out of
+//! Home's row of open apps are on it too.
 
 use super::panel::DesktopRow;
 use super::{DesktopAction, PillApp};
@@ -9,10 +10,18 @@ use crate::library;
 /// fill two columns.
 const PAGE: usize = 16;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Game,
+    App,
+    /// Left out of the open apps on Home, and nowhere else.
+    Open,
+}
+
 /// A hidden game or app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct HiddenItem {
-    game: bool,
+    kind: Kind,
     id: String,
     name: String,
 }
@@ -30,19 +39,25 @@ fn page_start(from: usize, count: usize) -> usize {
 }
 
 impl PillApp {
-    /// Everything that is hidden: the games, then the apps.
+    /// Everything that is hidden: the games, the apps, and then what is
+    /// left out of the open apps on Home.
     pub(super) fn hidden_items(&self) -> Vec<HiddenItem> {
         let games = self.content.hidden_games.iter().map(|game| HiddenItem {
-            game: true,
+            kind: Kind::Game,
             id: game.id.clone(),
             name: game.name.clone(),
         });
         let apps = self.content.hidden_apps.iter().map(|app| HiddenItem {
-            game: false,
+            kind: Kind::App,
             id: app.id.clone(),
             name: app.name.clone(),
         });
-        games.chain(apps).collect()
+        let open = self.settings.open_left_out.iter().map(|app| HiddenItem {
+            kind: Kind::Open,
+            id: app.program.clone(),
+            name: format!("{}, open apps on Home", app.name),
+        });
+        games.chain(apps).chain(open).collect()
     }
 
     /// The rows of the page that begins at `from`.
@@ -85,12 +100,19 @@ impl PillApp {
                 let Some(item) = items.get(index) else {
                     return;
                 };
-                if item.game {
-                    library::set_hidden(&self.data_dir, &item.id, false);
-                    self.content.hidden_games.retain(|game| game.id != item.id);
-                } else {
-                    crate::apps::set_hidden(&self.data_dir, &item.id, false);
-                    self.content.hidden_apps.retain(|app| app.id != item.id);
+                match item.kind {
+                    Kind::Game => {
+                        library::set_hidden(&self.data_dir, &item.id, false);
+                        self.content.hidden_games.retain(|game| game.id != item.id);
+                    }
+                    Kind::App => {
+                        crate::apps::set_hidden(&self.data_dir, &item.id, false);
+                        self.content.hidden_apps.retain(|app| app.id != item.id);
+                    }
+                    Kind::Open => {
+                        self.settings.open_left_out.retain(|app| app.program != item.id);
+                        self.save_settings();
+                    }
                 }
                 self.say(format!("Showing {} again", item.name), now);
                 // The list is read again, so the item is back in its place.

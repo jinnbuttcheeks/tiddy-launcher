@@ -11,6 +11,10 @@ pub enum Target {
     Game(usize),
     /// An app in the Home tab's row.
     App(usize),
+    /// An open app in Home's row of them, by position.
+    Open(usize),
+    /// The close button on one of those.
+    OpenClose(usize),
     /// A tile or row on another tab, or a search result, by position.
     Item(usize),
     /// The row of Home's pane that opens the focused game's own page.

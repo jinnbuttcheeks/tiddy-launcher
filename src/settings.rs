@@ -72,6 +72,11 @@ pub struct Settings {
     /// Once a game is over, the pill offers to open the apps again that
     /// Tiddy closed. Nothing is opened without a press.
     pub offer_reopen: bool,
+    /// The open apps on Home, below the pinned ones. Only with Tasks on.
+    #[serde(deserialize_with = "lenient_open_apps")]
+    pub open_apps: OpenApps,
+    /// The apps the owner keeps out of that row.
+    pub open_left_out: Vec<crate::tasks::prepare::Entry>,
     /// Hide the pill whenever a full-screen program is in front, borderless
     /// ones included. The hotkey and the controller still bring it up.
     pub hide_over_games: bool,
@@ -138,6 +143,41 @@ impl PeekSize {
 /// Reads the Peek size, taking anything it does not recognise as the
 /// default rather than refusing the whole settings file.
 fn lenient_peek_size<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<PeekSize, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// Whether Home shows the open apps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenApps {
+    Off,
+    #[default]
+    On,
+    /// On, with a close button on the one under the pointer.
+    WithClose,
+}
+
+impl OpenApps {
+    pub fn title(self) -> &'static str {
+        match self {
+            OpenApps::Off => "Off",
+            OpenApps::On => "On",
+            OpenApps::WithClose => "With close button",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            OpenApps::Off => OpenApps::On,
+            OpenApps::On => OpenApps::WithClose,
+            OpenApps::WithClose => OpenApps::Off,
+        }
+    }
+}
+
+/// A word this version does not know leaves the rest of the file readable.
+fn lenient_open_apps<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<OpenApps, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
@@ -232,6 +272,8 @@ impl Default for Settings {
             tasks_refresh_ms: 1000,
             hang_notice_seconds: 30,
             offer_reopen: true,
+            open_apps: OpenApps::On,
+            open_left_out: Vec::new(),
             hide_over_games: false,
             tray_icon: true,
             baseline_processes: 221,
@@ -318,6 +360,20 @@ mod tests {
         let loaded: Settings = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
         assert!(loaded.peek);
         assert_eq!(loaded.peek_pin_hotkey, "");
+    }
+
+    #[test]
+    fn an_unknown_choice_for_the_open_apps_does_not_lose_the_rest() {
+        let odd: Settings =
+            serde_json::from_str(r#"{ "name": "x", "open_apps": "sideways" }"#).unwrap();
+        assert_eq!((odd.name.as_str(), odd.open_apps), ("x", OpenApps::On));
+        let mut kept = Settings { open_apps: OpenApps::WithClose, ..Settings::default() };
+        kept.open_left_out.push(crate::tasks::prepare::Entry {
+            program: r"c:\apps\chat.exe".to_owned(),
+            name: "Chat".to_owned(),
+        });
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+        assert_eq!((back.open_apps, back.open_left_out), (kept.open_apps, kept.open_left_out));
     }
 
     #[test]

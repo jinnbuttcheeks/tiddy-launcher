@@ -190,6 +190,7 @@ For the two after that there is a link to their maker's page.
 | When a game hangs | `Ctrl+Shift+F12` | |
 | Close the app in focus on Tasks | `Del`, middle-click, its × | X |
 | End it by force, after a question | `Shift+Del` | LT |
+| Close an open app on Home, or see its menu | `Del`, `Shift+F10` | X, ≡ |
 | Sort, look again, hold the list still on Tasks | `F3`, `F5`, `F4` | Left stick click, Y, right stick click |
 | Play or pause the music | `Ctrl+Space`, click the button | Right stick down |
 | Song before, next song | `Ctrl+Left`, `Ctrl+Right`, click the buttons | Right stick left, right |
@@ -335,6 +336,25 @@ title or process number, and click a column to sort by it.
   asks the app to close and starts it once it is gone.
 - **Right-click** also has minimize, restore, the file's folder, its
   properties, copying its number or path, and pinning it to Home.
+
+### Open apps on Home
+
+Below the pinned apps, **Home** shows the icons of the apps that are open:
+games first, then the apps you open from Tiddy most often.
+
+- **Click** switches to an app, and **middle-click** or `Del` asks it to
+  close. A game, or an app with several windows, asks you first. Nothing is
+  ended by force from a click.
+- **Right-click** has the rest: minimize, restart, end task, properties, and
+  the app's row on the Tasks tab.
+- Rest the pointer on an icon to see its windows, its memory and how long it
+  has been running.
+- **Leave off Home** in the right-click menu keeps an app out of the row.
+  **Settings**, **Hidden items** brings it back.
+
+**Settings**, **Open apps on Home** turns the row off, or adds a small close
+button to the icon under the pointer. The row is part of Tasks and goes with
+it.
 
 ### Prepare for a game
 
@@ -616,7 +636,8 @@ idle as a running program gets.
   game, only when the panel has been opened. Updates are looked for only as
   the panel opens, once a day, and not while a game is in front.
 - **No task list in the background.** Processes are read only while the
-  Tasks tab is on screen; its thread ends when you leave it.
+  Tasks tab or Home's open apps are on screen; the thread ends when you leave.
+  On Home it looks for new windows once a second and leaves the rest alone.
 - **Nothing from what is off.** Peek has no thread, window or browser until
   you turn it on.
 
