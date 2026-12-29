@@ -79,6 +79,11 @@ pub fn sized_window_rect(display: Rect, wanted: Vec2) -> Rect {
     )
 }
 
+/// Whether `point` is in `area` (left, top, right, bottom), in pixels.
+pub fn holds(area: (i32, i32, i32, i32), point: (i32, i32)) -> bool {
+    (area.0..area.2).contains(&point.0) && (area.1..area.3).contains(&point.1)
+}
+
 /// The panel's size on the Peek tab for choice `choice` (0 to 2) on a
 /// display of `display` points: the chosen size, made smaller where the
 /// display cannot hold it with the look's room around it. It is never made
@@ -526,5 +531,12 @@ mod tests {
         assert_eq!(half.top(), window.top());
         // Out-of-range progress is clamped.
         assert_eq!(panel_rect(window, FLAT, 3.0), card_rect(window, FLAT));
+    }
+
+    #[test]
+    fn an_area_holds_the_points_inside_it() {
+        let area = (-100, 0, 100, 50);
+        assert!(holds(area, (-100, 0)) && holds(area, (99, 49)));
+        assert!(!holds(area, (100, 10)) && !holds(area, (0, 50)) && !holds(area, (-101, 10)));
     }
 }

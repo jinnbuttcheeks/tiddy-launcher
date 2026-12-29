@@ -594,3 +594,11 @@ unsafe extern "system" fn black_surface_proc(
         }
     }
 }
+
+/// Where the pointer is on the desktop, in pixels.
+pub fn cursor() -> Option<(i32, i32)> {
+    let mut point = windows::Win32::Foundation::POINT::default();
+    // SAFETY: a local the call writes to.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.ok()?;
+    Some((point.x, point.y))
+}

@@ -55,6 +55,9 @@ use state::{Phase, Shell};
 /// How long the pointer may be off a panel it opened by resting, before
 /// the panel closes again, in seconds.
 const LEAVE: f64 = 0.05;
+/// How soon to look at the pointer again while it is over the panel without
+/// the window being told where it is.
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
 /// How long after the panel closes its pictures are let go, in seconds.
 const FORGET_AFTER: f64 = 30.0;
 /// Wheel travel (in points) that moves the focus by one step.
@@ -512,6 +515,13 @@ pub struct PillApp {
     opened_by_hover: bool,
     /// When the pointer left a panel it had opened by resting.
     left_since: Option<f64>,
+    /// Where the panel was on the desktop before a tab changed its size, in
+    /// pixels. The pointer there still counts as on the panel, until it has
+    /// come onto the panel as it is now.
+    held_area: Option<(i32, i32, i32, i32)>,
+    /// Test hook: where the pointer is on the desktop, for a test copy. It
+    /// never looks at the real one.
+    control_cursor: Option<(i32, i32)>,
     /// True when a controller, not the keyboard or mouse, was used last.
     pad_last: bool,
     /// Wheel movement not yet turned into a step.
@@ -730,6 +740,8 @@ impl PillApp {
             dwell_armed: true,
             opened_by_hover: false,
             left_since: None,
+            held_area: None,
+            control_cursor: None,
             wheel: 0.0,
             pad_last: false,
             wheel_until: 0.0,
@@ -1039,6 +1051,14 @@ impl PillApp {
             }
             return;
         }
+        // A tab of another size: the edge may move away from under the
+        // pointer that chose the tab, which must not close the panel.
+        if open
+            && let Some((true, monitor, _, _)) = self.placed
+            && monitor == self.monitor
+        {
+            self.held_area = self.held_area.or_else(|| self.panel_area());
+        }
         self.placed = Some((open, self.monitor, form, key));
         match (&self.win, wanted) {
             // On a display the pointer chose, the window is placed in that
@@ -1054,6 +1074,30 @@ impl PillApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(rect.min));
             }
         }
+    }
+
+    /// Where the panel is drawn on the desktop, in pixels: left, top, right
+    /// and bottom.
+    fn panel_area(&self) -> Option<(i32, i32, i32, i32)> {
+        let (x, y, _, _) = self.win.as_ref()?.screen_rect()?;
+        let (left, top, right, bottom) = self.shape;
+        Some((x + left, y + top, x + right, y + bottom))
+    }
+
+    /// Whether the pointer is over the open panel although the window has
+    /// not been told so. Windows says the pointer has left when the window
+    /// under it changes its size or gets a hole, and then says nothing more
+    /// until the pointer moves.
+    fn pointer_still_on_panel(&mut self) -> bool {
+        let cursor = if self.launch.control.is_some() { self.control_cursor } else { crate::win::cursor() };
+        let Some(cursor) = cursor else {
+            return false;
+        };
+        let on_panel = self.panel_area().is_some_and(|area| geometry::holds(area, cursor));
+        if on_panel && self.settle == 0 {
+            self.held_area = None;
+        }
+        on_panel || self.held_area.is_some_and(|area| geometry::holds(area, cursor))
     }
 
     /// The open panel's size in points: larger on the Peek and Music tabs, as
@@ -1305,6 +1349,7 @@ impl PillApp {
         self.pin_drag = None;
         self.opened_by_hover = false;
         self.left_since = None;
+        self.held_area = None;
         self.hover_since = None;
         self.dwell_armed = false;
         if let Some(win) = &self.win {
@@ -2991,6 +3036,12 @@ impl PillApp {
             return;
         }
         self.hovering = false;
+        let still_on = self.pointer_still_on_panel();
+        if still_on && !pointer_on {
+            // Nothing will say when it leaves, so look again shortly.
+            ctx.request_repaint_after(LOOK_AGAIN);
+        }
+        let pointer_on = pointer_on || still_on;
 
         // Once the pointer has been on the panel, however it was opened, the
         // panel closes when the pointer goes away. Using the keyboard or
@@ -4487,6 +4538,13 @@ impl PillApp {
                         self.pointer_ignored = rest == "off";
                         self.pointer_leaves = self.pointer_ignored;
                     }
+                    // `cursor x y` says where on the desktop the pointer is,
+                    // without telling the window, as after a change of size.
+                    "cursor" => {
+                        self.control_cursor = rest
+                            .split_once(' ')
+                            .and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
+                    }
                     // Tiddy Peek: `reference on|off` (in memory only, like
                     // `look`), `reference add <address> [name]` (to every
                     // game's list), `reference select <n>` (a click on the
@@ -4675,6 +4733,7 @@ impl PillApp {
             self.optimize.last_result,
         );
         let state = format!("{state}{}\n", self.updates_in_words());
+        let state = format!("{state}panel={:?} | held={:?}\n", self.panel_area(), self.held_area);
         let pinned: Vec<&str> = c.apps.iter().map(|app| app.name.as_str()).collect();
         let state = format!(
             "{state}song={}\nmoving_pin={} | dragging={}\nhome_apps={}\nadmin_waiting={} | admin_marked={}\n",
