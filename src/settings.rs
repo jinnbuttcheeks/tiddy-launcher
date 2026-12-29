@@ -51,6 +51,10 @@ pub struct Settings {
     /// List the Library with the games played last first, then the rest by
     /// name. Off lists every game by name.
     pub library_recent_first: bool,
+    /// Write every event of [`crate::diagnostics`] to its file as it happens,
+    /// for finding a bug that shows itself rarely. Off, they are written only
+    /// when something went wrong.
+    pub diagnostic_log: bool,
     /// Draw the Library's covers smaller, eight across in place of six.
     pub small_covers: bool,
     /// Ask GitHub about once a day whether there is a newer Tiddy. Nothing
@@ -264,6 +268,7 @@ impl Default for Settings {
             readings: crate::afterburner::Shown::default(),
             show_music: true,
             library_recent_first: false,
+            diagnostic_log: false,
             small_covers: false,
             check_updates: true,
             tasks: true,

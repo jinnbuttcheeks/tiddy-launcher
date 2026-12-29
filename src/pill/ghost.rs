@@ -30,12 +30,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::geometry::{PILL, SLIVER};
-use crate::monitors::{self, Monitor};
+use crate::monitors::{self, Display, Monitor, Name};
 use crate::win::Win;
 
-/// The display the pill is on, shared with the pill. `None` until the pill
-/// has been moved, which means the primary display.
-pub type Current = Arc<Mutex<Option<Monitor>>>;
+/// The display the pill is on, by name, shared with the pill. `None` until
+/// the pill has been moved, which means the primary display.
+pub type Current = Arc<Mutex<Option<Name>>>;
 
 /// The bar's grey, as Windows writes colours (blue, green, red).
 const GREY: COLORREF = COLORREF(0x00BE_BEBE);
@@ -214,7 +214,7 @@ fn register(class: PCWSTR, procedure: windows::Win32::UI::WindowsAndMessaging::W
 
 /// Starts the thread that shows the bars and hears the pointer reach their
 /// strips. A display to move the pill to is sent on `moves`.
-pub fn start(win: Win, current: Current, moves: Sender<Monitor>) {
+pub fn start(win: Win, current: Current, moves: Sender<Name>) {
     crate::quiet::spawn("tiddy-ghost", move || {
         crate::quiet::background_thread();
         if !register(w!("TiddySliver"), Some(procedure), true)
@@ -244,25 +244,26 @@ pub fn start(win: Win, current: Current, moves: Sender<Monitor>) {
         };
         let doorbell = crate::quiet::Doorbell::new();
         let mut bars: Vec<Bar> = Vec::new();
+        let mut displays: Vec<Display> = Vec::new();
         let mut look_at_displays = true;
         loop {
             crate::quiet::count(crate::quiet::Source::GhostTick);
             if std::mem::take(&mut look_at_displays) {
-                let now = monitors::all();
-                if now.len() != bars.len() || now.iter().zip(&bars).any(|(a, b)| *a != b.monitor) {
+                let now = monitors::displays();
+                if now != displays {
                     for bar in bars.drain(..) {
                         destroy(bar);
                     }
-                    bars = now.into_iter().filter_map(make_bar).collect();
+                    bars = now.iter().filter_map(|display| make_bar(display.monitor)).collect();
+                    displays = now;
                 }
             }
 
             let all: Vec<Monitor> = bars.iter().map(|bar| bar.monitor).collect();
-            let on = current
-                .lock()
-                .ok()
-                .and_then(|current| *current)
-                .or_else(|| monitors::primary(&all));
+            // By its name, since the display may have changed its size since
+            // the pill went there.
+            let home = current.lock().ok().and_then(|current| *current);
+            let on = monitors::intended(&displays, home).map(|display| display.monitor);
             // Nothing shows while a program has the display to itself.
             let hidden = win.is_hidden();
             let panel_open = win.panel_open();
@@ -278,8 +279,9 @@ pub fn start(win: Win, current: Current, moves: Sender<Monitor>) {
                 && !hidden
                 && !panel_open
                 && let Some(to) = wanted(&all, on, pointer)
+                && let Some(to) = displays.iter().find(|display| display.monitor == to)
             {
-                let _ = moves.send(to);
+                let _ = moves.send(to.name);
                 win.request_repaint();
             }
 

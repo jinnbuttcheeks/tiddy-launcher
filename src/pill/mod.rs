@@ -38,7 +38,7 @@ use crate::clock::Now;
 use crate::content::{self, Content, FILES_ID};
 use crate::images::Images;
 use crate::model::{App, Game};
-use crate::monitors::Monitor;
+use crate::monitors::{self, Monitor, Name};
 use crate::pad::{self, Nav};
 use crate::settings::Settings;
 use crate::trimmer::helper::Request;
@@ -216,6 +216,10 @@ enum DesktopAction {
     GoBack,
     /// Settings: opens the window for other makers' programs.
     Extras,
+    /// Settings: every event written down as it happens.
+    DiagnosticLog,
+    /// Settings: opens the folder the events are in.
+    ShowDiagnostics,
 }
 
 /// The choices for how long the pointer rests on the pill before the
@@ -411,7 +415,7 @@ pub struct PillApp {
     /// The same, shared with the thread that shows the other displays' bars.
     monitor_shared: ghost::Current,
     /// Displays the pointer has asked the pill to come to.
-    monitor_moves: Receiver<Monitor>,
+    monitor_moves: Receiver<Name>,
     /// True once the open panel has held the keyboard, so that losing it
     /// afterwards closes the panel.
     had_focus: bool,
@@ -625,6 +629,7 @@ impl PillApp {
         cc.egui_ctx.set_fonts(fonts::definitions());
         let data_dir = store::data_dir();
         let settings: Settings = store::load(&data_dir, "settings.json");
+        crate::diagnostics::start(&data_dir, settings.diagnostic_log);
         crate::afterburner::set_shown(settings.readings);
         crate::afterburner::set_enabled(settings.show_readings);
         // A Brave window left behind by an older Tiddy is closed.
@@ -664,9 +669,12 @@ impl PillApp {
             fullscreen::watch(win.clone(), hang.teller(), offer.teller());
         }
         let monitor_shared = ghost::Current::default();
-        let monitor = (launch.control.is_some() && launch.control_second)
-            .then(crate::monitors::second)
-            .flatten();
+        let home = (launch.control.is_some() && launch.control_second)
+            .then(monitors::second_display)
+            .flatten()
+            .map(|display| display.name);
+        crate::placement::start(&cc.egui_ctx, home);
+        let monitor = crate::placement::display().map(|display| display.monitor);
         let (move_tx, monitor_moves) = channel();
         if let Some(win) = &win
             && (launch.control.is_none() || launch.control_ghosts)
@@ -1055,6 +1063,10 @@ impl PillApp {
     /// The window's size depends on the look, since a floating capsule needs
     /// room round it, so a change of look while running places it again.
     fn place_window(&mut self, ctx: &egui::Context) {
+        // The display may have changed since the last frame.
+        if let Some(display) = crate::placement::display() {
+            self.monitor = Some(display.monitor);
+        }
         let open = self.shell.window_open();
         let form = self.settings.look.theme().form;
         let notice = !open && (self.notice_is_up() || self.hang.grown > 0.0);
@@ -1066,13 +1078,9 @@ impl PillApp {
         } else {
             geometry::window_size(false, form)
         };
-        let wanted = self.monitor.map(|monitor| monitor.top_centre((size.x, size.y)));
         let key = [panel.x.round() as i32, panel.y.round() as i32];
         self.window_points = match self.monitor {
-            Some(monitor) => size.min(Vec2::new(
-                monitor.width() as f32 / monitor.scale,
-                monitor.height() as f32 / monitor.scale,
-            )),
+            Some(monitor) => size.min(crate::placement::points(monitor)),
             None => geometry::sized_window_rect(display_rect(self.launch.display), size).size(),
         };
         if self.placed == Some((open, self.monitor, form, key)) {
@@ -1080,10 +1088,8 @@ impl PillApp {
             // the window on its own; put it right for a few frames after.
             if self.settle > 0 {
                 self.settle -= 1;
-                if let (Some(win), Some(wanted)) = (&self.win, wanted)
-                    && win.screen_rect() != Some(wanted)
-                {
-                    win.place(wanted);
+                if let Some(win) = &self.win {
+                    win.check_place();
                 }
                 ctx.request_repaint();
             }
@@ -1098,15 +1104,14 @@ impl PillApp {
             self.held_area = self.held_area.or_else(|| self.panel_area());
         }
         self.placed = Some((open, self.monitor, form, key));
-        match (&self.win, wanted) {
-            // On a display the pointer chose, the window is placed in that
-            // display's own pixels.
-            (Some(win), Some(wanted)) => {
-                win.place(wanted);
+        match &self.win {
+            // Placed in the display's own pixels.
+            Some(win) => {
+                win.hang((size.x, size.y));
                 self.settle = 6;
                 ctx.request_repaint();
             }
-            _ => {
+            None => {
                 let rect = geometry::sized_window_rect(display_rect(self.launch.display), size);
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(rect.size()));
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(rect.min));
@@ -1151,10 +1156,7 @@ impl PillApp {
             return geometry::PANEL;
         }
         let display = match self.monitor {
-            Some(monitor) => Vec2::new(
-                monitor.width() as f32 / monitor.scale,
-                monitor.height() as f32 / monitor.scale,
-            ),
+            Some(monitor) => crate::placement::points(monitor),
             None => Vec2::new(self.launch.display[0], self.launch.display[1]),
         };
         geometry::peek_panel(self.settings.peek_size.index(), display, form)
@@ -1171,12 +1173,9 @@ impl PillApp {
     fn place_blur(&mut self, ctx: &egui::Context, window: Rect, capsule: Rect, radius: f32, amount: f32) {
         let glass = self.settings.look.theme().glass.is_some();
         let scale = ctx.pixels_per_point();
-        let origin = ctx.input(|i| i.viewport().inner_rect).map(|inner| {
-            (
-                (inner.left() * scale).round() as i32,
-                (inner.top() * scale).round() as i32,
-            )
-        });
+        // From Windows itself: the toolkit's own note of it comes late after
+        // a change of displays.
+        let origin = self.win.as_ref().and_then(Win::screen_rect).map(|(x, y, _, _)| (x, y));
         let (left, top, right, bottom) = geometry::to_pixels(capsule, window, scale);
         let wanted = glass
             && amount > 0.0
@@ -1220,10 +1219,12 @@ impl PillApp {
         let Some(to) = self.monitor_moves.try_iter().last() else {
             return;
         };
-        if self.shell.phase() != Phase::Closed || self.monitor == Some(to) {
+        if self.shell.phase() != Phase::Closed
+            || crate::placement::display().is_some_and(|display| display.name == to)
+        {
             return;
         }
-        self.monitor = Some(to);
+        crate::placement::move_to(to);
         if let Ok(mut shared) = self.monitor_shared.lock() {
             *shared = Some(to);
         }
@@ -2278,6 +2279,8 @@ impl PillApp {
                 },
             ));
         }
+        rows.push((DesktopAction::DiagnosticLog, switch("Diagnostic log", self.settings.diagnostic_log)));
+        rows.push((DesktopAction::ShowDiagnostics, choice("   Diagnostic file", "Show")));
         rows
     }
 
@@ -2590,6 +2593,18 @@ impl PillApp {
             DesktopAction::Tasks | DesktopAction::TasksKey(_) | DesktopAction::TasksRefresh | DesktopAction::HangNotice | DesktopAction::OfferReopen | DesktopAction::OpenApps => {
                 self.change_tasks(action, now);
             }
+            DesktopAction::DiagnosticLog => {
+                self.settings.diagnostic_log = !self.settings.diagnostic_log;
+                self.save_settings();
+                crate::diagnostics::set_logging(self.settings.diagnostic_log);
+            }
+            DesktopAction::ShowDiagnostics => match crate::diagnostics::save() {
+                Some(folder) => match launch::open_as_user_anyway(folder.as_os_str()) {
+                    Ok(()) => self.close(false),
+                    Err(error) => self.complain(error, now),
+                },
+                None => self.say("The diagnostic file could not be written", now),
+            },
             DesktopAction::Extras => match open_extras() {
                 Ok(()) => self.close(false),
                 Err(error) => self.complain(error, now),
@@ -4690,6 +4705,26 @@ impl PillApp {
                             .split_once(' ')
                             .and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
                     }
+                    // `displays <left>,<top>,<right>,<bottom>,<scale>` has
+                    // the pill's display pass for another, `displays real`
+                    // ends that. It is noticed at the next message about it.
+                    "displays" => {
+                        let numbers: Vec<f32> =
+                            rest.split(',').filter_map(|number| number.parse().ok()).collect();
+                        let monitor = match numbers[..] {
+                            [left, top, right, bottom, scale] => Some(Monitor {
+                                left: left as i32,
+                                top: top as i32,
+                                right: right as i32,
+                                bottom: bottom as i32,
+                                scale,
+                            }),
+                            _ => None,
+                        };
+                        if let Some(display) = crate::placement::display() {
+                            monitors::pretend(display.name, monitor);
+                        }
+                    }
                     // Tiddy Peek: `reference on|off` (in memory only, like
                     // `look`), `reference add <address> [name]` (to every
                     // game's list), `reference select <n>` (a click on the
@@ -4881,6 +4916,7 @@ impl PillApp {
         let state = format!("{state}hang={}\noffer={}\n", self.hang.in_words(), self.offer.in_words());
         let state = format!("{state}open_row={}\n", self.open_row_in_words());
         let state = format!("{state}panel={:?} | held={:?}\n", self.panel_area(), self.held_area);
+        let state = format!("{state}display={:?}\n", crate::placement::display());
         let pinned: Vec<&str> = c.apps.iter().map(|app| app.name.as_str()).collect();
         let state = format!(
             "{state}song={}\nmoving_pin={} | dragging={}\nhome_apps={}\nadmin_waiting={} | admin_marked={}\n",
@@ -5016,6 +5052,10 @@ impl eframe::App for PillApp {
         fullscreen::on_exit();
         crate::tray::remove();
         taskbar::restore_on_exit();
+        crate::diagnostics::note(crate::diagnostics::Kind::Life, || "Tiddy ended".to_owned());
+        if self.settings.diagnostic_log {
+            crate::diagnostics::save();
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

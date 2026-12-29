@@ -168,25 +168,15 @@ impl Win {
         }
     }
 
-    /// Moves and sizes the window, in pixels on the desktop, as
-    /// `(x, y, width, height)`, without taking the keyboard.
-    pub fn place(&self, rect: (i32, i32, i32, i32)) {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-        };
-        let (x, y, width, height) = rect;
-        // SAFETY: the handle is Tiddy's own window.
-        unsafe {
-            let _ = SetWindowPos(
-                self.handle(),
-                None,
-                x,
-                y,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
-        }
+    /// Gives the window `size` points at the top centre of its display, and
+    /// keeps it there. See [`crate::placement`].
+    pub fn hang(&self, size: (f32, f32)) {
+        crate::placement::hang(self.handle(), size);
+    }
+
+    /// Puts the window right if it is not where it was last hung.
+    pub fn check_place(&self) {
+        crate::placement::check(self.handle());
     }
 
     /// Where the window is on the desktop, in pixels, as
@@ -566,9 +556,12 @@ unsafe extern "system" fn black_surface_proc(
     const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
     /// Undocumented: asks the window to draw its themed frame.
     const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
+    if crate::placement::before(hwnd, message, wparam) {
+        return LRESULT(0);
+    }
     // SAFETY: Windows calls this only for Tiddy's own, live window, and
     // passes every other message on unchanged.
-    unsafe {
+    let answer = unsafe {
         match message {
             // Answering zero, with the proposed rectangle left as it is,
             // makes the whole window the drawing surface. A maximized
@@ -592,7 +585,9 @@ unsafe extern "system" fn black_surface_proc(
             }
             _ => DefSubclassProc(hwnd, message, wparam, lparam),
         }
-    }
+    };
+    crate::placement::after(hwnd, message, wparam, lparam);
+    answer
 }
 
 /// Where the pointer is on the desktop, in pixels.
