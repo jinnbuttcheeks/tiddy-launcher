@@ -83,11 +83,14 @@ pub fn carry_out(data_dir: &Path, requests: &[Request]) -> Done {
     }
 
     if !for_helper.is_empty() {
-        match helper::ask(&for_helper) {
-            Ok(replies) => replies.into_iter().for_each(|reply| done.take(reply)),
-            Err(error) => done.failures.push(error),
-        }
+        let (replies, error) = helper::ask(&for_helper);
+        replies.into_iter().for_each(|reply| done.take(reply));
+        done.failures.extend(error);
     }
+    // What was done with admin rights is recorded where only administrators
+    // can write. The copies in the owner's folders take it in as well, for
+    // when that one is lost and for a version that does not know of it.
+    let _ = Journal::in_data_folders(data_dir).copy_protected();
     done
 }
 

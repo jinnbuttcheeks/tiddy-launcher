@@ -50,6 +50,39 @@ pub(crate) fn run_tool(tool: &str, arguments: &[&str]) -> Result<Output, String>
         .map_err(|error| format!("{tool} could not be run: {error}"))
 }
 
+/// Runs a PowerShell script that uses nothing any program of the owner's
+/// could have put in its way. The environment is one of them: it can name a
+/// library for PowerShell to load, and folders of commands that come before
+/// Windows' own, so none of it is handed on.
+fn run_powershell(script: &str) -> Result<Output, String> {
+    let system = system_dir();
+    let windows = system.parent().unwrap_or(&system).to_path_buf();
+    let mut command = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env_clear()
+        .env("SystemRoot", &windows)
+        .env("windir", &windows)
+        .env("TEMP", windows.join("Temp"))
+        .env("TMP", windows.join("Temp"))
+        .env("PATH", &system)
+        .current_dir(&system)
+        .creation_flags(CREATE_NO_WINDOW);
+    if let Some(files) =
+        crate::apps::known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles)
+    {
+        command.env("ProgramFiles", files);
+    }
+    command
+        .output()
+        .map_err(|error| format!("PowerShell could not be run: {error}"))
+}
+
+/// Loads the commands that come with Windows from Windows' own folder. By
+/// name alone, PowerShell looks in the owner's documents first.
+const OWN_COMMANDS: &str = "Import-Module -ErrorAction Stop \
+    \"$PSHOME\\Modules\\Microsoft.PowerShell.Management\\Microsoft.PowerShell.Management.psd1\"; ";
+
 /// What a tool printed, as one trimmed line, for an error message.
 fn said(output: &Output) -> String {
     let text = if output.stderr.is_empty() {
@@ -516,12 +549,10 @@ impl System for Windows {
         // Windows makes at most one restore point a day by default. When
         // one already exists from today it says so as a warning and makes
         // no new one, which is good enough: there is a point to go back to.
-        let script = "Checkpoint-Computer -Description 'Tiddy trimmer' \
+        let script = "Microsoft.PowerShell.Management\\Checkpoint-Computer \
+                      -Description 'Tiddy trimmer' \
                       -RestorePointType MODIFY_SETTINGS -ErrorAction Stop 3>&1";
-        let output = run_tool(
-            r"WindowsPowerShell\v1.0\powershell.exe",
-            &["-NoProfile", "-NonInteractive", "-Command", script],
-        )?;
+        let output = run_powershell(&format!("{OWN_COMMANDS}{script}"))?;
         let said = said(&output);
         if !output.status.success() {
             return Err(if said.is_empty() {
@@ -553,6 +584,23 @@ mod tests {
         assert!(task_enabled_from_xml(enabled));
         assert!(!task_enabled_from_xml(disabled));
         assert!(task_enabled_from_xml(silent));
+    }
+
+    #[test]
+    fn powershell_gets_windows_own_commands_and_none_of_the_environment() {
+        // Only looks the command up; it is not run.
+        let script = "$found = $ExecutionContext.InvokeCommand.GetCommand(\
+                      'Microsoft.PowerShell.Management\\Checkpoint-Computer', 'All'); \
+                      \"[$($found.Name)] [$($found.Module.Path)] [$env:USERPROFILE]\"";
+        let output = run_powershell(&format!("{OWN_COMMANDS}{script}")).unwrap();
+        let said = said(&output).to_lowercase();
+        assert!(said.contains("[checkpoint-computer]"), "{said}");
+        let own = system_dir().to_string_lossy().to_lowercase();
+        assert!(
+            said.contains(&format!("[{own}\\windowspowershell")),
+            "{said}"
+        );
+        assert!(said.ends_with("[]"), "{said}");
     }
 
     #[test]
