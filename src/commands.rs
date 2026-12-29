@@ -94,6 +94,7 @@ const ENTRIES: &[Entry] = &[
     (&["desktop"], "Desktop", Command::Folder(Folder::Desktop)),
     (&["settings"], "Tiddy's settings", Command::Go(Screen::Settings)),
     (&["optimize", "boost"], "Optimize this PC", Command::Go(Screen::Optimize)),
+    (&["tasks", "task manager", "processes"], "What is running, and what it uses", Command::Go(Screen::Tasks)),
     (&["close"], "Close an app", Command::Type("close ")),
     (&["sleep"], "Sleep", Command::Power(PowerAction::Sleep)),
     (&["restart", "reboot"], "Restart the PC", Command::Power(PowerAction::Restart)),

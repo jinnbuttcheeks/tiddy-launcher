@@ -12,6 +12,9 @@ pub enum Screen {
     Apps,
     /// The sound output in use, and every volume.
     Sound,
+    /// The programs that run, what they use, and closing them. On the rail
+    /// unless the owner turned it off.
+    Tasks,
     /// Tiddy Peek's web references. On the rail only while Peek is on.
     Peek,
     /// Spotifast's own window. On the rail only while it is on this PC.
@@ -25,11 +28,12 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub const ALL: [Screen; 9] = [
+    pub const ALL: [Screen; 10] = [
         Screen::Home,
         Screen::Library,
         Screen::Apps,
         Screen::Sound,
+        Screen::Tasks,
         Screen::Music,
         Screen::Peek,
         Screen::Desktop,
@@ -44,6 +48,7 @@ impl Screen {
             Screen::Library => "Library",
             Screen::Apps => "Apps",
             Screen::Sound => "Sound",
+            Screen::Tasks => "Tasks",
             Screen::Peek => "Peek",
             Screen::Music => "Music",
             Screen::Desktop => "Desktop",
@@ -59,7 +64,7 @@ impl Screen {
     /// Whether the screen is always there. Whether the others are is for
     /// `Browse` to know.
     fn is_fixed(self) -> bool {
-        !matches!(self, Screen::Peek | Screen::Music)
+        !matches!(self, Screen::Tasks | Screen::Peek | Screen::Music)
     }
 
     /// The screen to the right, wrapping round to Home. Those that are not
@@ -286,6 +291,8 @@ pub struct Browse {
     pub peek: bool,
     /// The same for Spotifast's screen, true while Spotifast is on this PC.
     pub music: bool,
+    /// Whether the owner has Tasks on.
+    pub tasks: bool,
 }
 
 impl Default for Browse {
@@ -297,6 +304,7 @@ impl Default for Browse {
             power: None,
             peek: false,
             music: false,
+            tasks: false,
         }
     }
 }
@@ -352,6 +360,7 @@ impl Browse {
         match screen {
             Screen::Peek => self.peek,
             Screen::Music => self.music,
+            Screen::Tasks => self.tasks,
             _ => true,
         }
     }
@@ -419,6 +428,11 @@ mod tests {
         assert_eq!(browse.bumper(false), Bumper::Go(Screen::Sound));
         browse.go(Screen::Desktop);
         assert_eq!(browse.bumper(false), Bumper::Go(Screen::Peek));
+        // Tasks comes right after Sound.
+        browse.tasks = true;
+        browse.go(Screen::Sound);
+        assert_eq!(browse.bumper(true), Bumper::Go(Screen::Tasks));
+        browse.tasks = false;
         // Spotifast's screen comes before it.
         browse.music = true;
         browse.go(Screen::Sound);

@@ -63,6 +63,12 @@ pub fn check(game: &Game) -> Result<(), String> {
     }
 }
 
+/// Opens Windows' own Task Manager.
+pub fn open_task_manager() -> Result<(), String> {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    open(Path::new(&root).join(r"System32\Taskmgr.exe").as_os_str())
+}
+
 /// Opens a URL, a shortcut or a document the way double-clicking it would,
 /// with the rights Tiddy itself has.
 pub fn open(target: &std::ffi::OsStr) -> Result<(), String> {

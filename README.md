@@ -61,6 +61,7 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 ### Tune
 - **Music**: the song that is playing, with its cover and buttons, in the top bar of the panel
 - **Sound**: choose the headset or speakers, and set the volume of the PC, each app and the microphone
+- **Tasks**: see what is running and what it uses, close or restart it, and get out of a game that hangs
 - **Optimize**: switch off background services and sign-in tasks you do not use, each one undoable
 - **Desktop**: arrange icons into groups, keep them tidy, hide the taskbar
 - **Power**: a menu beside the Power button for sleep, restart, shut down, sign out and closing Tiddy
@@ -149,6 +150,11 @@ Tiddy uses these when they are there and works the same without them.
 | Change a volume on Sound | Left and right arrow keys, drag the slider | D-pad |
 | Mute on Sound | `M`, click the speaker | A |
 | Move between volumes and outputs on Sound | `F5` | Y |
+| Open Tasks | `Ctrl+Shift+F10` | |
+| When a game hangs | `Ctrl+Shift+F12` | |
+| Close the app in focus on Tasks | `Del`, middle-click, its × | X |
+| End it by force, after a question | `Shift+Del` | LT |
+| Sort, look again, hold the list still on Tasks | `F3`, `F5`, `F4` | Left stick click, Y, right stick click |
 | Play or pause the music | `Ctrl+Space`, click the button | Right stick down |
 | Song before, next song | `Ctrl+Left`, `Ctrl+Right`, click the buttons | Right stick left, right |
 | Next cover for a game | `F4` | Right stick click |
@@ -173,6 +179,7 @@ Type these into the search on Home. Type `?` to see a few of them.
 | `tidy`, `put back` | Arranges the desktop icons, or puts them back |
 | `bar` | Shows or hides the taskbar |
 | `dl`, `docs`, `pics`, `vids` | Opens that folder |
+| `tasks` | Opens the Tasks tab |
 | `close` and an app's name | Asks that app to close, as its own close button does |
 | `sleep`, `restart`, `shutdown`, `sign out` | What they say |
 | `play` and a song, `like`, `shuffle`, `repeat` | With [Spotifast](#spotifast) on this PC |
@@ -273,6 +280,50 @@ speaker end once; the page says which and opens the right settings.
   used again when it is back.
 - An app that is muted or at 0% in Windows has no sound to send.
 - The sound stays on this PC and is never recorded.
+
+## Tasks
+
+The **Tasks** tab lists the apps that have a window open, each with
+everything it started folded into one row. Type to search by name, window
+title or process number, and click a column to sort by it.
+
+- **Background** holds the programs without a window. What belongs to
+  Windows is folded away in a part of its own.
+- **Overview** shows what the whole PC uses, and what uses the most.
+- **Close** asks the app, as its own close button does, so it can ask about
+  unsaved work. If it stays open or does not respond, Tiddy says so and
+  leaves the rest to you.
+- **End task** and **End process tree** close by force. They first show every
+  process they would end, with its number, and start on Cancel.
+- **Restart** is offered for games and apps that Tiddy itself can start. It
+  asks the app to close and starts it once it is gone.
+- **Right-click** also has minimize, restore, the file's folder, its
+  properties, copying its number or path, and pinning it to Home.
+
+### When a game hangs
+
+`Ctrl+Shift+F12` opens a page about the app that was in front: whether it
+responds, what it uses, and large buttons to go back, close it, end it,
+restart it or open Windows' own Task Manager. If Tiddy itself does not
+answer within two seconds, Windows' Task Manager opens by itself. The page
+is an ordinary window on top: it cannot appear over a game in exclusive full
+screen without the game leaving the screen, nor over Windows' secure
+screens.
+
+### What it leaves alone
+
+Tiddy never ends Windows' critical processes and services, protected
+processes, security software, anti-cheat programs, the desktop's own shell
+or itself, and never closes anything by itself. Windows is asked what a
+process is; a name can only add protection, never take it away. Before
+anything is ended, Tiddy checks that it is still the same process.
+
+A dash means that Windows does not give the figure. Traffic per program is
+not listed, because reading it takes a system-wide trace. **I/O** counts all
+that a program reads and writes, not only the disk.
+
+Settings turns the tab off, changes its two shortcuts and sets how often it
+looks. Nothing is read while the tab is not on screen.
 
 ## Music
 
@@ -470,6 +521,8 @@ idle as a running program gets.
   when a full-screen program is in front.
 - **Nothing on disk or network at rest.** Covers are looked up once per
   game, only when the panel has been opened.
+- **No task list in the background.** Processes are read only while the
+  Tasks tab is on screen; its thread ends when you leave it.
 - **Nothing from what is off.** Peek has no thread, window or browser until
   you turn it on.
 
@@ -529,6 +582,7 @@ src/
   peek/        the browser, the pinned page and the saved references
   profiles/    what changes while a game runs, and putting it back
   commands.rs  the quick commands
+  tasks/       reading the running programs, closing and ending them
   router/      what others hear: the virtual microphone and the mixing
   sound.rs, mixer.rs, music.rs  volumes, outputs and the song that is playing
   trimmer/     the Optimize catalog, its helper and its undo journal

@@ -13,9 +13,9 @@ use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, IsIconic, IsWindow,
-    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SetForegroundWindow,
-    ShowWindow,
+    GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindow, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SetForegroundWindow,
+    ShowWindow, ShowWindowAsync,
 };
 
 /// Size of the primary display in egui points, and its scale factor.
@@ -320,7 +320,8 @@ impl Win {
             let front = GetForegroundWindow();
             let front_thread = GetWindowThreadProcessId(front, None);
             let this_thread = GetCurrentThreadId();
-            if front_thread != 0 && front_thread != this_thread {
+            // Joined to a window that hangs, this thread would hang too.
+            if front_thread != 0 && front_thread != this_thread && !IsHungAppWindow(front).as_bool() {
                 let _ = AttachThreadInput(this_thread, front_thread, true);
                 let _ = SetForegroundWindow(self.handle());
                 let _ = AttachThreadInput(this_thread, front_thread, false);
@@ -418,6 +419,52 @@ pub fn clipboard_text() -> Option<String> {
     }
 }
 
+/// Puts `text` on the clipboard, in place of what is there. Called only
+/// when the owner chooses to copy something. False if it could not be done.
+pub fn set_clipboard_text(text: &str) -> bool {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let opened = (0..CLIPBOARD_TRIES).any(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: opening the clipboard takes no pointers.
+        unsafe { OpenClipboard(None) }.is_ok()
+    });
+    if !opened {
+        return false;
+    }
+    // SAFETY: the clipboard is open on this thread until it is closed below.
+    // The memory is as large as what is copied into it, and belongs to
+    // Windows once it has been handed over; until then it is freed here.
+    unsafe {
+        let copy = || {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2).ok()?;
+            let data = GlobalLock(memory).cast::<u16>();
+            if data.is_null() {
+                let _ = GlobalFree(Some(memory));
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(units.as_ptr(), data, units.len());
+            let _ = GlobalUnlock(memory);
+            let handed = EmptyClipboard().is_ok()
+                && SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0))).is_ok();
+            if !handed {
+                let _ = GlobalFree(Some(memory));
+            }
+            handed.then_some(())
+        };
+        let done = copy().is_some();
+        let _ = CloseClipboard();
+        done
+    }
+}
+
 /// Reads the open clipboard's Unicode text.
 ///
 /// # Safety
@@ -453,7 +500,12 @@ fn bring_to_front(hwnd: isize) {
     // handle whose window has since closed.
     unsafe {
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            // Waiting for a window that hangs would hang this thread too.
+            if IsHungAppWindow(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
         }
         let _ = SetForegroundWindow(hwnd);
     }

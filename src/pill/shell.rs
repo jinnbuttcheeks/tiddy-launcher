@@ -16,11 +16,12 @@ use crate::ui::widgets::{self as w, Springs, Weight};
 
 /// The screens the rail shows at its top: the ones used every day. Peek and
 /// Spotifast's are shown only while they are there.
-const PRIMARY: [Screen; 6] = [
+const PRIMARY: [Screen; 7] = [
     Screen::Home,
     Screen::Library,
     Screen::Apps,
     Screen::Sound,
+    Screen::Tasks,
     Screen::Music,
     Screen::Peek,
 ];
@@ -34,6 +35,7 @@ fn icon_of(screen: Screen) -> Icon {
         Screen::Library => Icon::Library,
         Screen::Apps => Icon::Apps,
         Screen::Sound => Icon::Sound,
+        Screen::Tasks => Icon::Tasks,
         Screen::Peek => Icon::Peek,
         Screen::Music => Icon::Music,
         Screen::Desktop => Icon::Desktop,
@@ -85,7 +87,7 @@ pub fn header(
     theme: &Theme,
     alpha: f32,
     query: &str,
-    searching_here: bool,
+    hint: &str,
     stats: Option<&str>,
     date: Option<&str>,
 ) -> f32 {
@@ -106,11 +108,6 @@ pub fn header(
     );
     let left = Pos2::new(panel.left() + size::RAIL + size::PAD, y);
     if query.is_empty() {
-        let hint = if searching_here {
-            "Search, or type a command"
-        } else {
-            "Tiddy"
-        };
         w::text(
             painter,
             left,

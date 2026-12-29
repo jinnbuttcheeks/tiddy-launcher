@@ -174,6 +174,9 @@ impl PillApp {
             Command::Tidy => self.run_desktop(DesktopAction::Tidy, now),
             Command::PutBack => self.run_desktop(DesktopAction::PutBack, now),
             Command::Taskbar => self.run_desktop(DesktopAction::HideTaskbar, now),
+            Command::Go(Screen::Tasks) if !self.browse.tasks => {
+                self.say("Tasks is off. Settings turns it on", now);
+            }
             Command::Go(screen) => {
                 self.query.clear();
                 self.update_results();

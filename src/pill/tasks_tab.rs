@@ -1,0 +1,2586 @@
+//! The Tasks tab: the apps that are open, what runs beside them, and what
+//! they all use. Closing asks an app, as its own close button does; ending
+//! is a choice of its own that shows what it does first.
+//!
+//! The thread that looks at the processes is there only while the tab is
+//! on screen, and nothing of what it found is kept after that.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Vec2};
+
+use super::hit::{Hit, Target};
+use super::panel::{self, DesktopRow, Frame, lerp_color, row_edge};
+use super::state::Phase;
+use super::{DesktopAction, PillApp};
+use crate::model::{App as Tile, Game, LaunchSpec};
+use crate::pad::Nav;
+use crate::peek::window;
+use crate::settings::Settings;
+use crate::tasks::act::{self, Chosen, Closing, Launch, Order};
+use crate::tasks::service::Service;
+use crate::tasks::{self, App, Key, Load, Process, Sort, View, Why};
+use crate::ui::screens::Screen;
+use crate::ui::theme::{radius, type_size};
+use crate::ui::widgets::{self as w, Weight};
+use crate::{launch, usage};
+
+const ROW: f32 = 38.0;
+const STEP: f32 = 42.0;
+/// Where the rows begin, below the tab's name and the columns' names.
+const TOP: f32 = 58.0;
+/// The most rows shown at once; a longer list scrolls.
+const ROOM: usize = 9;
+/// Where each column of figures ends, from the end of a row.
+const COLUMNS: [(Sort, &str, f32); 5] = [
+    (Sort::Cpu, "CPU", 326.0),
+    (Sort::Memory, "Memory", 250.0),
+    (Sort::Gpu, "GPU", 194.0),
+    (Sort::Io, "I/O", 118.0),
+    (Sort::Age, "Running", 40.0),
+];
+/// How much of a row's end the figures and the close button take.
+const FIGURES: f32 = 384.0;
+
+/// Places among the tab's targets that are not rows.
+const PAGES: usize = usize::MAX - 8;
+const PAUSE: usize = usize::MAX - 9;
+const HEADS: usize = usize::MAX - 24;
+
+/// Something needs a look: a program that does not respond.
+const AMBER: Color32 = Color32::from_rgb(240, 180, 70);
+/// What cannot be taken back.
+const RED: Color32 = Color32::from_rgb(236, 92, 92);
+
+/// How many numbers of processes a sheet lists before it says how many
+/// more there are.
+const LISTED: usize = 150;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Apps,
+    Background,
+    Overview,
+}
+
+impl Page {
+    const ALL: [Page; 3] = [Page::Apps, Page::Background, Page::Overview];
+
+    fn title(self) -> &'static str {
+        match self {
+            Page::Apps => "Apps",
+            Page::Background => "Background",
+            Page::Overview => "Overview",
+        }
+    }
+}
+
+/// What a row stands for. It stays the same while the list moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Id {
+    App(Key),
+    /// A window of an app.
+    Window(Key, isize),
+    /// A process of an app.
+    Process(Key, Key),
+    /// Opens and closes the list of what belongs to Windows.
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spot {
+    /// The names of the pages.
+    Pages,
+    Row(Id),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Row {
+    id: Id,
+    name: String,
+    note: String,
+    /// The program whose icon it has.
+    icon: PathBuf,
+    load: Load,
+    born: u64,
+    hung: bool,
+    /// Whether what it holds is shown, if it holds anything.
+    open: Option<bool>,
+}
+
+/// Something the menu of a row offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Switch(isize),
+    Minimize(isize),
+    Restore(isize),
+    CloseWindow(isize),
+    Close,
+    Restart,
+    End,
+    EndTree,
+    Location,
+    Properties,
+    CopyId,
+    CopyPath,
+    Pin,
+}
+
+struct Menu {
+    id: Id,
+    rows: Vec<(Choice, String)>,
+    focus: usize,
+    at: Pos2,
+}
+
+/// A sheet over the list: what is about to happen, or what a program is.
+struct Sheet {
+    title: String,
+    text: String,
+    /// What it does on yes, to whom. Without one it only tells.
+    order: Option<(String, Order)>,
+    yes: &'static str,
+    /// The focus is on the button that does it, and not on Cancel.
+    on_yes: bool,
+}
+
+/// What the recovery page offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Return,
+    Close,
+    End,
+    Restart,
+    TaskManager,
+}
+
+/// The app that was in front when the recovery shortcut was pressed.
+struct Recovery {
+    window: isize,
+    process: u32,
+    /// The process itself, once it has been seen: its number alone could
+    /// go to another one later.
+    key: Option<Key>,
+    name: String,
+    path: String,
+    focus: usize,
+    /// Ending it waits for its second press.
+    asked: bool,
+}
+
+type Said = (Option<Key>, String, bool);
+
+pub(super) struct TasksTab {
+    service: Option<Service>,
+    view: Option<View>,
+    /// A newer view, kept back while a menu or a sheet is open.
+    next: Option<View>,
+    page: Page,
+    pub(super) query: String,
+    sort: Sort,
+    turned: bool,
+    paused: bool,
+    focus: Spot,
+    rows: Vec<Row>,
+    first: usize,
+    /// The wheel moved the list last, not the focus.
+    free: bool,
+    /// The apps whose windows and processes are shown.
+    opened: HashSet<Key>,
+    system: bool,
+    menu: Option<Menu>,
+    sheet: Option<Sheet>,
+    recovery: Option<Recovery>,
+    /// What came of the orders given.
+    done: (Sender<Said>, Receiver<Said>),
+    /// The apps with an order under way, and what it is.
+    busy: HashMap<Key, &'static str>,
+    /// The apps Tiddy knows how to start, by their program, and how many
+    /// there were when that was worked out.
+    known: HashMap<String, Tile>,
+    known_of: Option<usize>,
+    known_news: Option<Receiver<HashMap<String, Tile>>>,
+    /// Where the rows' close buttons were last drawn.
+    closes: Vec<(Id, Rect)>,
+}
+
+impl Default for TasksTab {
+    fn default() -> Self {
+        Self {
+            service: None,
+            view: None,
+            next: None,
+            page: Page::Apps,
+            query: String::new(),
+            sort: Sort::Memory,
+            turned: false,
+            paused: false,
+            focus: Spot::Pages,
+            rows: Vec::new(),
+            first: 0,
+            free: false,
+            opened: HashSet::new(),
+            system: false,
+            menu: None,
+            sheet: None,
+            recovery: None,
+            done: channel(),
+            busy: HashMap::new(),
+            known: HashMap::new(),
+            known_of: None,
+            known_news: None,
+            closes: Vec::new(),
+        }
+    }
+}
+
+impl TasksTab {
+    /// A menu or a sheet has the input to itself.
+    pub(super) fn covered(&self) -> bool {
+        self.menu.is_some() || self.sheet.is_some()
+    }
+
+    /// Whether the panel stays when the pointer leaves it.
+    pub(super) fn holds(&self) -> bool {
+        self.covered() || self.recovery.is_some()
+    }
+
+    /// Whether typing searches the list.
+    pub(super) fn takes_text(&self) -> bool {
+        !self.holds() && self.page != Page::Overview
+    }
+
+    fn searched(&mut self) {
+        self.first = 0;
+        self.free = false;
+        self.fill();
+        self.focus = self
+            .rows
+            .first()
+            .map_or(Spot::Pages, |row| Spot::Row(row.id));
+    }
+
+    /// Puts away what lies over the list.
+    pub(super) fn leave(&mut self) {
+        self.menu = None;
+        self.sheet = None;
+        self.recovery = None;
+        if !std::mem::take(&mut self.query).is_empty() {
+            self.fill();
+        }
+    }
+
+    pub(super) fn type_text(&mut self, typed: &str, erase: bool, limit: usize) {
+        if erase {
+            self.query.pop();
+        }
+        let room = limit.saturating_sub(self.query.chars().count());
+        self.query
+            .extend(typed.chars().filter(|c| !c.is_control()).take(room));
+        if self.query.trim().is_empty() {
+            self.query.clear();
+        }
+        self.searched();
+    }
+
+    fn row(&self) -> Option<&Row> {
+        match self.focus {
+            Spot::Row(id) => self.rows.iter().find(|row| row.id == id),
+            Spot::Pages => None,
+        }
+    }
+
+    /// The app that the recovery page is about, while it runs.
+    fn recovered(&self) -> Option<&App> {
+        let key = self.recovery.as_ref()?.key?;
+        self.view
+            .as_ref()?
+            .all()
+            .find(|app| app.processes.iter().any(|one| one.key == key))
+    }
+
+    /// The app a row belongs to.
+    fn app(&self, id: Id) -> Option<&App> {
+        let key = match id {
+            Id::App(key) | Id::Window(key, _) | Id::Process(key, _) => key,
+            Id::System => return None,
+        };
+        self.view.as_ref()?.all().find(|app| app.main().key == key)
+    }
+
+    /// Works the rows out from the view, the search and the order.
+    fn fill(&mut self) {
+        let Some(view) = &self.view else { return };
+        let mut rows = Vec::new();
+        let query = self.query.trim().to_lowercase();
+        let mut list = |apps: &mut Vec<&App>| {
+            let mut apps: Vec<_> = apps
+                .drain(..)
+                .filter(|app| fits(app, &query))
+                .map(|app| (app, app.load()))
+                .collect();
+            apps.sort_by(|(a, a_load), (b, b_load)| {
+                let a = (a.name(), a_load, a.main().key.born);
+                tasks::order(
+                    self.sort,
+                    self.turned,
+                    a,
+                    (b.name(), b_load, b.main().key.born),
+                )
+            });
+            for (app, load) in apps {
+                let key = app.main().key;
+                let holds = app.windows.len() > 1 || app.processes.len() > 1;
+                let open = holds.then(|| self.opened.contains(&key));
+                rows.push(app_row(app, load, open, self.busy.get(&key).copied()));
+                if open == Some(true) {
+                    inside(app, &mut rows);
+                }
+            }
+        };
+        match self.page {
+            Page::Apps => list(&mut view.apps.iter().collect()),
+            Page::Background => {
+                let (system, own): (Vec<_>, Vec<_>) =
+                    view.background.iter().partition(|app| app.is_system());
+                list(&mut own.into_iter().collect());
+                let system: Vec<_> = system.into_iter().filter(|app| fits(app, &query)).collect();
+                if !system.is_empty() {
+                    // A search looks there as well.
+                    let open = self.system || !query.is_empty();
+                    let mut under = Vec::new();
+                    std::mem::swap(&mut under, &mut rows);
+                    under.push(Row {
+                        id: Id::System,
+                        name: "Windows and services".to_owned(),
+                        note: count(system.len(), "program", "programs"),
+                        icon: PathBuf::new(),
+                        load: Load::of(system.iter().flat_map(|app| &app.processes)),
+                        born: 0,
+                        hung: false,
+                        open: Some(open),
+                    });
+                    rows = under;
+                    if open {
+                        let mut more = Vec::new();
+                        std::mem::swap(&mut more, &mut rows);
+                        self.fill_system(&system, &mut more);
+                        rows = more;
+                    }
+                }
+            }
+            Page::Overview => {}
+        }
+        self.rows = rows;
+        // What had the focus may be gone: its app is the next best.
+        if let Spot::Row(id) = self.focus
+            && !self.rows.iter().any(|row| row.id == id)
+        {
+            let app = match id {
+                Id::App(key) | Id::Window(key, _) | Id::Process(key, _) => Some(Id::App(key)),
+                Id::System => None,
+            };
+            let at = self.first.min(self.rows.len().saturating_sub(1));
+            let near = self
+                .rows
+                .iter()
+                .find(|row| Some(row.id) == app)
+                .or(self.rows.get(at));
+            self.focus = near.map_or(Spot::Pages, |row| Spot::Row(row.id));
+        }
+    }
+
+    fn fill_system(&self, system: &[&App], rows: &mut Vec<Row>) {
+        let mut apps: Vec<_> = system.iter().map(|app| (*app, app.load())).collect();
+        apps.sort_by(|(a, a_load), (b, b_load)| {
+            let a = (a.name(), a_load, a.main().key.born);
+            tasks::order(
+                self.sort,
+                self.turned,
+                a,
+                (b.name(), b_load, b.main().key.born),
+            )
+        });
+        for (app, load) in apps {
+            let key = app.main().key;
+            let open = (app.processes.len() > 1).then(|| self.opened.contains(&key));
+            rows.push(app_row(app, load, open, self.busy.get(&key).copied()));
+            if open == Some(true) {
+                inside(app, rows);
+            }
+        }
+    }
+
+    fn walk(&mut self, step: isize) {
+        self.free = false;
+        let at = match self.focus {
+            Spot::Pages => 0,
+            Spot::Row(id) => 1 + self.rows.iter().position(|row| row.id == id).unwrap_or(0),
+        };
+        let to = at.saturating_add_signed(step).min(self.rows.len());
+        self.focus = match to.checked_sub(1) {
+            Some(place) => Spot::Row(self.rows[place].id),
+            None => Spot::Pages,
+        };
+    }
+
+    /// Shows what a row holds, or puts it away. False if it holds nothing.
+    fn unfold(&mut self, open: Option<bool>) -> bool {
+        let Some((id, now)) = self.row().and_then(|row| Some((row.id, row.open?))) else {
+            return false;
+        };
+        let to = open.unwrap_or(!now);
+        if to == now {
+            return false;
+        }
+        match id {
+            Id::System => self.system = to,
+            Id::App(key) if to => drop(self.opened.insert(key)),
+            Id::App(key) => drop(self.opened.remove(&key)),
+            _ => return false,
+        }
+        self.fill();
+        true
+    }
+
+    fn show(&mut self, page: Page) {
+        self.page = page;
+        self.first = 0;
+        self.free = false;
+        self.fill();
+    }
+
+    fn sort_by(&mut self, sort: Sort) {
+        self.turned = self.sort == sort && !self.turned;
+        self.sort = sort;
+        self.first = 0;
+        self.fill();
+    }
+}
+
+/// Whether an app is one that `query` looks for: by its name, its
+/// program, a window or the number of a process.
+fn fits(app: &App, query: &str) -> bool {
+    let has = |text: &str| text.to_lowercase().contains(query);
+    query.is_empty()
+        || has(app.name())
+        || app.windows.iter().any(|window| has(&window.title))
+        || app.processes.iter().any(|one| {
+            has(&one.facts.name) || has(&one.facts.program) || one.key.id.to_string() == query
+        })
+}
+
+fn app_row(app: &App, load: Load, open: Option<bool>, busy: Option<&'static str>) -> Row {
+    let main = app.main();
+    let count = app.processes.len();
+    let mut note = Vec::new();
+    if let Some(busy) = busy {
+        note.push(busy.to_owned());
+    } else if app.hung() {
+        note.push("Not responding".to_owned());
+    }
+    match &app.windows[..] {
+        [] if count == 1 => note.push(format!("PID {}", main.key.id)),
+        [] => {}
+        [one] if one.minimized => note.push("Minimized".to_owned()),
+        [one] if one.title != app.name() => note.push(one.title.clone()),
+        [_] => {}
+        more => note.push(format!("{} windows", more.len())),
+    }
+    if count > 1 {
+        note.push(format!("{count} processes"));
+    } else if app.windows.is_empty() && !main.facts.maker.is_empty() {
+        note.push(main.facts.maker.clone());
+    }
+    Row {
+        id: Id::App(main.key),
+        name: app.name().to_owned(),
+        note: note.join(" \u{b7} "),
+        icon: PathBuf::from(&main.facts.path),
+        load,
+        born: main.key.born,
+        hung: app.hung(),
+        open,
+    }
+}
+
+/// The rows of an app's windows, and then of its processes.
+fn inside(app: &App, rows: &mut Vec<Row>) {
+    let key = app.main().key;
+    for window in &app.windows {
+        let state = match window {
+            _ if window.hung => "Window, not responding",
+            _ if window.minimized => "Window, minimized",
+            _ => "Window",
+        };
+        rows.push(Row {
+            id: Id::Window(key, window.handle),
+            name: window.title.clone(),
+            note: state.to_owned(),
+            icon: PathBuf::new(),
+            load: Load::default(),
+            born: 0,
+            hung: window.hung,
+            open: None,
+        });
+    }
+    let mut processes: Vec<&Process> = app.processes.iter().collect();
+    processes.sort_by_key(|one| std::cmp::Reverse(one.memory));
+    for one in processes {
+        rows.push(Row {
+            id: Id::Process(key, one.key),
+            name: one.facts.name.clone(),
+            note: format!("PID {} \u{b7} {}", one.key.id, one.facts.program),
+            icon: PathBuf::new(),
+            load: Load::of(std::iter::once(one)),
+            born: one.key.born,
+            hung: false,
+            open: None,
+        });
+    }
+}
+
+/// What closing an app asks: every window of it, or only `window`.
+fn closing(app: &App, window: Option<isize>) -> Closing {
+    let windows = app
+        .windows
+        .iter()
+        .map(|one| one.handle)
+        .filter(|at| window.is_none_or(|only| only == *at));
+    Closing {
+        windows: windows.map(|at| (at, window::process_id(at))).collect(),
+        app: app.own().into_iter().map(Chosen::from).collect(),
+        one_window: window.is_some() && app.windows.len() > 1,
+    }
+}
+
+/// Processes by program, with every number, for a sheet.
+fn listing<'a>(processes: impl Iterator<Item = &'a Process>) -> String {
+    let mut programs: Vec<(&str, Vec<u32>)> = Vec::new();
+    for one in processes {
+        match programs
+            .iter_mut()
+            .find(|(program, _)| *program == one.facts.program)
+        {
+            Some((_, ids)) => ids.push(one.key.id),
+            None => programs.push((&one.facts.program, vec![one.key.id])),
+        }
+    }
+    let mut room = LISTED;
+    let lines = programs.iter().map(|(program, ids)| {
+        let shown = ids.len().min(room);
+        room -= shown;
+        let numbers: Vec<String> = ids[..shown].iter().map(u32::to_string).collect();
+        let more = ids.len() - shown;
+        let rest = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        format!("{program} \u{b7} {}{rest}", numbers.join(", "))
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+fn count(number: usize, one: &str, more: &str) -> String {
+    if number == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{number} {more}")
+    }
+}
+
+/// Whether `path` is `folder` or in it, whatever the case.
+fn is_in(path: &str, folder: &Path) -> bool {
+    let folder = folder
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .to_lowercase();
+    !folder.is_empty()
+        && path
+            .to_lowercase()
+            .strip_prefix(&folder)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// The game a program belongs to.
+fn game_of<'a>(games: &'a [Game], path: &str) -> Option<&'a Game> {
+    let is = |exe: &Path| exe.to_string_lossy().eq_ignore_ascii_case(path);
+    let exact = games.iter().find(|game| match &game.launch {
+        LaunchSpec::SteamShortcut { exe, .. } => is(exe),
+        LaunchSpec::Exe { path, .. } => is(path),
+        LaunchSpec::Open { target } => is(target),
+        LaunchSpec::SteamApp { .. } => false,
+    });
+    exact.or_else(|| {
+        games.iter().find(|game| {
+            game.install_dir
+                .as_deref()
+                .is_some_and(|dir| is_in(path, dir))
+        })
+    })
+}
+
+/// One of the tab's two global shortcuts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shortcut {
+    Tasks,
+    Recovery,
+}
+
+impl Shortcut {
+    /// The chords offered, in the order Settings steps through them; after
+    /// the last comes Off.
+    fn choices(self) -> &'static [&'static str] {
+        match self {
+            Shortcut::Tasks => &["Ctrl+Shift+F10", "Ctrl+Alt+F10", "Ctrl+Shift+F9"],
+            Shortcut::Recovery => &["Ctrl+Shift+F12", "Ctrl+Alt+F12", "Ctrl+Shift+F11"],
+        }
+    }
+
+    fn next(self, current: &str) -> String {
+        let choices = self.choices();
+        let now = crate::hotkeys::canonical(current);
+        match choices
+            .iter()
+            .position(|choice| Some(*choice) == now.as_deref())
+        {
+            Some(at) => choices.get(at + 1).copied().unwrap_or_default().to_owned(),
+            None => choices[0].to_owned(),
+        }
+    }
+}
+
+/// The shortcuts to register: none while the tab is off.
+pub(super) fn chords(settings: &Settings) -> [String; 2] {
+    match settings.tasks {
+        true => [
+            settings.tasks_hotkey.clone(),
+            settings.recovery_hotkey.clone(),
+        ],
+        false => Default::default(),
+    }
+}
+
+/// How often the tab can look, in milliseconds.
+const REFRESH: [(u64, &str); 4] = [
+    (500, "Twice a second"),
+    (1000, "Every second"),
+    (2000, "Every 2 seconds"),
+    (5000, "Every 5 seconds"),
+];
+
+impl PillApp {
+    /// Has the thread there while the tab is on screen, and takes what it
+    /// and the orders under way have to say.
+    pub(super) fn follow_tasks(&mut self, ctx: &egui::Context, now: f64) {
+        while let Ok((key, text, well)) = self.tasks.done.1.try_recv() {
+            if let Some(key) = key {
+                self.tasks.busy.remove(&key);
+            }
+            if let Some(service) = &self.tasks.service {
+                service.now();
+            }
+            if well && !text.is_empty() {
+                self.say(text, now);
+            } else if !well {
+                self.complain(text, now);
+            }
+            self.tasks.fill();
+        }
+        let showing = self.browse.screen == Screen::Tasks
+            && self.shell.phase() != Phase::Closed
+            && self.shell.wants_open();
+        if !showing {
+            if self.tasks.service.take().is_some() {
+                // Nothing of it is kept, and the next opening starts fresh.
+                let tab = &mut self.tasks;
+                tab.leave();
+                (tab.view, tab.next) = (None, None);
+                tab.rows = Vec::new();
+                tab.closes = Vec::new();
+                tab.opened = HashSet::new();
+                (tab.paused, tab.free, tab.first) = (false, false, 0);
+                tab.focus = Spot::Pages;
+            }
+            return;
+        }
+        if self.tasks.service.is_none() {
+            let wake = ctx.clone();
+            let every = Duration::from_millis(self.settings.tasks_refresh_ms.clamp(500, 10_000));
+            self.tasks.service = Some(Service::start(every, move || wake.request_repaint()));
+            self.learn_programs(ctx);
+        }
+        if let Some(known) = self
+            .tasks
+            .known_news
+            .as_ref()
+            .and_then(|news| news.try_recv().ok())
+        {
+            self.tasks.known = known;
+            self.tasks.known_news = None;
+        }
+        let tab = &mut self.tasks;
+        if let Some(view) = tab
+            .service
+            .as_ref()
+            .and_then(|service| service.news.try_iter().last())
+        {
+            tab.next = Some(view);
+        }
+        if let (Some(recovery), Some(view)) =
+            (&mut tab.recovery, tab.next.as_ref().or(tab.view.as_ref()))
+            && recovery.key.is_none()
+            && window::process_id(recovery.window) == recovery.process
+        {
+            recovery.key = view
+                .processes()
+                .find(|one| one.key.id == recovery.process)
+                .map(|one| one.key);
+        }
+        // The list stands still under a menu or a sheet.
+        if !tab.covered()
+            && let Some(view) = tab.next.take()
+        {
+            let fresh = tab.view.replace(view).is_none();
+            tab.fill();
+            if fresh && let Some(first) = tab.rows.first() {
+                tab.focus = Spot::Row(first.id);
+            }
+        }
+    }
+
+    /// Works out which programs the apps in Tiddy's list start, on another
+    /// thread, unless that is known.
+    fn learn_programs(&mut self, ctx: &egui::Context) {
+        let apps = self.content.all_apps.clone();
+        if self.tasks.known_of == Some(apps.len()) {
+            return;
+        }
+        self.tasks.known_of = Some(apps.len());
+        let (tell, news) = channel();
+        self.tasks.known_news = Some(news);
+        let wake = ctx.clone();
+        crate::quiet::spawn("tiddy-tasks-apps", move || {
+            crate::quiet::background_work();
+            let known = apps.into_iter().filter_map(|app| {
+                let program = crate::admin::plan_app(&app).ok()?;
+                Some((program.exe.to_string_lossy().to_lowercase(), app))
+            });
+            let _ = tell.send(known.collect());
+            wake.request_repaint();
+        });
+    }
+
+    /// How Tiddy itself starts the program at `path`, if it does. Nothing
+    /// is ever started from the command line of a running process.
+    fn way_to_start(&self, path: &str) -> Option<Launch> {
+        let data = self.data_dir.clone();
+        if let Some(game) = game_of(&self.content.all_games, path).cloned() {
+            return Some(Box::new(move || launch::game(&game, &data).map(drop)));
+        }
+        let app = self.tasks.known.get(&path.to_lowercase()).cloned()?;
+        Some(Box::new(move || launch::app(&app, &data)))
+    }
+
+    /// Gives an order for `name` to a thread of its own.
+    fn give(&mut self, ctx: &egui::Context, key: Option<Key>, name: String, mut order: Order) {
+        let under_way = match order {
+            Order::Close(_) => Some("Closing\u{2026}"),
+            Order::End(_) => Some("Ending\u{2026}"),
+            Order::Restart(..) => Some("Restarting\u{2026}"),
+            _ => None,
+        };
+        if let (Some(key), Some(what)) = (key, under_way) {
+            if self.tasks.busy.contains_key(&key) && !matches!(order, Order::End(_)) {
+                return;
+            }
+            self.tasks.busy.insert(key, what);
+            self.tasks.fill();
+        }
+        let tell = self.tasks.done.0.clone();
+        let wake = ctx.clone();
+        let rehearsal = self.launch.control.is_some();
+        crate::quiet::spawn("tiddy-tasks-act", move || {
+            let outcome = act::carry_out(&mut order, rehearsal);
+            let (text, well) = order.say(&name, &outcome);
+            let _ = tell.send((key, text, well));
+            wake.request_repaint();
+        });
+    }
+
+    /// Asks the focused row's app, or its one window, to close.
+    fn close_task(&mut self, ctx: &egui::Context, now: f64) {
+        let Some((id, app)) = self
+            .tasks
+            .row()
+            .map(|row| row.id)
+            .and_then(|id| Some((id, self.tasks.app(id)?.clone())))
+        else {
+            return;
+        };
+        let (name, key) = (app.name().to_owned(), app.main().key);
+        let window = match id {
+            Id::Window(_, at) => Some(at),
+            _ => None,
+        };
+        if window.is_none() && app.main().facts.never == Some(Why::Tiddy) {
+            return self.say("Tiddy closes from the Power menu", now);
+        }
+        if app.windows.is_empty() {
+            return self.say(
+                format!("{name} has no window to close. End task ends it"),
+                now,
+            );
+        }
+        let order = Order::Close(closing(&app, window));
+        if window.is_none() && app.windows.len() > 1 {
+            let titles: Vec<&str> = app
+                .windows
+                .iter()
+                .map(|window| window.title.as_str())
+                .collect();
+            self.tasks.sheet = Some(Sheet {
+                title: format!("Close all {} windows of {name}?", app.windows.len()),
+                text: titles.join("\n"),
+                order: Some((name, order)),
+                yes: "Close all",
+                on_yes: true,
+            });
+            return;
+        }
+        self.give(ctx, Some(key), name, order);
+    }
+
+    /// Shows what ending the focused row would do, before it is done.
+    fn ask_to_end(&mut self, whole_tree: bool, now: f64) {
+        let Some((id, app)) = self
+            .tasks
+            .row()
+            .map(|row| row.id)
+            .and_then(|id| Some((id, self.tasks.app(id)?.clone())))
+        else {
+            return;
+        };
+        let (first, name) = match id {
+            Id::Process(_, key) => match app.processes.iter().find(|one| one.key == key) {
+                Some(one) => (one.clone(), one.facts.name.clone()),
+                None => return,
+            },
+            _ => (app.main().clone(), app.name().to_owned()),
+        };
+        if let Some(why) = first.facts.never {
+            return self.complain(format!("Tiddy does not end {name}: {}", why.text()), now);
+        }
+        let all = if whole_tree {
+            self.tasks
+                .view
+                .as_ref()
+                .map(|view| tasks::tree(view, first.key))
+                .unwrap_or_default()
+        } else if matches!(id, Id::Process(..)) {
+            vec![first.clone()]
+        } else {
+            app.own().into_iter().cloned().collect()
+        };
+        let (left, ends): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|one| one.facts.never.is_some());
+        let mut text = vec!["What is not saved is lost.".to_owned()];
+        if first.facts.windows {
+            text.push("It comes with Windows: parts of the desktop may stop working until you sign in again.".to_owned());
+        }
+        text.push(format!(
+            "This ends {}:",
+            count(ends.len(), "process", "processes")
+        ));
+        text.push(listing(ends.iter()));
+        if !left.is_empty() {
+            text.push(format!("Left alone:\n{}", listing(left.iter())));
+        }
+        self.tasks.sheet = Some(Sheet {
+            title: if whole_tree {
+                format!("End {name} and all it started?")
+            } else {
+                format!("End {name}?")
+            },
+            text: text.join("\n"),
+            order: Some((name, Order::End(ends.iter().map(Chosen::from).collect()))),
+            yes: if whole_tree {
+                "End all of it"
+            } else {
+                "End task"
+            },
+            on_yes: false,
+        });
+    }
+
+    fn about_task(&mut self) {
+        let Some((id, app)) = self
+            .tasks
+            .row()
+            .map(|row| row.id)
+            .and_then(|id| Some((id, self.tasks.app(id)?)))
+        else {
+            return;
+        };
+        let one = match id {
+            Id::Process(_, key) => app
+                .processes
+                .iter()
+                .find(|one| one.key == key)
+                .unwrap_or(app.main()),
+            _ => app.main(),
+        };
+        let facts = &one.facts;
+        let at = self.tasks.view.as_ref().map_or(0, |view| view.at);
+        let or = |text: &str, other: &str| {
+            if text.is_empty() {
+                other.to_owned()
+            } else {
+                text.to_owned()
+            }
+        };
+        let mut lines = vec![
+            format!("Program: {}", or(&facts.path, "Windows does not say")),
+            format!(
+                "Made by, says its file: {}",
+                or(&facts.maker, "nothing said")
+            ),
+            format!("Process ID: {}", one.key.id),
+            format!(
+                "Running for: {}",
+                or(&tasks::age(one.key.born, at), "not known")
+            ),
+            format!(
+                "Administrator rights: {}",
+                if facts.elevated { "yes" } else { "no" }
+            ),
+        ];
+        if app.processes.len() > 1 {
+            lines.push(format!("Processes of the app: {}", app.processes.len()));
+        }
+        if let Some(why) = facts.never {
+            lines.push(format!("Tiddy does not end this: {}", why.text()));
+        }
+        self.tasks.sheet = Some(Sheet {
+            title: facts.name.clone(),
+            text: lines.join("\n"),
+            order: None,
+            yes: "Close",
+            on_yes: true,
+        });
+    }
+
+    fn open_task_menu(&mut self, at: Option<Pos2>) {
+        let Some(id) = self
+            .tasks
+            .row()
+            .map(|row| row.id)
+            .filter(|id| *id != Id::System)
+        else {
+            return;
+        };
+        let place = self.tasks.rows.iter().position(|row| row.id == id);
+        let drawn = self
+            .hits
+            .iter()
+            .find(|hit| Some(hit.target) == place.map(Target::Item));
+        let Some(at) = at.or(drawn.map(|hit| hit.rect.center())) else {
+            return;
+        };
+        let Some(app) = self.tasks.app(id) else {
+            return;
+        };
+        let path = app.main().facts.path.clone();
+        let mut rows: Vec<(Choice, String)> = Vec::new();
+        let window = match id {
+            Id::Window(_, at) => app.windows.iter().find(|window| window.handle == at),
+            Id::App(_) => app.windows.first(),
+            _ => None,
+        };
+        let own = app.main().facts.never == Some(Why::Tiddy);
+        if let Some(window) = window.filter(|_| !own) {
+            let at = window.handle;
+            rows.push((Choice::Switch(at), "Switch to".to_owned()));
+            rows.push(if window.minimized {
+                (Choice::Restore(at), "Restore".to_owned())
+            } else {
+                (Choice::Minimize(at), "Minimize".to_owned())
+            });
+            if matches!(id, Id::Window(..)) {
+                rows.push((Choice::CloseWindow(at), "Close window".to_owned()));
+            }
+        }
+        if matches!(id, Id::App(_)) {
+            match app.windows.len() {
+                0 => {}
+                _ if own => {}
+                1 => rows.push((Choice::Close, "Close".to_owned())),
+                more => rows.push((Choice::Close, format!("Close all {more} windows\u{2026}"))),
+            }
+            if app.main().facts.never.is_none()
+                && !app.windows.is_empty()
+                && self.way_to_start(&path).is_some()
+            {
+                rows.push((Choice::Restart, "Restart".to_owned()));
+            }
+        }
+        if !matches!(id, Id::Window(..)) {
+            rows.push((Choice::End, "End task\u{2026}".to_owned()));
+            rows.push((Choice::EndTree, "End process tree\u{2026}".to_owned()));
+            if !path.is_empty() {
+                rows.push((Choice::Location, "Open file location".to_owned()));
+            }
+            rows.push((Choice::Properties, "Properties".to_owned()));
+            rows.push((Choice::CopyId, "Copy process ID".to_owned()));
+            if !path.is_empty() {
+                rows.push((Choice::CopyPath, "Copy program path".to_owned()));
+            }
+        }
+        let known = self.tasks.known.get(&path.to_lowercase());
+        if matches!(id, Id::App(_))
+            && known.is_some_and(|app| !self.content.apps.iter().any(|pin| pin.id == app.id))
+        {
+            rows.push((Choice::Pin, "Pin to Home".to_owned()));
+        }
+        self.tasks.menu = Some(Menu {
+            id,
+            rows,
+            focus: 0,
+            at,
+        });
+    }
+
+    fn choose_task(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(menu) = self.tasks.menu.take() else {
+            return;
+        };
+        let Some((choice, _)) = menu.rows.get(menu.focus) else {
+            return;
+        };
+        self.tasks.focus = Spot::Row(menu.id);
+        let Some(app) = self.tasks.app(menu.id) else {
+            return;
+        };
+        let (name, key) = (app.name().to_owned(), app.main().key);
+        let one = match menu.id {
+            Id::Process(_, key) => app
+                .processes
+                .iter()
+                .find(|one| one.key == key)
+                .unwrap_or(app.main()),
+            _ => app.main(),
+        };
+        let (path, number) = (one.facts.path.clone(), one.key.id);
+        match *choice {
+            Choice::Switch(at) => self.switch_to_task(ctx, name, at),
+            Choice::Minimize(at) => self.give(ctx, None, name, Order::Minimize(at)),
+            Choice::Restore(at) => self.give(ctx, None, name, Order::Restore(at)),
+            Choice::CloseWindow(_) | Choice::Close => self.close_task(ctx, now),
+            Choice::Restart => {
+                let closing = closing(app, None);
+                if let Some(start) = self.way_to_start(&path) {
+                    self.give(ctx, Some(key), name, Order::Restart(closing, start));
+                }
+            }
+            Choice::End => self.ask_to_end(false, now),
+            Choice::EndTree => self.ask_to_end(true, now),
+            Choice::Location => self.open_location(Path::new(&path).parent(), now),
+            Choice::Properties => self.about_task(),
+            Choice::CopyId => self.copy(&number.to_string(), "Copied the process ID", now),
+            Choice::CopyPath => self.copy(&path, "Copied the program's path", now),
+            Choice::Pin => {
+                if let Some(app) = self.tasks.known.get(&path.to_lowercase()).cloned() {
+                    usage::set_pin(&self.data_dir, &app.id, true);
+                    self.say(format!("Pinned {} to Home", app.name), now);
+                    self.start_loading(ctx);
+                }
+            }
+        }
+    }
+
+    fn copy(&mut self, text: &str, said: &str, now: f64) {
+        if self.launch.control.is_some() {
+            return self.say("A test copy leaves the clipboard alone", now);
+        }
+        if crate::win::set_clipboard_text(text) {
+            self.say(said, now);
+        } else {
+            self.complain("Another program is using the clipboard".to_owned(), now);
+        }
+    }
+
+    fn switch_to_task(&mut self, ctx: &egui::Context, name: String, at: isize) {
+        self.give(ctx, None, name, Order::Switch(at));
+        // The window gets the keyboard, and not the one before it.
+        self.close(false);
+    }
+
+    /// One step or action on the tab.
+    pub(super) fn tasks_act(&mut self, nav: Nav, ctx: &egui::Context, now: f64) {
+        if self.tasks.sheet.is_some() {
+            return self.act_in_task_sheet(nav, ctx);
+        }
+        if let Some(menu) = &mut self.tasks.menu {
+            match nav {
+                Nav::Up => menu.focus = menu.focus.saturating_sub(1),
+                Nav::Down => menu.focus = (menu.focus + 1).min(menu.rows.len().saturating_sub(1)),
+                Nav::Accept if !self.enter_repeats => self.choose_task(ctx, now),
+                Nav::Back | Nav::Menu | Nav::Next | Nav::Prev => self.tasks.menu = None,
+                _ => {}
+            }
+            return;
+        }
+        if self.tasks.recovery.is_some() {
+            return self.act_in_recovery(nav, ctx, now);
+        }
+        let page = |step: usize, tab: &TasksTab| {
+            let at = Page::ALL
+                .iter()
+                .position(|page| *page == tab.page)
+                .unwrap_or(0);
+            Page::ALL[(at + step) % Page::ALL.len()]
+        };
+        match (nav, self.tasks.focus) {
+            (Nav::Back, _) if !self.tasks.query.is_empty() => {
+                self.tasks.query.clear();
+                self.tasks.searched();
+            }
+            (Nav::Back, _) => self.close(true),
+            (Nav::Up, _) => self.tasks.walk(-1),
+            (Nav::Down, _) => self.tasks.walk(1),
+            (Nav::Search, _) => {
+                if let Some(service) = &self.tasks.service {
+                    service.now();
+                }
+            }
+            (Nav::Move, _) => {
+                let next = self.tasks.sort.next();
+                self.tasks.sort_by(next);
+                self.say(format!("Sorted by {}", next.title()), now);
+            }
+            (Nav::Cover, _) => self.pause_tasks(now),
+            (Nav::Right | Nav::Accept, Spot::Pages) => {
+                let to = page(1, &self.tasks);
+                self.tasks.show(to);
+            }
+            (Nav::Left, Spot::Pages) => {
+                let to = page(Page::ALL.len() - 1, &self.tasks);
+                self.tasks.show(to);
+            }
+            (Nav::Right, _) => drop(self.tasks.unfold(Some(true))),
+            (Nav::Left, Spot::Row(id)) => {
+                if !self.tasks.unfold(Some(false))
+                    && let Id::Window(key, _) | Id::Process(key, _) = id
+                {
+                    self.tasks.focus = Spot::Row(Id::App(key));
+                }
+            }
+            (Nav::Accept, Spot::Row(id)) if !self.enter_repeats => {
+                let window = match id {
+                    Id::Window(_, at) => Some(at),
+                    Id::App(_) => self
+                        .tasks
+                        .app(id)
+                        .and_then(|app| Some(app.windows.first()?.handle)),
+                    _ => None,
+                };
+                match (
+                    id,
+                    window,
+                    self.tasks.app(id).map(|app| app.name().to_owned()),
+                ) {
+                    (_, Some(at), Some(name)) => self.switch_to_task(ctx, name, at),
+                    (Id::System, ..) => drop(self.tasks.unfold(None)),
+                    _ => self.open_task_menu(None),
+                }
+            }
+            (Nav::Menu, Spot::Row(_)) => self.open_task_menu(None),
+            (Nav::Hide, Spot::Row(_)) => self.close_task(ctx, now),
+            (Nav::AlwaysAdmin, Spot::Row(_)) => self.ask_to_end(false, now),
+            _ => {}
+        }
+    }
+
+    fn pause_tasks(&mut self, now: f64) {
+        self.tasks.paused = !self.tasks.paused;
+        if let Some(service) = &self.tasks.service {
+            service.pause(self.tasks.paused);
+        }
+        self.say(
+            if self.tasks.paused {
+                "The list stands still"
+            } else {
+                "The list follows again"
+            },
+            now,
+        );
+    }
+
+    /// Ctrl+F: starts a search anew.
+    pub(super) fn search_tasks(&mut self) {
+        if self.tasks.page == Page::Overview {
+            self.tasks.show(Page::Apps);
+        }
+        self.tasks.query.clear();
+        self.tasks.searched();
+    }
+
+    pub(super) fn task_menu_key(&mut self) {
+        if self.tasks.takes_text() {
+            self.open_task_menu(None);
+        }
+    }
+
+    fn act_in_task_sheet(&mut self, nav: Nav, ctx: &egui::Context) {
+        let Some(sheet) = &mut self.tasks.sheet else {
+            return;
+        };
+        match nav {
+            Nav::Left | Nav::Right | Nav::Up | Nav::Down => {
+                sheet.on_yes = sheet.order.is_none() || !sheet.on_yes;
+            }
+            Nav::Accept if !self.enter_repeats => {
+                let sheet = self.tasks.sheet.take();
+                if let Some(Sheet {
+                    order: Some((name, order)),
+                    on_yes: true,
+                    ..
+                }) = sheet
+                {
+                    // Only the app itself is marked: one of its processes
+                    // can end without it.
+                    let key = match self.tasks.focus {
+                        Spot::Row(Id::App(key)) => Some(key),
+                        _ => None,
+                    };
+                    self.give(ctx, key, name, order);
+                }
+            }
+            Nav::Back | Nav::Next | Nav::Prev => self.tasks.sheet = None,
+            _ => {}
+        }
+    }
+
+    /// The pointer on the tab. `pos` is where it is on the panel.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tasks_pointer(
+        &mut self,
+        ctx: &egui::Context,
+        target: Option<Target>,
+        pos: Option<Pos2>,
+        touched: bool,
+        clicked: bool,
+        menu_click: bool,
+        middle: bool,
+        scroll: f32,
+        now: f64,
+    ) {
+        if self.tasks.covered() || self.tasks.recovery.is_some() {
+            let on_row = match target {
+                Some(Target::MenuItem(index)) => Some(index),
+                _ => None,
+            };
+            if let Some(index) = on_row.filter(|_| touched || clicked) {
+                if let Some(sheet) = &mut self.tasks.sheet {
+                    sheet.on_yes = index == 1 || sheet.order.is_none();
+                } else if let Some(menu) = &mut self.tasks.menu {
+                    menu.focus = index;
+                } else if let Some(recovery) = &mut self.tasks.recovery {
+                    recovery.asked &= recovery.focus == index;
+                    recovery.focus = index;
+                }
+            }
+            if on_row.is_some() && clicked {
+                self.enter_repeats = false;
+                self.tasks_act(Nav::Accept, ctx, now);
+            } else if (clicked || menu_click)
+                && target != Some(Target::PowerMenu)
+                && self.tasks.covered()
+            {
+                self.tasks.menu = None;
+                self.tasks.sheet = None;
+            } else {
+                return;
+            }
+            if !menu_click {
+                return;
+            }
+        }
+        if scroll != 0.0 {
+            self.wheel -= scroll;
+            let steps = (self.wheel / super::WHEEL_STEP).trunc();
+            self.wheel -= steps * super::WHEEL_STEP;
+            let last = self.tasks.rows.len().saturating_sub(ROOM);
+            self.tasks.first = self
+                .tasks
+                .first
+                .saturating_add_signed(steps as isize)
+                .min(last);
+            self.tasks.free = true;
+            ctx.request_repaint();
+        }
+        let Some(Target::Item(index)) = target else {
+            return;
+        };
+        if let Some(page) = index.checked_sub(PAGES).and_then(|at| Page::ALL.get(at)) {
+            if clicked {
+                self.tasks.show(*page);
+                self.tasks.focus = Spot::Pages;
+            }
+            return;
+        }
+        if index == PAUSE {
+            if clicked {
+                self.pause_tasks(now);
+            }
+            return;
+        }
+        if let Some(sort) = index.checked_sub(HEADS).and_then(|at| Sort::ALL.get(at)) {
+            if clicked {
+                self.tasks.sort_by(*sort);
+            }
+            return;
+        }
+        let Some(row) = self.tasks.rows.get(index) else {
+            return;
+        };
+        let (id, holds) = (row.id, row.open.is_some());
+        if !(touched || clicked || menu_click || middle) {
+            return;
+        }
+        self.tasks.focus = Spot::Row(id);
+        let Some(pos) = pos else { return };
+        let on_close = self
+            .tasks
+            .closes
+            .iter()
+            .any(|(of, rect)| *of == id && rect.contains(pos));
+        let at_start = self
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Item(index) && pos.x < hit.rect.left() + 26.0);
+        if middle || (clicked && on_close) {
+            self.close_task(ctx, now);
+        } else if menu_click {
+            self.open_task_menu(Some(pos));
+        } else if clicked && holds && at_start {
+            self.tasks.unfold(None);
+        } else if clicked {
+            self.enter_repeats = false;
+            self.tasks_act(Nav::Accept, ctx, now);
+        }
+    }
+
+    /// The keys that work on the tab, for the footer.
+    pub(super) fn tasks_hints(&self) -> Vec<(&'static str, &'static str, &'static str)> {
+        let (choose, close, back) = (
+            ("A", "Enter", "Choose"),
+            ("B", "Esc", "Close panel"),
+            ("B", "Esc", "Back"),
+        );
+        if self.tasks.covered() {
+            return vec![choose, back];
+        }
+        if self.tasks.recovery.is_some() {
+            return vec![choose, ("B", "Esc", "Return")];
+        }
+        let sort = ("L3", "F3", "Sort");
+        match self.tasks.row().map(|row| row.id) {
+            Some(Id::App(_)) if self.tasks.page == Page::Apps => vec![
+                ("A", "Enter", "Switch to"),
+                ("X", "Del", "Close"),
+                ("LT", "Shift+Del", "End task"),
+                ("\u{2261}", "Shift+F10", "More"),
+                sort,
+            ],
+            Some(Id::Window(..)) => vec![
+                ("A", "Enter", "Switch to"),
+                ("X", "Del", "Close window"),
+                close,
+            ],
+            Some(Id::System) => vec![("A", "Enter", "Show or hide"), sort, close],
+            Some(_) => vec![
+                ("A", "Enter", "Options"),
+                ("LT", "Shift+Del", "End task"),
+                sort,
+                close,
+            ],
+            None => vec![("D-pad", "\u{2190} \u{2192}", "Page"), close],
+        }
+    }
+
+    /// What has the focus, for the control hook's report.
+    pub(super) fn tasks_focused_name(&self) -> Option<String> {
+        let tab = &self.tasks;
+        if let Some(sheet) = &tab.sheet {
+            let on = if sheet.on_yes { sheet.yes } else { "Cancel" };
+            return Some(format!(
+                "Sheet: {} [{on}] {}",
+                sheet.title,
+                sheet.text.replace('\n', " | ")
+            ));
+        }
+        if let Some(menu) = &tab.menu {
+            return Some(format!("Menu: {}", menu.rows.get(menu.focus)?.1));
+        }
+        if let Some(recovery) = &tab.recovery {
+            let way = self.ways().get(recovery.focus).copied();
+            return Some(format!(
+                "Recovery: {} {way:?} asked={}",
+                recovery.name, recovery.asked
+            ));
+        }
+        let Some(row) = tab.row() else {
+            return Some(format!("Page {}", tab.page.title()));
+        };
+        Some(format!(
+            "{} | {} | {} rows",
+            row.name,
+            row.note,
+            tab.rows.len()
+        ))
+    }
+
+    // ----- its settings ---------------------------------------------------
+
+    pub(super) fn tasks_rows(&self) -> Vec<(DesktopAction, DesktopRow)> {
+        let works = crate::hotkeys::tasks_keys_work();
+        let key = |title: &'static str, chord: &str, works: bool| {
+            let shown = match crate::hotkeys::canonical(chord) {
+                None => "Off".to_owned(),
+                Some(chord) if works || self.launch.control.is_some() => chord,
+                Some(chord) => format!("{chord}, taken by another program"),
+            };
+            DesktopRow {
+                title: title.into(),
+                on: None,
+                value: Some(shown.into()),
+                disabled: false,
+            }
+        };
+        let every = REFRESH
+            .iter()
+            .find(|(ms, _)| *ms == self.settings.tasks_refresh_ms);
+        vec![
+            (
+                DesktopAction::TasksKey(Shortcut::Tasks),
+                key("   Open Tasks", &self.settings.tasks_hotkey, works[0]),
+            ),
+            (
+                DesktopAction::TasksKey(Shortcut::Recovery),
+                key(
+                    "   When a game hangs",
+                    &self.settings.recovery_hotkey,
+                    works[1],
+                ),
+            ),
+            (
+                DesktopAction::TasksRefresh,
+                DesktopRow {
+                    title: "   Look again".into(),
+                    on: None,
+                    value: Some(every.map_or("Custom", |(_, name)| name).into()),
+                    disabled: false,
+                },
+            ),
+        ]
+    }
+
+    pub(super) fn change_tasks(&mut self, action: DesktopAction, now: f64) {
+        match action {
+            DesktopAction::Tasks => {
+                self.settings.tasks = !self.settings.tasks;
+                self.browse.tasks = self.settings.tasks;
+                if self.settings.tasks {
+                    self.say("Tasks has its own screen on the rail", now);
+                }
+            }
+            DesktopAction::TasksKey(shortcut) => {
+                let chord = match shortcut {
+                    Shortcut::Tasks => &mut self.settings.tasks_hotkey,
+                    Shortcut::Recovery => &mut self.settings.recovery_hotkey,
+                };
+                *chord = shortcut.next(chord);
+            }
+            DesktopAction::TasksRefresh => {
+                let at = REFRESH
+                    .iter()
+                    .position(|(ms, _)| *ms == self.settings.tasks_refresh_ms);
+                self.settings.tasks_refresh_ms =
+                    REFRESH[at.map_or(1, |at| (at + 1) % REFRESH.len())].0;
+            }
+            _ => return,
+        }
+        self.save_settings();
+        if self.launch.control.is_none() {
+            crate::hotkeys::set_tasks_keys(chords(&self.settings));
+        }
+    }
+
+    // ----- the recovery page ----------------------------------------------
+
+    /// Opens the panel on the tab, as its shortcut asks; pressed again
+    /// while the tab shows, it closes.
+    pub(super) fn open_on_tasks(&mut self, ctx: &egui::Context, front: Option<isize>) {
+        if !self.settings.tasks {
+            return;
+        }
+        let there = self.shell.wants_open() && self.browse.screen == Screen::Tasks;
+        if there && front.is_none() && self.tasks.recovery.is_none() {
+            return self.close(true);
+        }
+        if let Some(win) = &self.win {
+            win.show_quietly();
+        }
+        // A test copy never takes the keyboard from the program in use.
+        let real = self.launch.control.is_none();
+        if !self.shell.wants_open() {
+            self.open_with(ctx, real);
+        } else if let Some(win) = self.win.as_ref().filter(|_| real) {
+            win.take_focus();
+        }
+        self.go(Screen::Tasks, ctx);
+        self.opened_by_hover = false;
+        let own = self.win.as_ref().map_or(0, |win| win.raw());
+        let Some(front) = front else { return };
+        // Over a window that hangs, Windows lays a picture of its own.
+        let front = tasks::read::behind(front);
+        // From the panel itself, it is about what was in front before.
+        let front = match front == own {
+            true => self.win.as_ref().map_or(0, |win| win.previous_foreground()),
+            false => front,
+        };
+        let process = window::process_id(front);
+        let nothing = process == 0
+            || process == std::process::id()
+            || super::fullscreen::is_shell_class(&window::class_name(front));
+        if nothing {
+            return self.say("No app was in front", self.time);
+        }
+        let path = window::program_of(process);
+        let program = window::file_name(&path);
+        let title = window::title(front);
+        let name = match game_of(&self.content.all_games, &path) {
+            Some(game) => game.name.clone(),
+            None if title.is_empty() => crate::profiles::program_title(&program),
+            None => title,
+        };
+        self.tasks.recovery = Some(Recovery {
+            window: front,
+            process,
+            key: None,
+            name,
+            path,
+            focus: 0,
+            asked: false,
+        });
+    }
+
+    fn ways(&self) -> Vec<Way> {
+        let mut ways = vec![Way::Return, Way::Close, Way::End];
+        let path = self
+            .tasks
+            .recovery
+            .as_ref()
+            .map_or("", |recovery| &recovery.path);
+        if self.way_to_start(path).is_some() {
+            ways.push(Way::Restart);
+        }
+        ways.push(Way::TaskManager);
+        ways
+    }
+
+    fn act_in_recovery(&mut self, nav: Nav, ctx: &egui::Context, now: f64) {
+        let ways = self.ways();
+        let Some(recovery) = &mut self.tasks.recovery else {
+            return;
+        };
+        let (at, name) = (recovery.window, recovery.name.clone());
+        match nav {
+            Nav::Up => {
+                recovery.focus = recovery.focus.saturating_sub(1);
+                recovery.asked = false;
+            }
+            Nav::Down => {
+                recovery.focus = (recovery.focus + 1).min(ways.len() - 1);
+                recovery.asked = false;
+            }
+            Nav::Back if recovery.asked => recovery.asked = false,
+            Nav::Back => self.switch_to_task(ctx, name, at),
+            Nav::Accept if !self.enter_repeats => {
+                let way = ways[recovery.focus.min(ways.len() - 1)];
+                match way {
+                    Way::Return => return self.switch_to_task(ctx, name, at),
+                    Way::TaskManager if self.launch.control.is_some() => {
+                        return self.say("A test copy does not open Task Manager", now);
+                    }
+                    Way::TaskManager => {
+                        return match launch::open_task_manager() {
+                            Ok(()) => self.close(false),
+                            Err(error) => self.complain(error, now),
+                        };
+                    }
+                    _ => {}
+                }
+                let path = recovery.path.clone();
+                let Some(app) = self.tasks.recovered().cloned() else {
+                    return self.complain(format!("{name} is no longer running"), now);
+                };
+                let key = Some(app.main().key);
+                match way {
+                    Way::Close if app.windows.is_empty() => {
+                        self.complain(format!("{name} has no window to close"), now);
+                    }
+                    Way::Close => self.give(ctx, key, name, Order::Close(closing(&app, None))),
+                    Way::Restart => {
+                        if let Some(start) = self.way_to_start(&path) {
+                            self.give(ctx, key, name, Order::Restart(closing(&app, None), start));
+                        }
+                    }
+                    Way::End => {
+                        if let Some(why) = app.main().facts.never {
+                            return self.complain(
+                                format!("Tiddy does not end {name}: {}", why.text()),
+                                now,
+                            );
+                        }
+                        let Some(recovery) = &mut self.tasks.recovery else {
+                            return;
+                        };
+                        if !std::mem::replace(&mut recovery.asked, true) {
+                            return;
+                        }
+                        recovery.asked = false;
+                        let ends = app
+                            .own()
+                            .into_iter()
+                            .filter(|one| one.facts.never.is_none());
+                        let ends = ends.map(Chosen::from).collect();
+                        self.give(ctx, key, name, Order::End(ends));
+                    }
+                    Way::Return | Way::TaskManager => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ----- drawing --------------------------------------------------------
+
+    pub(super) fn draw_tasks(&mut self, frame: &Frame<'_>, card: Rect) {
+        let painter = frame.clipped();
+        let theme = frame.theme;
+        let area = frame.area;
+        let title = if self.tasks.recovery.is_some() {
+            "Was in front"
+        } else {
+            "Tasks"
+        };
+        w::text(
+            &painter,
+            Pos2::new(area.left(), area.top() + 14.0),
+            Align2::LEFT_CENTER,
+            title,
+            w::font(type_size::TITLE, Weight::Semibold),
+            frame.c(theme.ink),
+        );
+        self.tasks.closes.clear();
+        if self.tasks.recovery.is_some() {
+            return self.draw_recovery(frame);
+        }
+        self.draw_task_pages(frame);
+        if self.tasks.view.is_none() {
+            return;
+        }
+        if self.tasks.page == Page::Overview {
+            self.draw_overview(frame);
+        } else {
+            self.draw_task_list(frame);
+            self.draw_totals(frame);
+        }
+        self.draw_task_menu(frame, card);
+        self.draw_task_sheet(frame, card);
+    }
+
+    fn draw_task_pages(&mut self, frame: &Frame<'_>) {
+        let painter = frame.clipped();
+        let theme = frame.theme;
+        let size = Vec2::new(98.0, 30.0);
+        let y = frame.area.top() + 14.0;
+        let mut button =
+            |right: f32, width: f32, name: &str, on: bool, focused: bool, target: usize| {
+                let rect = Rect::from_min_size(
+                    Pos2::new(right - width, y - size.y / 2.0),
+                    Vec2::new(width, size.y),
+                );
+                painter.rect_filled(
+                    rect,
+                    radius::ROW,
+                    frame.c(if on { theme.selected } else { theme.raised }),
+                );
+                row_edge(&painter, frame, rect, if focused { 1.0 } else { 0.0 });
+                w::text(
+                    &painter,
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    name,
+                    w::font(type_size::NOTE, Weight::Semibold),
+                    frame.c(if on { theme.ink } else { theme.mid }),
+                );
+                self.hits.push(Hit {
+                    rect,
+                    target: Target::Item(target),
+                });
+            };
+        let mut right = frame.area.right();
+        for (place, page) in Page::ALL.into_iter().enumerate().rev() {
+            let chosen = self.tasks.page == page;
+            button(
+                right,
+                size.x,
+                page.title(),
+                chosen,
+                chosen && self.tasks.focus == Spot::Pages,
+                PAGES + place,
+            );
+            right -= size.x + 6.0;
+        }
+        let paused = self.tasks.paused;
+        button(
+            right - 12.0,
+            72.0,
+            if paused { "Paused" } else { "Pause" },
+            paused,
+            false,
+            PAUSE,
+        );
+    }
+
+    fn draw_task_list(&mut self, frame: &Frame<'_>) {
+        let painter = frame.clipped();
+        let theme = frame.theme;
+        let area = frame.area;
+        let tab = &mut self.tasks;
+        let small = || w::font(type_size::SMALL, Weight::Regular);
+        let at = match tab.focus {
+            Spot::Row(id) => tab.rows.iter().position(|row| row.id == id),
+            Spot::Pages => None,
+        };
+        let last = tab.rows.len().saturating_sub(ROOM);
+        tab.first = match at {
+            Some(at) if !tab.free => tab.first.min(at).max((at + 1).saturating_sub(ROOM)),
+            _ => tab.first,
+        }
+        .min(last);
+
+        // The columns' names, which sort by them.
+        let y = area.top() + 43.0;
+        let mut head = |at: Pos2, anchor: Align2, name: &str, sort: Sort| {
+            let on = tab.sort == sort;
+            let name = match (on, tab.turned) {
+                (true, true) => format!("{name} \u{2191}"),
+                (true, false) => format!("{name} \u{2193}"),
+                _ => name.to_owned(),
+            };
+            let colour = frame.c(if on { theme.ink } else { theme.mid });
+            let drawn = w::text(&painter, at, anchor, &name, small(), colour);
+            let place = Sort::ALL.iter().position(|one| *one == sort).unwrap_or(0);
+            self.hits.push(Hit {
+                rect: drawn.expand2(Vec2::new(8.0, 5.0)),
+                target: Target::Item(HEADS + place),
+            });
+        };
+        let name = match (tab.rows.len() > ROOM, tab.query.is_empty()) {
+            (true, _) => format!("Name \u{b7} {} rows", tab.rows.len()),
+            _ => "Name".to_owned(),
+        };
+        head(
+            Pos2::new(area.left() + 14.0, y),
+            Align2::LEFT_CENTER,
+            &name,
+            Sort::Name,
+        );
+        for (sort, name, from_end) in COLUMNS {
+            head(
+                Pos2::new(area.right() - from_end, y),
+                Align2::RIGHT_CENTER,
+                name,
+                sort,
+            );
+        }
+
+        if tab.rows.is_empty() {
+            let text = if tab.query.is_empty() {
+                "No app has a window open."
+            } else {
+                "Nothing that runs has that name."
+            };
+            let at = Pos2::new(area.left() + 14.0, area.top() + TOP + 20.0);
+            w::text(
+                &painter,
+                at,
+                Align2::LEFT_CENTER,
+                text,
+                w::font(type_size::BODY, Weight::Regular),
+                frame.c(theme.mid),
+            );
+        }
+        let moment = tab.view.as_ref().map_or(0, |view| view.at);
+        for (place, (index, row)) in tab
+            .rows
+            .iter()
+            .enumerate()
+            .skip(tab.first)
+            .take(ROOM)
+            .enumerate()
+        {
+            let min = Pos2::new(area.left(), area.top() + TOP + place as f32 * STEP);
+            let rect = Rect::from_min_size(min, Vec2::new(area.width(), ROW));
+            let focused = at == Some(index);
+            let key = w::key("task", place);
+            let f = self
+                .springs
+                .value(key, if focused { 1.0 } else { 0.0 }, frame.dt);
+            let within = matches!(row.id, Id::Window(..) | Id::Process(..));
+            if !within || f > 0.0 {
+                painter.rect_filled(
+                    rect,
+                    radius::ROW,
+                    frame.c(lerp_color(theme.raised, theme.selected, f)),
+                );
+            }
+            row_edge(&painter, frame, rect, f);
+            self.hits.push(Hit {
+                rect,
+                target: Target::Item(index),
+            });
+            let middle = rect.center().y;
+            let left = rect.left();
+            if let Some(open) = row.open {
+                chevron(
+                    &painter,
+                    Pos2::new(left + 13.0, middle),
+                    open,
+                    frame.c(theme.mid),
+                );
+            }
+            if !row.icon.as_os_str().is_empty() {
+                let bounds =
+                    Rect::from_center_size(Pos2::new(left + 38.0, middle), Vec2::splat(22.0));
+                if let Some(icon) = self
+                    .images
+                    .icon(frame.ui.ctx(), &row.icon, frame.icon_cache)
+                {
+                    w::image_fill(
+                        &painter,
+                        &icon,
+                        bounds,
+                        4.0,
+                        Color32::WHITE.gamma_multiply(frame.alpha),
+                    );
+                }
+            }
+            let start = left + if row.id == Id::System { 28.0 } else { 58.0 };
+            let has_figures = row.load != Load::default() || row.born != 0;
+            let room = rect.right() - start - if has_figures { FIGURES } else { 48.0 };
+            let weight = if within {
+                Weight::Regular
+            } else {
+                Weight::Semibold
+            };
+            let (up, down) = if row.note.is_empty() {
+                (0.0, 0.0)
+            } else {
+                (-8.0, 9.0)
+            };
+            let at_name = Pos2::new(start, middle + up);
+            w::text_elided(
+                &painter,
+                at_name,
+                room,
+                &row.name,
+                w::font(type_size::NOTE, weight),
+                frame.c(theme.ink),
+            );
+            let note = frame.c(if row.hung { AMBER } else { theme.mid });
+            w::text_elided(
+                &painter,
+                Pos2::new(start, middle + down),
+                room,
+                &row.note,
+                w::font(11.5, Weight::Regular),
+                note,
+            );
+            if has_figures {
+                for (sort, _, from_end) in COLUMNS {
+                    let text = figure(sort, &row.load, row.born, moment);
+                    let strong = sort == tab.sort;
+                    w::text(
+                        &painter,
+                        Pos2::new(rect.right() - from_end, middle),
+                        Align2::RIGHT_CENTER,
+                        &text,
+                        w::font(
+                            type_size::SMALL,
+                            if strong {
+                                Weight::Semibold
+                            } else {
+                                Weight::Regular
+                            },
+                        ),
+                        frame.c(if strong { theme.ink } else { theme.mid }),
+                    );
+                }
+            }
+            let closes = matches!(row.id, Id::Window(..))
+                || (matches!(row.id, Id::App(_)) && tab.page == Page::Apps);
+            if closes {
+                let button = Rect::from_center_size(
+                    Pos2::new(rect.right() - 18.0, middle),
+                    Vec2::splat(30.0),
+                );
+                let arm = 4.5;
+                let stroke =
+                    egui::Stroke::new(1.4, frame.c(if focused { theme.ink } else { theme.low }));
+                let c = button.center();
+                painter.line_segment([c - Vec2::splat(arm), c + Vec2::splat(arm)], stroke);
+                painter.line_segment([c + Vec2::new(-arm, arm), c + Vec2::new(arm, -arm)], stroke);
+                tab.closes.push((row.id, button));
+            }
+        }
+    }
+
+    /// One line on what the whole PC uses, under the list.
+    fn draw_totals(&self, frame: &Frame<'_>) {
+        let Some(view) = &self.tasks.view else { return };
+        let totals = &view.totals;
+        let gb = |bytes: u64| format!("{:.1}", bytes as f64 / f64::from(1 << 30));
+        let mut parts = Vec::new();
+        parts.extend(totals.cpu.map(|cpu| format!("CPU {}", tasks::percent(cpu))));
+        parts.push(format!(
+            "Memory {} of {} GB",
+            gb(totals.memory.0),
+            gb(totals.memory.1)
+        ));
+        parts.extend(totals.gpu.map(|gpu| format!("GPU {}", tasks::percent(gpu))));
+        parts.extend(
+            totals
+                .gpu_memory
+                .map(|(used, all)| format!("Graphics memory {} of {} GB", gb(used), gb(all))),
+        );
+        w::text(
+            &frame.clipped(),
+            Pos2::new(frame.area.left(), frame.area.bottom() - 8.0),
+            Align2::LEFT_CENTER,
+            &parts.join("   \u{b7}   "),
+            w::font(type_size::SMALL, Weight::Regular),
+            frame.c(frame.theme.mid),
+        );
+    }
+
+    fn draw_overview(&self, frame: &Frame<'_>) {
+        let Some(view) = &self.tasks.view else { return };
+        let painter = frame.clipped();
+        let theme = frame.theme;
+        let area = frame.area;
+        let gap = 12.0;
+        let small = || w::font(type_size::SMALL, Weight::Regular);
+        let gb = |bytes: u64| bytes as f64 / f64::from(1 << 30);
+        let share = |(used, all): (u64, u64)| {
+            if all == 0 {
+                0.0
+            } else {
+                (used as f64 / all as f64 * 100.0) as f32
+            }
+        };
+        let of = |(used, all): (u64, u64)| format!("{:.1} of {:.1} GB", gb(used), gb(all));
+        let totals = &view.totals;
+        let tiles = [
+            ("Processor", totals.cpu, String::new()),
+            ("Memory", Some(share(totals.memory)), of(totals.memory)),
+            ("Graphics card", totals.gpu, String::new()),
+            (
+                "Graphics memory",
+                totals.gpu_memory.map(share),
+                totals.gpu_memory.map(of).unwrap_or_default(),
+            ),
+        ];
+        let width = (area.width() - gap * 3.0) / 4.0;
+        for (place, (name, value, note)) in tiles.into_iter().enumerate() {
+            let min = Pos2::new(
+                area.left() + place as f32 * (width + gap),
+                area.top() + 46.0,
+            );
+            let rect = Rect::from_min_size(min, Vec2::new(width, 104.0));
+            painter.rect_filled(rect, radius::ROW, frame.c(theme.raised));
+            let left = rect.left() + 14.0;
+            let say = |y: f32, text: &str, font: FontId, colour: Color32| {
+                w::text(
+                    &painter,
+                    Pos2::new(left, rect.top() + y),
+                    Align2::LEFT_CENTER,
+                    text,
+                    font,
+                    frame.c(colour),
+                );
+            };
+            say(20.0, name, small(), theme.mid);
+            let figure = value.map_or("Not known".to_owned(), |value| format!("{value:.0}%"));
+            say(47.0, &figure, w::font(24.0, Weight::Semibold), theme.ink);
+            say(72.0, &note, small(), theme.mid);
+            let track = Rect::from_min_size(
+                Pos2::new(left, rect.bottom() - 14.0),
+                Vec2::new(width - 28.0, 3.0),
+            );
+            painter.rect_filled(track, 1.5, frame.c(theme.line));
+            let mut filled = track;
+            filled.set_width(track.width() * value.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0);
+            painter.rect_filled(filled, 1.5, frame.c(frame.accent));
+        }
+        let y = area.top() + 172.0;
+        let processes = view.processes().count();
+        let counts = format!(
+            "{} open   \u{b7}   {} in the background   \u{b7}   {processes} processes in all",
+            count(view.apps.len(), "app", "apps"),
+            count(view.background.len(), "program", "programs"),
+        );
+        w::text(
+            &painter,
+            Pos2::new(area.left(), y),
+            Align2::LEFT_CENTER,
+            &counts,
+            small(),
+            frame.c(theme.mid),
+        );
+        let width = (area.width() - gap * 2.0) / 3.0;
+        for (place, (name, sort)) in [
+            ("Most processor", Sort::Cpu),
+            ("Most memory", Sort::Memory),
+            ("Most graphics", Sort::Gpu),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let left = area.left() + place as f32 * (width + gap);
+            w::text(
+                &painter,
+                Pos2::new(left, y + 32.0),
+                Align2::LEFT_CENTER,
+                name,
+                w::font(type_size::BODY, Weight::Semibold),
+                frame.c(theme.ink),
+            );
+            let mut apps: Vec<_> = view.all().map(|app| (app, app.load())).collect();
+            apps.sort_by(|(a, a_load), (b, b_load)| {
+                let a = (a.name(), a_load, a.main().key.born);
+                tasks::order(sort, false, a, (b.name(), b_load, b.main().key.born))
+            });
+            for (row, (app, load)) in apps.iter().take(7).enumerate() {
+                let y = y + 60.0 + row as f32 * 27.0;
+                let figure = figure(sort, load, 0, 0);
+                w::text_elided(
+                    &painter,
+                    Pos2::new(left, y),
+                    width - 74.0,
+                    app.name(),
+                    small(),
+                    frame.c(theme.ink),
+                );
+                let end = Pos2::new(left + width - 8.0, y);
+                w::text(
+                    &painter,
+                    end,
+                    Align2::RIGHT_CENTER,
+                    &figure,
+                    small(),
+                    frame.c(theme.mid),
+                );
+            }
+        }
+    }
+
+    fn draw_task_menu(&mut self, frame: &Frame<'_>, card: Rect) {
+        let Some(menu) = &self.tasks.menu else { return };
+        use crate::ui::theme::size;
+        const LINE: f32 = 32.0;
+        let extent = Vec2::new(
+            size::MENU_WIDTH,
+            size::MENU_PAD * 2.0 + LINE * menu.rows.len() as f32,
+        );
+        let mut room = card.shrink(10.0);
+        room.max.y = card.bottom() - size::FOOTER - 4.0;
+        let min = Pos2::new(
+            (menu.at.x + 2.0)
+                .min(room.right() - extent.x)
+                .max(room.left()),
+            (menu.at.y + 2.0)
+                .min(room.bottom() - extent.y)
+                .max(room.top()),
+        );
+        let sheet = Rect::from_min_size(min, extent);
+        let painter = frame.ui.painter();
+        panel::popup(painter, sheet, &frame.theme, frame.alpha);
+        self.hits.push(Hit {
+            rect: sheet,
+            target: Target::PowerMenu,
+        });
+        for (index, (_, title)) in menu.rows.iter().enumerate() {
+            let row = Rect::from_min_size(
+                sheet.min + Vec2::new(size::MENU_PAD, size::MENU_PAD + index as f32 * LINE),
+                Vec2::new(sheet.width() - size::MENU_PAD * 2.0, LINE),
+            );
+            panel::popup_row(
+                painter,
+                row,
+                title,
+                index == menu.focus,
+                false,
+                &frame.theme,
+                frame.accent,
+                frame.alpha,
+            );
+            self.hits.push(Hit {
+                rect: row,
+                target: Target::MenuItem(index),
+            });
+        }
+    }
+
+    fn draw_task_sheet(&mut self, frame: &Frame<'_>, card: Rect) {
+        let Some(sheet) = &self.tasks.sheet else {
+            return;
+        };
+        let painter = frame.ui.painter();
+        let theme = frame.theme;
+        let (width, pad) = (520.0, 22.0);
+        let text = painter.layout(
+            sheet.text.clone(),
+            w::font(type_size::NOTE, Weight::Regular),
+            frame.c(theme.mid),
+            width - pad * 2.0,
+        );
+        let tall = text.size().y.min(330.0);
+        let area = Rect::from_center_size(frame.area.center(), Vec2::new(width, tall + 128.0));
+        // What is under it steps back.
+        painter.rect_filled(
+            card.shrink(1.0),
+            radius::PANEL,
+            frame.c(Color32::from_black_alpha(120)),
+        );
+        panel::popup(painter, area, &theme, frame.alpha);
+        self.hits.push(Hit {
+            rect: area,
+            target: Target::PowerMenu,
+        });
+        w::text_elided(
+            painter,
+            Pos2::new(area.left() + pad, area.top() + 30.0),
+            width - pad * 2.0,
+            &sheet.title,
+            w::font(type_size::TITLE, Weight::Semibold),
+            frame.c(theme.ink),
+        );
+        let at = Pos2::new(area.left() + pad, area.top() + 56.0);
+        let clip = Rect::from_min_size(at, Vec2::new(width, tall));
+        painter
+            .with_clip_rect(clip)
+            .galley(at, text, frame.c(theme.mid));
+        let ends = matches!(sheet.order, Some((_, Order::End(_))));
+        let size = Vec2::new(128.0, 36.0);
+        let mut right = area.right() - pad;
+        let buttons = [(1, sheet.yes, true), (0, "Cancel", false)];
+        for (index, name, yes) in
+            buttons
+                .into_iter()
+                .take(if sheet.order.is_some() { 2 } else { 1 })
+        {
+            let rect = Rect::from_min_size(
+                Pos2::new(right - size.x, area.bottom() - pad - size.y),
+                size,
+            );
+            right -= size.x + 10.0;
+            let focused = sheet.on_yes == yes;
+            painter.rect_filled(
+                rect,
+                radius::ROW,
+                frame.c(if focused {
+                    theme.selected
+                } else {
+                    theme.raised
+                }),
+            );
+            row_edge(painter, frame, rect, if focused { 1.0 } else { 0.0 });
+            let colour = match (yes && ends, focused) {
+                (true, _) => RED,
+                (_, true) => theme.ink,
+                _ => theme.mid,
+            };
+            let font = w::font(type_size::BODY, Weight::Semibold);
+            w::text(
+                painter,
+                rect.center(),
+                Align2::CENTER_CENTER,
+                name,
+                font,
+                frame.c(colour),
+            );
+            self.hits.push(Hit {
+                rect,
+                target: Target::MenuItem(index),
+            });
+        }
+    }
+
+    fn draw_recovery(&mut self, frame: &Frame<'_>) {
+        let ways = self.ways();
+        let Some(recovery) = &self.tasks.recovery else {
+            return;
+        };
+        let painter = frame.clipped();
+        let theme = frame.theme;
+        let area = frame.area;
+        let app = self.tasks.recovered();
+        let at = self.tasks.view.as_ref().map_or(0, |view| view.at);
+        // The name and the icon are there before anything has been read.
+        let icon =
+            Rect::from_min_size(Pos2::new(area.left(), area.top() + 44.0), Vec2::splat(64.0));
+        if let Some(picture) =
+            self.images
+                .icon(frame.ui.ctx(), Path::new(&recovery.path), frame.icon_cache)
+        {
+            w::image_fill(
+                &painter,
+                &picture,
+                icon,
+                10.0,
+                Color32::WHITE.gamma_multiply(frame.alpha),
+            );
+        }
+        let left = icon.right() + 20.0;
+        let name = w::font(24.0, Weight::Semibold);
+        let at_name = Pos2::new(left, icon.top() + 18.0);
+        w::text_elided(
+            &painter,
+            at_name,
+            area.right() - left,
+            &recovery.name,
+            name,
+            frame.c(theme.ink),
+        );
+        let busy = app.and_then(|app| self.tasks.busy.get(&app.main().key).copied());
+        let (state, colour) = match (app, busy) {
+            _ if self.tasks.view.is_none() => ("Looking\u{2026}", theme.mid),
+            (_, Some(busy)) => (busy, theme.ink),
+            (None, _) => ("No longer running", theme.mid),
+            (Some(app), _) if app.hung() => ("Not responding. It may still be loading", AMBER),
+            (Some(_), _) => ("Responding", theme.mid),
+        };
+        let body = w::font(type_size::BODY, Weight::Regular);
+        w::text(
+            &painter,
+            Pos2::new(left, icon.top() + 46.0),
+            Align2::LEFT_CENTER,
+            state,
+            body.clone(),
+            frame.c(colour),
+        );
+        if let Some(app) = app {
+            let load = app.load();
+            let mut parts = vec![format!("PID {}", recovery.process)];
+            parts.extend(load.cpu.map(|cpu| format!("CPU {}", tasks::percent(cpu))));
+            parts.extend(
+                load.memory
+                    .map(|memory| format!("Memory {}", tasks::size(memory))),
+            );
+            parts.extend(load.gpu.map(|gpu| format!("GPU {}", tasks::percent(gpu))));
+            parts.push(format!(
+                "Running for {}",
+                tasks::age(app.main().key.born, at)
+            ));
+            let text = parts.join("   \u{b7}   ");
+            let at = Pos2::new(area.left(), icon.bottom() + 24.0);
+            w::text(
+                &painter,
+                at,
+                Align2::LEFT_CENTER,
+                &text,
+                w::font(type_size::SMALL, Weight::Regular),
+                frame.c(theme.mid),
+            );
+        }
+        for (index, way) in ways.iter().enumerate() {
+            let min = Pos2::new(area.left(), icon.bottom() + 48.0 + index as f32 * 58.0);
+            let rect = Rect::from_min_size(min, Vec2::new(area.width(), 52.0));
+            let focused = recovery.focus == index;
+            let f = self.springs.value(
+                w::key("recovery", index),
+                if focused { 1.0 } else { 0.0 },
+                frame.dt,
+            );
+            painter.rect_filled(
+                rect,
+                radius::ROW,
+                frame.c(lerp_color(theme.raised, theme.selected, f)),
+            );
+            row_edge(&painter, frame, rect, f);
+            let ends = app.map_or(1, |app| app.own().len());
+            let ends = format!(
+                "Ends {}. What is not saved is lost",
+                count(ends, "process", "processes")
+            );
+            let (title, note) = match way {
+                Way::Return => ("Return to it", "Goes back without changing anything"),
+                Way::Close => (
+                    "Close normally",
+                    "Asks it to close, as its close button does",
+                ),
+                Way::End if recovery.asked && focused => ("Press again to end it", ends.as_str()),
+                Way::End => ("End task", "Closes it by force. What is not saved is lost"),
+                Way::Restart => (
+                    "Restart",
+                    "Asks it to close, and starts it again once it is gone",
+                ),
+                Way::TaskManager => ("Open Windows Task Manager", ""),
+            };
+            let ink = if *way == Way::End { RED } else { theme.ink };
+            let middle = rect.center().y;
+            let bold = w::font(type_size::BODY, Weight::Semibold);
+            w::text(
+                &painter,
+                Pos2::new(rect.left() + 18.0, middle),
+                Align2::LEFT_CENTER,
+                title,
+                bold,
+                frame.c(ink),
+            );
+            let end = Pos2::new(rect.right() - 18.0, middle);
+            let small = w::font(type_size::SMALL, Weight::Regular);
+            w::text(
+                &painter,
+                end,
+                Align2::RIGHT_CENTER,
+                note,
+                small,
+                frame.c(theme.mid),
+            );
+            self.hits.push(Hit {
+                rect,
+                target: Target::MenuItem(index),
+            });
+        }
+    }
+}
+
+/// The mark before a row that holds others.
+fn chevron(painter: &egui::Painter, at: Pos2, open: bool, colour: Color32) {
+    let turn = |x: f32, y: f32| {
+        at + if open {
+            Vec2::new(y, x)
+        } else {
+            Vec2::new(x, y)
+        }
+    };
+    let points = vec![turn(-2.0, -4.0), turn(2.0, 0.0), turn(-2.0, 4.0)];
+    painter.add(egui::Shape::line(points, egui::Stroke::new(1.4, colour)));
+}
+
+/// What a column says. A dash is what Windows does not say.
+fn figure(sort: Sort, load: &Load, born: u64, now: u64) -> String {
+    let dash = || "\u{2013}".to_owned();
+    match sort {
+        Sort::Cpu => load.cpu.map_or_else(dash, tasks::percent),
+        Sort::Gpu => load.gpu.map_or_else(dash, tasks::percent),
+        Sort::Memory => load.memory.map_or_else(dash, tasks::size),
+        Sort::Io => load.io.map_or_else(dash, |io| match io {
+            0..1024 => "0".to_owned(),
+            1024..52_429 => "< 0.1 MB/s".to_owned(),
+            _ => format!("{}/s", tasks::size(io)),
+        }),
+        Sort::Age => tasks::age(born, now),
+        Sort::Name => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tasks::Window;
+    use crate::tasks::tests::one;
+
+    fn app(windows: &[(isize, &str)], processes: Vec<Process>) -> App {
+        let window = |(handle, title): &(isize, &str)| Window {
+            handle: *handle,
+            title: (*title).to_owned(),
+            hung: false,
+            minimized: false,
+        };
+        App {
+            windows: windows.iter().map(window).collect(),
+            processes,
+        }
+    }
+
+    fn tab() -> TasksTab {
+        let browser = vec![
+            one(10, 1, 5, r"C:\b\browser.exe"),
+            one(11, 10, 6, r"C:\b\browser.exe"),
+            one(12, 10, 7, r"C:\b\crash.exe"),
+        ];
+        let mut lsass = one(4, 1, 1, r"C:\w\lsass.exe");
+        std::sync::Arc::make_mut(&mut lsass.facts).never = Some(Why::Critical);
+        let mut tab = TasksTab {
+            view: Some(View {
+                apps: vec![
+                    app(&[(1, "News"), (2, "Mail")], browser),
+                    app(&[(3, "list.txt")], vec![one(20, 1, 8, r"C:\n\notes.exe")]),
+                ],
+                background: vec![
+                    app(&[], vec![one(30, 1, 9, r"C:\t\tray.exe")]),
+                    app(&[], vec![lsass]),
+                ],
+                ..View::default()
+            }),
+            ..TasksTab::default()
+        };
+        tab.fill();
+        tab
+    }
+
+    fn names(tab: &TasksTab) -> Vec<&str> {
+        tab.rows.iter().map(|row| row.name.as_str()).collect()
+    }
+
+    #[test]
+    fn an_app_opens_to_its_windows_and_processes_and_shuts_again() {
+        let mut tab = tab();
+        assert_eq!(names(&tab), ["browser.exe", "notes.exe"]);
+        assert_eq!(tab.rows[0].note, "2 windows \u{b7} 3 processes");
+        tab.focus = Spot::Row(tab.rows[0].id);
+        assert!(tab.unfold(Some(true)));
+        assert_eq!(names(&tab)[1..3], ["News", "Mail"]);
+        assert_eq!(tab.rows.len(), 7);
+        // From inside, the focus goes to the app when it shuts.
+        tab.walk(1);
+        tab.opened.clear();
+        tab.fill();
+        assert_eq!(tab.row().map(|row| row.name.as_str()), Some("browser.exe"));
+        // An app of one window and one process holds nothing.
+        tab.walk(1);
+        assert!(!tab.unfold(None));
+    }
+
+    #[test]
+    fn one_window_of_several_is_closed_alone() {
+        let tab = tab();
+        let browser = &tab.view.as_ref().expect("a view").apps[0];
+        let one = closing(browser, Some(2));
+        assert_eq!(
+            one.windows.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+            [2]
+        );
+        assert!(one.one_window);
+        let all = closing(browser, None);
+        assert_eq!((all.windows.len(), all.one_window), (2, false));
+        // The program beside it is not what must be gone before a restart.
+        assert_eq!(
+            all.app.iter().map(|one| one.key.id).collect::<Vec<_>>(),
+            [10, 11]
+        );
+    }
+
+    #[test]
+    fn a_search_finds_names_windows_and_numbers() {
+        let mut tab = tab();
+        for (query, found) in [
+            ("mail", vec!["browser.exe"]),
+            ("NOTES", vec!["notes.exe"]),
+            ("20", vec!["notes.exe"]),
+        ] {
+            tab.query = query.to_owned();
+            tab.searched();
+            assert_eq!(names(&tab), found, "{query}");
+        }
+        tab.query = "nothing".to_owned();
+        tab.searched();
+        assert_eq!((tab.rows.len(), tab.focus), (0, Spot::Pages));
+    }
+
+    #[test]
+    fn what_belongs_to_windows_is_set_apart_until_it_is_opened() {
+        let mut tab = tab();
+        tab.show(Page::Background);
+        assert_eq!(names(&tab), ["tray.exe", "Windows and services"]);
+        tab.focus = Spot::Row(Id::System);
+        assert!(tab.unfold(None));
+        assert_eq!(
+            names(&tab),
+            ["tray.exe", "Windows and services", "lsass.exe"]
+        );
+        tab.system = false;
+        tab.query = "lsass".to_owned();
+        tab.searched();
+        assert_eq!(names(&tab), ["Windows and services", "lsass.exe"]);
+    }
+
+    #[test]
+    fn the_same_column_twice_turns_the_order() {
+        let mut tab = tab();
+        tab.sort_by(Sort::Name);
+        assert_eq!(names(&tab), ["browser.exe", "notes.exe"]);
+        tab.sort_by(Sort::Name);
+        assert_eq!(names(&tab), ["notes.exe", "browser.exe"]);
+        tab.sort_by(Sort::Memory);
+        assert!(!tab.turned);
+    }
+
+    #[test]
+    fn a_sheet_names_every_process_and_says_when_it_does_not() {
+        let few = [
+            one(5, 0, 1, r"C:\a.exe"),
+            one(7, 0, 1, r"C:\b.exe"),
+            one(6, 0, 1, r"C:\a.exe"),
+        ];
+        assert_eq!(listing(few.iter()), "a.exe \u{b7} 5, 6\nb.exe \u{b7} 7");
+        let many: Vec<_> = (0..200).map(|id| one(id, 0, 1, r"C:\a.exe")).collect();
+        assert!(listing(many.iter()).ends_with("149 and 50 more"));
+    }
+
+    #[test]
+    fn a_shortcut_steps_through_its_choices_to_off_and_round_again() {
+        for shortcut in [Shortcut::Tasks, Shortcut::Recovery] {
+            let mut chord = shortcut.choices()[0].to_owned();
+            for choice in shortcut.choices() {
+                assert_eq!(crate::hotkeys::canonical(&chord).as_deref(), Some(*choice));
+                chord = shortcut.next(&chord);
+            }
+            assert_eq!(chord, "");
+            assert_eq!(shortcut.next(&chord), shortcut.choices()[0]);
+        }
+        let mut settings = Settings::default();
+        assert_eq!(chords(&settings), ["Ctrl+Shift+F10", "Ctrl+Shift+F12"]);
+        settings.tasks = false;
+        assert_eq!(chords(&settings), ["", ""]);
+    }
+
+    #[test]
+    fn a_game_is_known_by_its_folder_and_not_by_one_that_begins_alike() {
+        assert!(is_in(
+            r"C:\Games\Portal\bin\portal.exe",
+            Path::new(r"c:\games\portal")
+        ));
+        assert!(is_in(
+            r"C:\Games\Portal\portal.exe",
+            Path::new(r"C:\Games\Portal\")
+        ));
+        assert!(!is_in(
+            r"C:\Games\Portal 2\portal2.exe",
+            Path::new(r"C:\Games\Portal")
+        ));
+        assert!(!is_in(r"C:\a.exe", Path::new("")));
+    }
+}

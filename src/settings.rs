@@ -53,6 +53,16 @@ pub struct Settings {
     pub library_recent_first: bool,
     /// Draw the Library's covers smaller, eight across in place of six.
     pub small_covers: bool,
+    /// The Tasks tab: the programs that run, and closing them. While off,
+    /// it is not on the rail and its shortcuts are not taken.
+    pub tasks: bool,
+    /// Global hotkey that opens the Tasks tab. Empty for none.
+    pub tasks_hotkey: String,
+    /// Global hotkey that offers to close the program in front, for when it
+    /// hangs. Empty for none.
+    pub recovery_hotkey: String,
+    /// How often the Tasks tab looks while it is on screen.
+    pub tasks_refresh_ms: u64,
     /// Hide the pill whenever a full-screen program is in front, borderless
     /// ones included. The hotkey and the controller still bring it up.
     pub hide_over_games: bool,
@@ -206,6 +216,10 @@ impl Default for Settings {
             show_music: true,
             library_recent_first: false,
             small_covers: false,
+            tasks: true,
+            tasks_hotkey: "Ctrl+Shift+F10".to_owned(),
+            recovery_hotkey: "Ctrl+Shift+F12".to_owned(),
+            tasks_refresh_ms: 1000,
             hide_over_games: false,
             tray_icon: true,
             baseline_processes: 221,

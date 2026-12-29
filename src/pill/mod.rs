@@ -19,6 +19,7 @@ mod setup_page;
 pub mod shell;
 mod song;
 mod sound_tab;
+mod tasks_tab;
 pub mod state;
 
 use std::collections::HashSet;
@@ -169,6 +170,12 @@ enum DesktopAction {
     PeekKey(crate::peek::keys::Action),
     /// Settings: how large the panel is on the Peek tab.
     PeekSize,
+    /// Settings: the Tasks tab on or off.
+    Tasks,
+    /// Settings: one of its two shortcuts.
+    TasksKey(tasks_tab::Shortcut),
+    /// Settings: how often it looks.
+    TasksRefresh,
     /// Settings: one of the readings, shown or not.
     ShowGpuTemp,
     ShowCpuTemp,
@@ -464,6 +471,10 @@ pub struct PillApp {
     pointer_ignored: bool,
     /// The Sound tab, while it is on screen.
     sound: Option<sound_tab::SoundTab>,
+    /// The Tasks tab, which reads nothing unless it is on screen.
+    tasks: tasks_tab::TasksTab,
+    /// What the Tasks tab's hotkeys asked for.
+    tasks_asked: Receiver<hotkeys::Asked>,
     /// What others hear: the Sound tab's other page, and the sending.
     others: others::Others,
     /// The menu of a game or an app, while it is open.
@@ -579,10 +590,16 @@ impl PillApp {
             win.keep_surface_black();
         }
         let mut pad_input = None;
+        let (tasks_tx, tasks_asked) = channel();
         if let Some(win) = &win {
             // The exit hotkey closes Tiddy; the home hotkey and the
             // controller chord ask the pill to open or close.
-            let _ = hotkeys::spawn(win.clone(), &settings.home_hotkey, &settings.exit_hotkey);
+            // Those of the Tasks tab bring that up; a test copy leaves them
+            // to the Tiddy in use.
+            if launch.control.is_none() {
+                hotkeys::set_tasks_keys(tasks_tab::chords(&settings));
+            }
+            let _ = hotkeys::spawn(win.clone(), &settings.home_hotkey, &settings.exit_hotkey, tasks_tx);
             let (tx, rx) = channel();
             pad::spawn(win.clone(), tx, settings.chord_hold_ms);
             pad_input = Some(rx);
@@ -683,6 +700,8 @@ impl PillApp {
             peek_forced: None,
             pointer_ignored: false,
             sound: None,
+            tasks: tasks_tab::TasksTab::default(),
+            tasks_asked,
             others: others::Others::default(),
             item_menu: None,
             music: None,
@@ -725,6 +744,7 @@ impl PillApp {
         };
         app.place_tray_icon();
         let mut app = app;
+        app.browse.tasks = app.settings.tasks;
         if app.settings.peek {
             app.start_peek(&cc.egui_ctx);
         }
@@ -1258,6 +1278,7 @@ impl PillApp {
         // saved.
         self.rest_setup(self.time);
         self.item_menu = None;
+        self.tasks.leave();
         self.leave_hidden_page();
         self.admin_confirm.cancel();
         self.drop_admin_prompt();
@@ -2108,6 +2129,10 @@ impl PillApp {
                 },
             ));
         }
+        rows.push((DesktopAction::Tasks, switch("Tasks", self.settings.tasks)));
+        if self.settings.tasks {
+            rows.extend(self.tasks_rows());
+        }
         rows.push((DesktopAction::Peek, switch("Tiddy Peek", self.settings.peek)));
         if self.settings.peek {
             let status = self.peek.status();
@@ -2453,6 +2478,9 @@ impl PillApp {
                 self.save_settings();
                 self.peek.keys_changed(&self.settings);
             }
+            DesktopAction::Tasks | DesktopAction::TasksKey(_) | DesktopAction::TasksRefresh => {
+                self.change_tasks(action, now);
+            }
             DesktopAction::PeekSize => {
                 let all = crate::settings::PeekSize::ALL;
                 let next = (self.settings.peek_size.index() + 1) % all.len();
@@ -2634,6 +2662,11 @@ impl PillApp {
         if self.item_menu.is_some() {
             return self.act_in_item_menu(nav, ctx, now);
         }
+        // What lies over the Tasks list has every key to itself.
+        let on_tasks = self.browse.screen == Screen::Tasks && !self.browse.power_open();
+        if on_tasks && self.tasks.covered() {
+            return self.tasks_act(nav, ctx, now);
+        }
         if matches!(nav, Nav::Next | Nav::Prev) {
             self.moving_pin = false;
             return match self.browse.bumper(nav == Nav::Next) {
@@ -2753,6 +2786,7 @@ impl PillApp {
                 }
             }
             Screen::Sound => self.sound_act(nav, now),
+            Screen::Tasks => self.tasks_act(nav, ctx, now),
             Screen::Peek => {
                 let after = self.peek.act(nav, &self.data_dir);
                 self.peek_after(after, now);
@@ -2839,6 +2873,7 @@ impl PillApp {
             }
         }
         self.leave_setup(self.time);
+        self.tasks.leave();
         self.close_item_menu();
         if screen != self.browse.screen {
             self.springs.reset(widgets::key("tab-fade", 0), 0.0);
@@ -2943,6 +2978,7 @@ impl PillApp {
         }
         // Notes being typed keep it open too.
         if self.opened_by_hover
+            && !(self.browse.screen == Screen::Tasks && self.tasks.holds())
             && !self.writing_notes()
             && !self.dragging_volume()
             && self.shell.phase() == Phase::Open {
@@ -3016,6 +3052,8 @@ impl PillApp {
         let mut pin_steps: Vec<isize> = Vec::new();
         let mut pasted: Option<String> = None;
         let mut paste_chord = false;
+        let mut find = false;
+        let tasks = self.browse.screen == Screen::Tasks && self.setup.is_none();
         let searching = self.browse.screen == Screen::Home && self.setup.is_none();
         let arranging = searching
             && self.query.is_empty()
@@ -3063,7 +3101,11 @@ impl PillApp {
                     }
                 }
             }
-            let (enter, delete) = if ctrl {
+            let (enter, delete) = if tasks {
+                // Delete closes, and with Shift it ends. Neither pins.
+                let ends = i.modifiers.shift;
+                (Nav::Accept, if ends { Nav::AlwaysAdmin } else { Nav::Hide })
+            } else if ctrl {
                 (Nav::Admin, Nav::AlwaysAdmin)
             } else {
                 (Nav::Accept, Nav::Menu)
@@ -3083,7 +3125,7 @@ impl PillApp {
                 (Key::F6, Nav::Setup),
             ] {
                 let arrow = matches!(nav, Nav::Left | Nav::Right | Nav::Up | Nav::Down);
-                let taken = arrow
+                let taken = (tasks && key == Key::F2) || arrow
                     && (alt_moves || (song_keys && matches!(nav, Nav::Left | Nav::Right)));
                 if i.key_pressed(key) && !(nav == Nav::Cover && own_cover) && !taken {
                     actions.push(nav);
@@ -3091,6 +3133,7 @@ impl PillApp {
             }
             // The keyboard's own way to ask for an item's menu.
             menu_key = i.modifiers.shift && i.key_pressed(Key::F10);
+            find = tasks && i.modifiers.ctrl && i.key_pressed(Key::F);
             if i.key_pressed(Key::Tab) {
                 actions.push(if i.modifiers.shift {
                     Nav::Prev
@@ -3123,7 +3166,7 @@ impl PillApp {
         // field takes typing: Home's search, or a Peek field being edited.
         let field_limit = if self.menu_open() {
             None
-        } else if searching {
+        } else if searching || (tasks && self.tasks.takes_text()) {
             Some(SEARCH_LIMIT)
         } else if self.browse.screen == Screen::Peek {
             self.peek.field_limit()
@@ -3174,6 +3217,14 @@ impl PillApp {
             self.result_focus = 0;
             self.update_results();
         }
+        if tasks && !self.menu_open() && self.tasks.takes_text() {
+            if find {
+                self.search_tasks();
+            }
+            if !typed.is_empty() || erase {
+                self.tasks.type_text(&typed, erase, SEARCH_LIMIT);
+            }
+        }
         // While Peek's field is open, typing goes into it and only Enter
         // and Esc act.
         if self.browse.screen == Screen::Peek
@@ -3186,9 +3237,13 @@ impl PillApp {
         if menu_key && !self.menu_open() {
             self.pad_last = false;
             self.opened_by_hover = false;
-            // Beside the item, where it was last drawn.
-            let at = self.focused_hit().unwrap_or_else(|| ctx.content_rect().center());
-            self.open_item_menu(at);
+            if tasks {
+                self.task_menu_key();
+            } else {
+                // Beside the item, where it was last drawn.
+                let at = self.focused_hit().unwrap_or_else(|| ctx.content_rect().center());
+                self.open_item_menu(at);
+            }
         }
         for action in actions {
             self.pad_last = false;
@@ -3247,6 +3302,7 @@ impl PillApp {
         let target = pos.and_then(|pos| hit::target_at(&self.hits, pos));
         if clicked && target == Some(Target::Power) {
             self.close_item_menu();
+            self.tasks.leave();
             if self.browse.power_open() {
                 self.browse.close_power();
             } else {
@@ -3305,6 +3361,10 @@ impl PillApp {
         if self.setup.is_some() && !matches!(target, Some(Target::Tab(_))) {
             let touched = moved || clicked || menu_click;
             return self.setup_pointer(target, pos, touched, clicked, menu_click, scroll, now);
+        }
+        if self.browse.screen == Screen::Tasks && !matches!(target, Some(Target::Tab(_))) {
+            let touched = moved || clicked || menu_click;
+            return self.tasks_pointer(ctx, target, pos, touched, clicked, menu_click, hide_click, scroll, now);
         }
         if self.browse.screen == Screen::Sound && !matches!(target, Some(Target::Tab(_))) {
             self.sound_pointer(ctx, target, moved || clicked, clicked, now);
@@ -3367,7 +3427,7 @@ impl PillApp {
                 Screen::Apps => self.browse.apps.focus = index,
                 Screen::Optimize => self.optimize.focus_on(index),
                 Screen::Peek => self.peek.focus_on(index),
-                Screen::Sound | Screen::Music => {}
+                Screen::Sound | Screen::Tasks | Screen::Music => {}
                 Screen::Desktop | Screen::Settings => {
                     if let Some((action, _)) = self.list_rows().get(index) {
                         self.set_list_focus(*action);
@@ -3624,6 +3684,11 @@ impl PillApp {
                 .collect(),
             Screen::Desktop => vec![key("A", "Enter", "Choose"), close],
             Screen::Music => vec![key("A", "Enter", "Type in Spotifast"), close],
+            Screen::Tasks => self
+                .tasks_hints()
+                .into_iter()
+                .map(|(on_pad, on_keys, does)| key(on_pad, on_keys, does))
+                .collect(),
             Screen::Sound => self
                 .sound_hints()
                 .into_iter()
@@ -3847,15 +3912,24 @@ impl PillApp {
         }
         // The search line, with the readings and the date before the clock.
         // A song takes the date's room, and gives way to a search.
-        let song = self.song().is_some() && (self.query.is_empty() || self.setup.is_some());
+        let query = if self.browse.screen == Screen::Tasks { &self.tasks.query } else { &self.query };
+        let song = self.song().is_some() && (query.is_empty() || self.setup.is_some());
         let date = clock.date_text();
         let taken_from = shell::header(
             painter,
             card,
             &theme,
             alpha,
-            if self.setup.is_some() { "" } else { &self.query },
-            self.browse.screen == Screen::Home && self.setup.is_none(),
+            match self.browse.screen {
+                _ if self.setup.is_some() => "",
+                Screen::Tasks => &self.tasks.query,
+                _ => &self.query,
+            },
+            match self.browse.screen {
+                Screen::Home if self.setup.is_none() => "Search, or type a command",
+                Screen::Tasks if self.tasks.takes_text() => "Search what is running",
+                _ => "Tiddy",
+            },
             stats_text.as_deref(),
             (!song).then_some(date.as_str()),
         );
@@ -3956,6 +4030,7 @@ impl PillApp {
                 &mut self.hits,
             ),
             Screen::Sound => self.draw_sound(&frame, now),
+            Screen::Tasks => self.draw_tasks(&frame, card),
             Screen::Peek | Screen::Music => {}
         }
         let (note, is_message) = self.note(now);
@@ -4130,6 +4205,7 @@ impl PillApp {
                 })
             }
             Screen::Sound => self.sound_focused_name(),
+            Screen::Tasks => self.tasks_focused_name(),
             Screen::Music => None,
             Screen::Peek => Some(format!("{:?}", self.peek.focused())),
             Screen::Desktop | Screen::Settings => {
@@ -4173,7 +4249,8 @@ impl PillApp {
     /// clicked or its menu used), `wakes` (how often each recurring source
     /// has run, to `wakes.txt`), `pointer off|on` (whether the real pointer
     /// counts), `song on|off` (made-up songs), `cable ready` (act as if the
-    /// virtual microphone were set up; nothing is sent) and `quit` (close this copy). A copy run through this hook
+    /// virtual microphone were set up; nothing is sent), `tasks [window]`
+    /// (the Tasks tab's shortcuts) and `quit` (close this copy). A copy run through this hook
     /// never starts a game or an app, and never carries out Sleep, Restart,
     /// Shut down or Sign out.
     fn run_control(&mut self, ctx: &egui::Context, progress: f32) {
@@ -4231,6 +4308,9 @@ impl PillApp {
                             "Home" => Some(Key::Home),
                             "End" => Some(Key::End),
                             "F2" => Some(Key::F2),
+                            "F3" => Some(Key::F3),
+                            "F4" => Some(Key::F4),
+                            "F" => Some(Key::F),
                             "F5" => Some(Key::F5),
                             "F6" => Some(Key::F6),
                             "M" => Some(Key::M),
@@ -4259,6 +4339,10 @@ impl PillApp {
                         ctx.request_repaint();
                     }
                     "cable" => self.others.pretend_ready(),
+                    // `tasks`: as if the Tasks shortcut were pressed;
+                    // `tasks <window>`: the recovery one, with that window
+                    // in front.
+                    "tasks" => self.open_on_tasks(ctx, rest.trim().parse().ok()),
                     "text" => self.control_events.push(egui::Event::Text(rest.to_owned())),
                     // `mouse move|down|up|right <x> <y>`, in points within the window: a
                     // pointer of the test's own. The real one is not moved.
@@ -4763,6 +4847,14 @@ impl eframe::App for PillApp {
         self.take_tray_commands(&ctx, now);
         self.handle_input(&ctx, window, now);
         self.follow_sound(&ctx, now);
+        while let Ok(asked) = self.tasks_asked.try_recv() {
+            hotkeys::answered();
+            self.open_on_tasks(&ctx, match asked {
+                hotkeys::Asked::Tasks => None,
+                hotkeys::Asked::Recovery(front) => Some(front),
+            });
+        }
+        self.follow_tasks(&ctx, now);
         self.follow_others(&ctx, now);
         self.follow_song(&ctx, now);
         self.follow_admin(now);

@@ -23,6 +23,8 @@ pub enum Icon {
     Peek,
     /// A loudspeaker.
     Sound,
+    /// A pulse: what the PC is busy with.
+    Tasks,
     /// Two notes.
     Music,
     /// A speaker that is off.
@@ -150,6 +152,14 @@ pub fn draw(painter: &Painter, icon: Icon, centre: Pos2, size: f32, colour: Colo
             line(&arc((12.4, 12.0), 4.2, -45.0, 45.0));
             line(&arc((12.4, 12.0), 7.8, -45.0, 45.0));
         }
+        Icon::Tasks => line(&[
+            (3.0, 12.6),
+            (7.4, 12.6),
+            (10.0, 5.4),
+            (14.0, 19.0),
+            (16.6, 12.6),
+            (21.0, 12.6),
+        ]),
         Icon::Music => {
             circle(7.2, 17.2, 2.6);
             circle(16.8, 15.2, 2.6);

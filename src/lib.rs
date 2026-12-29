@@ -37,6 +37,7 @@ pub mod spotifast_window;
 pub mod steam;
 pub mod store;
 pub mod taskbar;
+pub mod tasks;
 pub mod tray;
 pub mod trimmer;
 pub mod ui;

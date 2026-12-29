@@ -275,7 +275,9 @@ impl PillApp {
 
     /// Whether a menu, of an item or the Power button, has the input.
     pub(super) fn menu_open(&self) -> bool {
-        self.browse.power_open() || self.item_menu.is_some()
+        self.browse.power_open()
+            || self.item_menu.is_some()
+            || (self.browse.screen == Screen::Tasks && self.tasks.covered())
     }
 
     fn focus_menu_row(&mut self, index: usize) {
@@ -432,7 +434,7 @@ impl PillApp {
     }
 
     /// Opens the folder, with the owner's ordinary rights.
-    fn open_location(&mut self, folder: Option<&Path>, now: f64) {
+    pub(super) fn open_location(&mut self, folder: Option<&Path>, now: f64) {
         let Some(folder) = folder else {
             return;
         };
