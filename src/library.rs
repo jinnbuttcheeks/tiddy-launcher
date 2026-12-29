@@ -46,17 +46,19 @@ pub struct NewGame {
 
 /// Adds a game by hand and returns it.
 pub fn add_manual(dir: &Path, new: NewGame) -> Game {
-    let mut file: LibraryFile = store::load(dir, FILE);
-    let entry = ManualGame {
-        id: new_id(&file),
+    let mut entry = ManualGame {
+        id: String::new(),
         name: new.name,
         exe: new.exe,
         args: new.args,
         cover: new.cover,
         process_name: new.process_name,
     };
-    file.manual.push(entry.clone());
-    let _ = store::save(dir, FILE, &file);
+    let _ = store::change(dir, FILE, |file: &mut LibraryFile| {
+        entry.id = new_id(file);
+        file.manual.push(entry.clone());
+        true
+    });
     game_from_manual(&entry)
 }
 
@@ -181,29 +183,32 @@ pub fn manual_programs(dir: &Path) -> Vec<PathBuf> {
 
 /// Removes a hand-added game. Returns false if there was no such game.
 pub fn remove_manual(dir: &Path, id: &str) -> bool {
-    let mut file: LibraryFile = store::load(dir, FILE);
-    let before = file.manual.len();
-    file.manual.retain(|game| game.id != id);
-    if file.manual.len() == before {
-        return false;
-    }
-    file.hidden.retain(|hidden| hidden != id);
-    let _ = store::save(dir, FILE, &file);
-    true
+    let mut removed = false;
+    let _ = store::change(dir, FILE, |file: &mut LibraryFile| {
+        let before = file.manual.len();
+        file.manual.retain(|game| game.id != id);
+        removed = file.manual.len() != before;
+        if removed {
+            file.hidden.retain(|hidden| hidden != id);
+        }
+        removed
+    });
+    removed
 }
 
 /// Hides an entry from the library, or shows it again.
 pub fn set_hidden(dir: &Path, id: &str, hidden: bool) {
-    let mut file: LibraryFile = store::load(dir, FILE);
-    let position = file.hidden.iter().position(|entry| entry == id);
-    match (hidden, position) {
-        (true, None) => file.hidden.push(id.to_owned()),
-        (false, Some(index)) => {
-            file.hidden.remove(index);
+    let _ = store::change(dir, FILE, |file: &mut LibraryFile| {
+        let position = file.hidden.iter().position(|entry| entry == id);
+        match (hidden, position) {
+            (true, None) => file.hidden.push(id.to_owned()),
+            (false, Some(index)) => {
+                file.hidden.remove(index);
+            }
+            _ => return false,
         }
-        _ => return,
-    }
-    let _ = store::save(dir, FILE, &file);
+        true
+    });
 }
 
 /// Up to `n` games ordered by when they were last played, most recent first.

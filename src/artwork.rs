@@ -430,7 +430,10 @@ fn save_cover(data_dir: &Path, id: &str, appid: u32, address: &str) -> Option<St
     let folder = data_dir.join(FOLDER);
     std::fs::create_dir_all(&folder).ok()?;
     let name = file_name(id, appid);
-    std::fs::write(folder.join(&name), picture).ok()?;
+    // Under another name first, so that a cover cut short never shows.
+    let unfinished = folder.join(format!("{name}.tmp"));
+    std::fs::write(&unfinished, picture).ok()?;
+    std::fs::rename(unfinished, folder.join(&name)).ok()?;
     Some(name)
 }
 
@@ -498,14 +501,31 @@ pub fn apply(data_dir: &Path, games: &mut [Game]) {
     }
 }
 
+/// What came of looking for covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Fetched {
+    /// Some cover was downloaded.
+    pub any: bool,
+    /// Some game is to be looked up another time, for want of a network.
+    pub again: bool,
+}
+
 /// Looks up a cover for every game that has none and has not been looked
-/// up before. Returns whether any cover was downloaded. Slow: it talks to
-/// the network, so call it off the drawing thread.
-pub fn fetch_missing(data_dir: &Path, games: &[Game]) -> bool {
+/// up before. Slow: it talks to the network, so call it off the drawing
+/// thread.
+pub fn fetch_missing(data_dir: &Path, games: &[Game]) -> Fetched {
+    fetch_missing_with(data_dir, games, &search)
+}
+
+fn fetch_missing_with(
+    data_dir: &Path,
+    games: &[Game],
+    search: &dyn Fn(&str, &str) -> Option<Vec<Candidate>>,
+) -> Fetched {
     let Ok(record) = edit(data_dir, |record| record.clone()) else {
-        return false;
+        return Fetched { any: false, again: true };
     };
-    let mut downloaded = false;
+    let mut fetched = Fetched::default();
     for game in games {
         if game.cover.is_some() || record.knows(&game.id) {
             continue;
@@ -515,13 +535,17 @@ pub fn fetch_missing(data_dir: &Path, games: &[Game]) -> bool {
             // No answer at all means no network: try again another time.
             None => match search(&game.id, &game.name) {
                 Some(results) => results,
-                None => continue,
+                None => {
+                    fetched.again = true;
+                    continue;
+                }
             },
         };
         // The first that arrives. If something was found but nothing
         // arrives, it is tried again another time.
         let cover = results.iter().find_map(|result| fetch_cover(data_dir, &game.id, result));
         let nothing = results.is_empty();
+        fetched.again |= cover.is_none() && !nothing;
         let added = edit(data_dir, |record| {
             if record.knows(&game.id) {
                 // The owner chose one meanwhile.
@@ -541,9 +565,9 @@ pub fn fetch_missing(data_dir: &Path, games: &[Game]) -> bool {
                 }
             }
         });
-        downloaded |= added == Ok(true);
+        fetched.any |= added == Ok(true);
     }
-    downloaded
+    fetched
 }
 
 /// What to change a game's cover to, in the order to try: each of the
@@ -690,6 +714,35 @@ mod tests {
         assert_eq!(key("Black Myth Wukong"), key("Black Myth: Wukong"));
         assert_eq!(key("cyberpunk 2077"), key("Cyberpunk 2077™"));
         assert_ne!(key("Hellraiser"), key("Clive Barker's Hellraiser: Revival"));
+    }
+
+    #[test]
+    fn a_search_without_a_network_is_to_be_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let games = [Game {
+            id: "manual:a".into(),
+            source: crate::model::Source::Manual,
+            name: "A".into(),
+            cover: None,
+            hero: None,
+            logo: None,
+            launch: crate::model::LaunchSpec::Open { target: std::path::PathBuf::new() },
+            last_played: None,
+            install_dir: None,
+            process_name: None,
+            missing: false,
+        }];
+        let offline = fetch_missing_with(dir.path(), &games, &|_, _| None);
+        assert_eq!(offline, Fetched { any: false, again: true });
+        // An answer that nothing is known settles it.
+        let nothing = fetch_missing_with(dir.path(), &games, &|_, _| Some(Vec::new()));
+        assert_eq!(nothing, Fetched::default());
+        let asked = std::cell::Cell::new(false);
+        fetch_missing_with(dir.path(), &games, &|_, _| {
+            asked.set(true);
+            None
+        });
+        assert!(!asked.get());
     }
 
     #[test]

@@ -31,31 +31,39 @@ pub fn load(dir: &Path) -> Usage {
 
 /// Counts one opening of app `id`.
 pub fn record_app(dir: &Path, id: &str) {
-    let mut usage = load(dir);
-    *usage.app_launches.entry(id.to_owned()).or_insert(0) += 1;
-    let _ = store::save(dir, FILE, &usage);
+    change(dir, |usage| {
+        *usage.app_launches.entry(id.to_owned()).or_insert(0) += 1;
+        true
+    });
 }
 
 /// Records that game `id` was started at `unix_time`.
 pub fn record_game(dir: &Path, id: &str, unix_time: u64) {
-    let mut usage = load(dir);
-    let latest = usage.game_launches.entry(id.to_owned()).or_insert(0);
-    *latest = (*latest).max(unix_time);
-    let _ = store::save(dir, FILE, &usage);
+    change(dir, |usage| {
+        let latest = usage.game_launches.entry(id.to_owned()).or_insert(0);
+        *latest = (*latest).max(unix_time);
+        true
+    });
 }
 
 /// Pins or unpins app `id`. Pinning something already pinned keeps its place.
 pub fn set_pin(dir: &Path, id: &str, pinned: bool) {
-    let mut usage = load(dir);
-    let position = usage.pins.iter().position(|pin| pin == id);
-    match (pinned, position) {
-        (true, None) => usage.pins.push(id.to_owned()),
-        (false, Some(index)) => {
-            usage.pins.remove(index);
+    change(dir, |usage| {
+        let position = usage.pins.iter().position(|pin| pin == id);
+        match (pinned, position) {
+            (true, None) => usage.pins.push(id.to_owned()),
+            (false, Some(index)) => {
+                usage.pins.remove(index);
+            }
+            _ => return false,
         }
-        _ => return,
-    }
-    let _ = store::save(dir, FILE, &usage);
+        true
+    });
+}
+
+/// Has `with` change the record, and saves it if that returns true.
+fn change(dir: &Path, with: impl FnOnce(&mut Usage) -> bool) {
+    let _ = store::change(dir, FILE, with);
 }
 
 /// Replaces the usage record. Used once to seed pins on first run.
@@ -70,12 +78,13 @@ pub fn exists(dir: &Path) -> bool {
 
 /// Pins a game to Home, or takes it off.
 pub fn set_game_pin(dir: &Path, id: &str, pinned: bool) {
-    let mut usage = load(dir);
-    usage.game_pins.retain(|pin| pin != id);
-    if pinned {
-        usage.game_pins.push(id.to_owned());
-    }
-    let _ = store::save(dir, FILE, &usage);
+    change(dir, |usage| {
+        usage.game_pins.retain(|pin| pin != id);
+        if pinned {
+            usage.game_pins.push(id.to_owned());
+        }
+        true
+    });
 }
 
 /// Moves the item at `from` so that it ends up at `to`, shifting the items
@@ -118,12 +127,12 @@ pub fn reorder_pins(pins: &[String], shown: &[String]) -> Vec<String> {
 /// Saves the order of the pins on Home: `shown` is their app ids, in the
 /// order the owner arranged them.
 pub fn set_pin_order(dir: &Path, shown: &[String]) {
-    let mut usage = load(dir);
-    let reordered = reorder_pins(&usage.pins, shown);
-    if reordered != usage.pins {
+    change(dir, |usage| {
+        let reordered = reorder_pins(&usage.pins, shown);
+        let changed = reordered != usage.pins;
         usage.pins = reordered;
-        let _ = store::save(dir, FILE, &usage);
-    }
+        changed
+    });
 }
 
 /// Up to `n` apps for the home screen: the apps the owner pinned, in pin

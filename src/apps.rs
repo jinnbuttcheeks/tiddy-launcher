@@ -233,12 +233,20 @@ pub fn choices(dir: &Path) -> Choices {
 
 /// Hides an app, or shows it again.
 pub fn set_hidden(dir: &Path, id: &str, hidden: bool) {
-    let mut choices = choices(dir);
-    choices.hidden.retain(|entry| entry != id);
-    if hidden {
-        choices.hidden.push(id.to_owned());
-    }
-    let _ = crate::store::save(dir, CHOICES_FILE, &choices);
+    change_choices(dir, |choices| {
+        choices.hidden.retain(|entry| entry != id);
+        if hidden {
+            choices.hidden.push(id.to_owned());
+        }
+    });
+}
+
+/// Has `with` change the owner's choices, and saves them.
+fn change_choices(dir: &Path, with: impl FnOnce(&mut Choices)) {
+    let _ = crate::store::change(dir, CHOICES_FILE, |choices| {
+        with(choices);
+        true
+    });
 }
 
 /// Adds a program (or a shortcut to one) to the apps, named after its file.
@@ -248,30 +256,30 @@ pub fn add(dir: &Path, path: &Path) -> String {
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| "App".to_owned());
-    let mut choices = choices(dir);
-    choices.added.retain(|added| added.path != path);
-    choices.added.push(Added {
-        name: name.clone(),
-        path: path.to_path_buf(),
+    change_choices(dir, |choices| {
+        choices.added.retain(|added| added.path != path);
+        choices.added.push(Added {
+            name: name.clone(),
+            path: path.to_path_buf(),
+        });
+        // Adding something that was hidden shows it again.
+        let id = path.to_string_lossy().to_lowercase();
+        choices.hidden.retain(|entry| *entry != id);
     });
-    // Adding something that was hidden shows it again.
-    let id = path.to_string_lossy().to_lowercase();
-    choices.hidden.retain(|entry| *entry != id);
-    let _ = crate::store::save(dir, CHOICES_FILE, &choices);
     name
 }
 
 /// Moves an app to the Library as a game, or back to the Apps list.
 pub fn set_game(dir: &Path, id: &str, is_game: bool) {
-    let mut choices = choices(dir);
-    choices.games.retain(|entry| entry != id);
-    choices.not_games.retain(|entry| entry != id);
-    if is_game {
-        choices.games.push(id.to_owned());
-    } else {
-        choices.not_games.push(id.to_owned());
-    }
-    let _ = crate::store::save(dir, CHOICES_FILE, &choices);
+    change_choices(dir, |choices| {
+        choices.games.retain(|entry| entry != id);
+        choices.not_games.retain(|entry| entry != id);
+        if is_game {
+            choices.games.push(id.to_owned());
+        } else {
+            choices.not_games.push(id.to_owned());
+        }
+    });
 }
 
 /// True when an app is really a game: the owner said so, or it looks like

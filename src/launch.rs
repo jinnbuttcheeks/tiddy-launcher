@@ -192,15 +192,17 @@ pub fn start_program_as_user(
     start_as_user(program, arguments, folder)
 }
 
-/// Arguments as one command line, with quotes round those that hold spaces.
+/// Arguments as one command line, which a program splits into the same ones.
 pub fn command_line(arguments: &[String]) -> String {
     arguments
         .iter()
         .map(|argument| {
-            if argument.contains(' ') && !argument.starts_with('"') {
-                format!("\"{argument}\"")
-            } else {
+            // One the owner put in quotes already is left as it is.
+            let inside = argument.strip_prefix('"').and_then(|rest| rest.strip_suffix('"'));
+            if inside.is_some_and(|inside| !inside.contains('"') && !inside.ends_with('\\')) {
                 argument.clone()
+            } else {
+                crate::as_user::quote(argument)
             }
         })
         .collect::<Vec<_>>()
@@ -374,10 +376,10 @@ pub fn allowed_list() -> Vec<String> {
 
 /// The programs listed in `file`; none if it is missing or unreadable.
 pub fn listed_at(file: &Path) -> Vec<String> {
-    std::fs::read_to_string(file)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    match (file.parent(), file.file_name().and_then(|name| name.to_str())) {
+        (Some(folder), Some(name)) => crate::store::load(folder, name),
+        _ => Vec::new(),
+    }
 }
 
 /// Whether `exe` is in `list`, whatever the case or slashes of its path.
@@ -470,11 +472,11 @@ pub fn disallow_at(file: &Path, exe: &Path) -> Result<(), String> {
 }
 
 fn write_list(file: &Path, list: &[String]) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(list).map_err(|error| error.to_string())?;
-    if let Some(folder) = file.parent() {
-        std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
-    }
-    std::fs::write(file, text).map_err(|error| error.to_string())
+    let name = file.file_name().and_then(|name| name.to_str());
+    let (Some(folder), Some(name)) = (file.parent(), name) else {
+        return Err("The list has no place of its own".to_owned());
+    };
+    crate::store::save(folder, name, &list).map_err(|error| error.to_string())
 }
 
 /// Steam's program, if it is installed under Program Files, where only
@@ -483,13 +485,27 @@ fn write_list(file: &Path, list: &[String]) -> Result<(), String> {
 /// started with administrator rights.
 fn trusted_steam() -> Option<PathBuf> {
     let program = crate::steam::steam_root()?.join("steam.exe");
-    let path = program.to_string_lossy().replace('/', "\\").to_lowercase();
-    let trusted = ["ProgramFiles", "ProgramFiles(x86)"]
+    let protected: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"]
         .into_iter()
         .filter_map(std::env::var_os)
-        .map(|folder| folder.to_string_lossy().to_lowercase())
-        .any(|folder| path.starts_with(&format!("{folder}\\")));
-    (trusted && program.is_file()).then_some(program)
+        .map(PathBuf::from)
+        .collect();
+    really_inside(&program, &protected)
+}
+
+/// `program` as Windows finds it in the end, if that is inside one of
+/// `folders`: a path can lead out of the folder it begins with, by its own
+/// words or through a link.
+fn really_inside(program: &Path, folders: &[PathBuf]) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(program).ok().filter(|real| real.is_file())?;
+    let inside = folders
+        .iter()
+        .filter_map(|folder| std::fs::canonicalize(folder).ok())
+        .any(|folder| real.starts_with(&folder));
+    // Without the `\\?\` that some programs do not take.
+    let plain = real.to_string_lossy();
+    let plain = plain.strip_prefix(r"\\?\").unwrap_or(&plain);
+    inside.then(|| PathBuf::from(plain))
 }
 
 /// Hands a `steam://` link to Steam with Tiddy's own rights, by starting
@@ -787,6 +803,24 @@ mod tests {
         let arguments = ["-w".to_owned(), "My Save".to_owned(), "\"kept\"".to_owned()];
         assert_eq!(command_line(&arguments), "-w \"My Save\" \"kept\"");
         assert_eq!(command_line(&[]), "");
+        let odd = ["", "a\tb", r"C:\My Saves\", r#"say "hi""#].map(str::to_owned);
+        let line = format!("x.exe {}", command_line(&odd));
+        assert_eq!(crate::admin::split_arguments(&line)[1..], odd);
+    }
+
+    #[test]
+    fn a_path_that_leads_out_of_a_folder_is_not_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (safe, other) = (dir.path().join("safe"), dir.path().join("other"));
+        for folder in [&safe, &other, &dir.path().join("safe2")] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("steam.exe"), "").unwrap();
+        }
+        let safe = [safe];
+        assert!(really_inside(&safe[0].join("steam.exe"), &safe).is_some());
+        assert_eq!(really_inside(&safe[0].join(r"..\other\steam.exe"), &safe), None);
+        assert_eq!(really_inside(&dir.path().join(r"safe2\steam.exe"), &safe), None);
+        assert_eq!(really_inside(&safe[0].join("gone.exe"), &safe), None);
     }
 
     #[test]

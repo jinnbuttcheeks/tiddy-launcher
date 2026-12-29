@@ -30,7 +30,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Key, Pos2, Rect, Vec2};
 
@@ -61,6 +61,9 @@ const LEAVE: f64 = 0.05;
 /// How soon to look at the pointer again while it is over the panel without
 /// the window being told where it is.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
+/// How long after a search for covers that found no network the next one may
+/// start.
+const ARTWORK_RETRY: Duration = Duration::from_secs(600);
 /// How long after the panel closes its pictures are let go, in seconds.
 const FORGET_AFTER: f64 = 30.0;
 /// Wheel travel (in points) that moves the focus by one step.
@@ -465,11 +468,15 @@ pub struct PillApp {
     loading: Option<Receiver<Option<Content>>>,
     /// What earlier reads found, so that a later one is quick.
     reader: Arc<Mutex<content::Reader>>,
-    /// A search for missing covers that is under way. It sends once when
-    /// it has downloaded something, and the library is then read again.
-    artwork: Option<Receiver<()>>,
+    /// A search for missing covers that is under way. It sends once, when
+    /// it is done; if it has downloaded something, the library is read
+    /// again.
+    artwork: Option<Receiver<crate::artwork::Fetched>>,
     /// The coverless games the last search was started for.
     artwork_asked: Vec<String>,
+    /// When the last search ended without an answer for every game, for
+    /// want of a network.
+    artwork_unanswered: Option<Instant>,
     /// Afterburner's readings and when they were taken. They are read
     /// again once a second while the pill is showing them.
     stats: crate::afterburner::Line,
@@ -746,6 +753,7 @@ impl PillApp {
             reader: Arc::default(),
             artwork: None,
             artwork_asked: Vec::new(),
+            artwork_unanswered: None,
             cover_change: None,
             admin_ask: None,
             stats,
@@ -1021,9 +1029,12 @@ impl PillApp {
         use std::sync::mpsc::TryRecvError;
 
         match self.artwork.as_ref().map(Receiver::try_recv) {
-            Some(Ok(())) => {
+            Some(Ok(fetched)) => {
                 self.artwork = None;
-                self.start_loading(ctx);
+                self.artwork_unanswered = fetched.again.then(Instant::now);
+                if fetched.any {
+                    self.start_loading(ctx);
+                }
                 return;
             }
             Some(Err(TryRecvError::Empty)) => return,
@@ -1035,10 +1046,16 @@ impl PillApp {
         if !self.loaded || self.loading.is_some() || coverless().next().is_none() {
             return;
         }
-        // Asked once for each set of coverless games, not every frame.
-        if coverless().map(|game| &game.id).eq(self.artwork_asked.iter()) {
+        // Asked once for each set of coverless games, not every frame; and
+        // again a good while after a search that found no network.
+        let asked = coverless().map(|game| &game.id).eq(self.artwork_asked.iter());
+        let retry = self
+            .artwork_unanswered
+            .is_some_and(|since| since.elapsed() >= ARTWORK_RETRY);
+        if asked && !(retry && self.shell.window_open()) {
             return;
         }
+        self.artwork_unanswered = None;
         let games: Vec<crate::model::Game> = coverless().cloned().collect();
         let ids: Vec<String> = games.iter().map(|game| game.id.clone()).collect();
         self.artwork_asked = ids;
@@ -1048,8 +1065,8 @@ impl PillApp {
         crate::quiet::spawn("tiddy-artwork", move || {
             // Nobody waits for covers: they show when they arrive.
             crate::quiet::background_work();
-            if crate::artwork::fetch_missing(&data_dir, &games) {
-                let _ = tx.send(());
+            let fetched = crate::artwork::fetch_missing(&data_dir, &games);
+            if tx.send(fetched).is_ok() && fetched.any {
                 ctx.request_repaint();
             }
         });

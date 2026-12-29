@@ -47,7 +47,7 @@ impl Vdf {
 pub fn parse_vdf(text: &str) -> Option<Vdf> {
     let tokens = tokenize(text)?;
     let mut pos = 0;
-    let map = parse_map(&tokens, &mut pos, false)?;
+    let map = parse_map(&tokens, &mut pos, 0)?;
     (pos == tokens.len()).then_some(map)
 }
 
@@ -105,7 +105,15 @@ fn tokenize(text: &str) -> Option<Vec<Token>> {
     Some(tokens)
 }
 
-fn parse_map(tokens: &[Token], pos: &mut usize, nested: bool) -> Option<Vdf> {
+/// How deep the maps in one of Steam's files may lie within each other. Its
+/// own go to about eight; a damaged file must not run the stack out.
+const DEEPEST: usize = 64;
+
+fn parse_map(tokens: &[Token], pos: &mut usize, depth: usize) -> Option<Vdf> {
+    if depth > DEEPEST {
+        return None;
+    }
+    let nested = depth > 0;
     let mut entries = Vec::new();
     loop {
         match tokens.get(*pos) {
@@ -127,7 +135,7 @@ fn parse_map(tokens: &[Token], pos: &mut usize, nested: bool) -> Option<Vdf> {
                     }
                     Token::Open => {
                         *pos += 1;
-                        parse_map(tokens, pos, true)?
+                        parse_map(tokens, pos, depth + 1)?
                     }
                     Token::Close => return None,
                 };
@@ -721,6 +729,13 @@ mod tests {
             &manifest(999, "Half Downloaded", "half", 1026, 0),
         );
         dir
+    }
+
+    #[test]
+    fn a_file_with_maps_without_end_is_refused_and_not_followed_down() {
+        let deep = |depth: usize| format!("{}{}", "\"a\" {".repeat(depth), "}".repeat(depth));
+        assert!(parse_vdf(&deep(20)).is_some());
+        assert!(parse_vdf(&deep(100_000)).is_none());
     }
 
     #[test]

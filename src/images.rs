@@ -310,8 +310,7 @@ fn spawn_workers(ctx: &Context, done: &Sender<Done>) -> Arc<Queue> {
                         (path, size, image)
                     }
                     Job::Icon(source, cache_dir) => {
-                        let image = crate::apps::icon_png(&source, &cache_dir)
-                            .and_then(|png| decode(&png, ICON));
+                        let image = icon_image(&source, &cache_dir, crate::apps::icon_png);
                         (source, ICON, image)
                     }
                 };
@@ -323,6 +322,24 @@ fn spawn_workers(ctx: &Context, done: &Sender<Done>) -> Arc<Queue> {
         });
     }
     queue
+}
+
+/// The picture of `source`'s icon, which `extract` keeps in `cache_dir`. A
+/// kept one that is damaged is thrown away and made once more.
+fn icon_image(
+    source: &Path,
+    cache_dir: &Path,
+    extract: impl Fn(&Path, &Path) -> Option<PathBuf>,
+) -> Option<(ColorImage, [u8; 3])> {
+    let kept = extract(source, cache_dir)?;
+    if let Some(image) = decode(&kept, ICON) {
+        return Some(image);
+    }
+    // Only ever a file of the cache, never the owner's own picture.
+    if !kept.starts_with(cache_dir) || std::fs::remove_file(&kept).is_err() {
+        return None;
+    }
+    decode(&extract(source, cache_dir)?, ICON)
 }
 
 fn decode(path: &Path, max_px: u32) -> Option<(ColorImage, [u8; 3])> {
@@ -426,6 +443,28 @@ mod tests {
             .unwrap();
         let ctx = Context::default();
         assert!(wait_for(&mut Images::default(), &ctx, &path, 64).is_some());
+    }
+
+    #[test]
+    fn a_damaged_icon_in_the_cache_is_made_once_more() {
+        let cache = tempfile::tempdir().unwrap();
+        let kept = cache.path().join("icon-1.png");
+        std::fs::write(&kept, b"cut sh").unwrap();
+        let extract = |_: &Path, _: &Path| {
+            if !kept.exists() {
+                image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255]))
+                    .save(&kept)
+                    .unwrap();
+            }
+            Some(kept.clone())
+        };
+        assert!(icon_image(Path::new("a.lnk"), cache.path(), extract).is_some());
+        // The owner's own picture is left alone, however damaged.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let own = elsewhere.path().join("mine.png");
+        std::fs::write(&own, b"not a picture").unwrap();
+        assert!(icon_image(Path::new("a.lnk"), cache.path(), |_, _| Some(own.clone())).is_none());
+        assert!(own.exists());
     }
 
     #[test]

@@ -71,7 +71,14 @@ struct VolumeChange {
 pub struct Undo {
     outputs: Vec<OutputChange>,
     volumes: Vec<VolumeChange>,
+    /// When something could first not be put back, as a Unix time: an
+    /// output that is unplugged, or an app that has no sound open.
+    waiting_since: Option<u64>,
 }
+
+/// How long Tiddy waits for those to come back, in seconds. An app that was
+/// taken off the PC never does.
+const LONGEST_WAIT: u64 = 14 * 24 * 60 * 60;
 
 impl Undo {
     pub fn load(data_dir: &Path) -> Self {
@@ -123,6 +130,7 @@ impl Undo {
         }
         self.outputs.retain(|old| changes.iter().all(|new| new.role != old.role));
         self.outputs.extend(changes.iter().cloned());
+        self.waiting_since = None;
         if let Err(error) = self.save(data_dir) {
             self.outputs.retain(|change| !changes.contains(change));
             return Err(error);
@@ -166,6 +174,7 @@ impl Undo {
         if !changes.is_empty() {
             let kept = self.volumes.len();
             self.volumes.extend(changes.iter().cloned());
+            self.waiting_since = None;
             if let Err(error) = self.save(data_dir) {
                 self.volumes.truncate(kept);
                 return Err(error);
@@ -178,9 +187,17 @@ impl Undo {
     }
 
     /// Puts back whatever still has the value Tiddy gave it. The volume of
-    /// an app that has no sound open now cannot be reached, so it stays on
-    /// record for a later try.
+    /// an app that has no sound open now cannot be reached, nor can an
+    /// output that is unplugged be chosen, so those stay on record for a
+    /// later try.
     pub fn put_back(&mut self, sound: &mut dyn Sound, data_dir: &Path) -> Result<(), String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        self.put_back_at(sound, data_dir, now)
+    }
+
+    fn put_back_at(&mut self, sound: &mut dyn Sound, data_dir: &Path, time: u64) -> Result<(), String> {
         if self.is_empty() {
             return Ok(());
         }
@@ -190,11 +207,15 @@ impl Undo {
             match (sound.defaults(), sound.outputs()) {
                 (Ok(now), Ok(present)) => self.outputs.retain(|change| {
                     let ours = now.get(change.role) == Some(&change.set);
-                    // An output unplugged since cannot be chosen again;
-                    // Windows picks one itself.
-                    let there = present.iter().any(|output| output.id == change.before);
-                    if !(ours && there) {
+                    // The owner, or Windows, chose another since.
+                    if !ours {
                         return false;
+                    }
+                    // One that is unplugged cannot be chosen. It may be
+                    // back in a moment: the sound of a monitor goes while
+                    // its resolution changes.
+                    if !present.iter().any(|output| output.id == change.before) {
+                        return true;
                     }
                     match sound.set_default(change.role, &change.before) {
                         Ok(()) => false,
@@ -228,6 +249,11 @@ impl Undo {
                 }),
                 Err(error) => failed = Some(error),
             }
+        }
+        if self.is_empty() {
+            self.waiting_since = None;
+        } else if time.saturating_sub(*self.waiting_since.get_or_insert(time)) > LONGEST_WAIT {
+            *self = Self::default();
         }
         if *self != before {
             self.save(data_dir)?;
@@ -418,6 +444,27 @@ pub mod tests {
         let changes = pc.changes;
         undo.put_back(&mut pc, dir.path()).unwrap();
         assert_eq!(pc.changes, changes);
+        // It is chosen again once it is back, by a later Tiddy too.
+        let mut undo = Undo::load(dir.path());
+        pc.outputs.insert(0, output("speakers"));
+        undo.put_back(&mut pc, dir.path()).unwrap();
+        assert_eq!(pc.defaults, FakeSound::default().defaults);
         assert!(undo.is_empty());
+    }
+
+    #[test]
+    fn what_never_comes_back_is_forgotten_in_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pc = FakeSound::default();
+        let mut undo = Undo::default();
+        undo.use_output(&mut pc, dir.path(), &output("headset")).unwrap();
+        undo.turn_down(&mut pc, dir.path(), &discord(45)).unwrap();
+        pc.outputs.remove(0);
+        pc.volumes.clear();
+        undo.put_back_at(&mut pc, dir.path(), 1000).unwrap();
+        undo.put_back_at(&mut pc, dir.path(), 1000 + LONGEST_WAIT).unwrap();
+        assert!(!undo.is_empty());
+        undo.put_back_at(&mut pc, dir.path(), 1001 + LONGEST_WAIT).unwrap();
+        assert!(undo.is_empty() && !dir.path().join(FILE).exists());
     }
 }
