@@ -24,6 +24,8 @@ pub enum Target {
     /// The Power button at the foot of the rail, which opens or closes the
     /// Power menu.
     Power,
+    /// The notice of a newer Tiddy in the top bar, which installs it.
+    Update,
     /// A row of the open Power menu, by position.
     PowerItem(usize),
     /// A row of the open menu of a game or an app, by position.

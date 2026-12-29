@@ -29,7 +29,7 @@ const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
 
 /// The Windows system folder, asked of Windows itself so that an
 /// environment variable cannot point the helper at another program.
-fn system_dir() -> PathBuf {
+pub(crate) fn system_dir() -> PathBuf {
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buffer = [0_u16; 260];
     // SAFETY: the call writes at most `buffer.len()` characters into a

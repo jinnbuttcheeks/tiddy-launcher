@@ -110,6 +110,22 @@ Needs a current stable Rust toolchain on Windows 10 or 11.
 
 </details>
 
+### Updates
+
+When you open the panel, at most once a day and never over a game, Tiddy asks
+GitHub which version is the latest. If yours is older, **Update to …** appears
+in the top bar and at the top of Settings. Nothing is installed until you
+press it. Then Tiddy downloads the new version, compares it with the release's
+checksums, puts it in place and restarts. A download that does not match is
+thrown away.
+
+The version it replaces is kept. **Go back to Tiddy …** in Settings puts it
+back, and if the new one will not open at all, run
+`tiddy.exe --go-back` in the folder Tiddy is installed in, or `tiddy.old.exe
+--go-back` beside it. **Look for updates** turns the daily check off, and
+**Look now** asks right away. Versions up to 0.5.0 do not have this and need
+one last update by hand.
+
 `tiddy.exe --uninstall` stops it starting at sign-in. Hold **Shift** while
 it starts to skip it once.
 
@@ -520,7 +536,8 @@ idle as a running program gets.
 - **No screen capture over a game.** The frosted background is skipped
   when a full-screen program is in front.
 - **Nothing on disk or network at rest.** Covers are looked up once per
-  game, only when the panel has been opened.
+  game, only when the panel has been opened. Updates are looked for only as
+  the panel opens, once a day, and not while a game is in front.
 - **No task list in the background.** Processes are read only while the
   Tasks tab is on screen; its thread ends when you leave it.
 - **Nothing from what is off.** Peek has no thread, window or browser until
@@ -538,6 +555,9 @@ How this is measured, and the results, are in
   searches of Steam's shop and the Microsoft Store, to find covers. A Store
   app is looked up by the Store's own name for it. Downloads are HTTPS only.
   There is no telemetry.
+- **It asks GitHub once a day for the latest version**, sending nothing about
+  you or your PC. A switch in Settings turns that off, and updates are
+  installed only when you ask.
 - **Peek goes online as any browser does**, only when you turn it on and open
   a page: to the sites you add and whatever those pages load.
 - **MSI Afterburner is read, not changed.** Tiddy adds one file to
@@ -562,6 +582,7 @@ None of these opens the panel.
 | Flag | What it prints or does |
 |---|---|
 | `--install`, `--uninstall`, `--autostart-status` | Starting at sign-in |
+| `--go-back` | Puts back the version before the last update |
 | `--admin-on`, `--admin-off`, `--admin-status` | Administrator mode |
 | `--steam-admin-on`, `--steam-admin-off` | Keeping Steam running as administrator |
 | `--dump-home`, `--dump-apps`, `--dump-desktop`, `--dump-pads` | What each part would show |

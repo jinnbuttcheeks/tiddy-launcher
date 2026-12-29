@@ -28,9 +28,11 @@ pub struct Foreground {
     pub exclusive: bool,
     /// The window in front covers the display it is on.
     pub covers_display: bool,
-    /// The window in front is maximized. A maximized window overhangs its
-    /// display by its invisible borders, so it "covers" the display whenever
-    /// the taskbar is out of the way, without being full-screen.
+    /// The window in front is maximized, with a border or title bar to
+    /// restore it by. Such a window overhangs its display by its invisible
+    /// borders, so it "covers" the display whenever the taskbar is out of
+    /// the way, without being full-screen. Some games maximize a window that
+    /// has neither (Call of Duty does), and those are full-screen.
     pub maximized: bool,
     /// The window in front is the desktop, the taskbar, or Tiddy itself.
     pub is_shell_or_self: bool,
@@ -66,7 +68,7 @@ pub fn hides(foreground: Foreground, over_games: bool) -> bool {
 /// The desktop covers the whole display too, so it never counts, and neither
 /// does a maximized window. Windows' own report catches exclusive
 /// full-screen programs; the covering check catches borderless ones, which
-/// are plain windows sized to the display and never maximized.
+/// are plain windows sized to the display.
 pub fn is_full_screen(foreground: Foreground) -> bool {
     if foreground.is_shell_or_self {
         return false;
@@ -134,6 +136,13 @@ pub fn is_shell_class(class: &str) -> bool {
     )
 }
 
+/// Whether a window of this style has a border to size it by or a title
+/// bar, as every ordinary program's has, even one that draws its own.
+fn has_frame(style: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_THICKFRAME};
+    style & WS_THICKFRAME.0 != 0 || style & WS_CAPTION.0 == WS_CAPTION.0
+}
+
 /// Reads the state of the window in front. `own` is Tiddy's window handle.
 pub fn read(own: isize) -> Foreground {
     use windows::Win32::Foundation::RECT;
@@ -145,7 +154,7 @@ pub fn read(own: isize) -> Foreground {
         SHQueryUserNotificationState,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetForegroundWindow, GetWindowRect, IsZoomed,
+        GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsZoomed,
     };
 
     // SAFETY: every call takes a window handle that may be stale, which these
@@ -203,7 +212,8 @@ pub fn read(own: isize) -> Foreground {
             shell_says_busy,
             exclusive,
             covers_display,
-            maximized: IsZoomed(window).as_bool(),
+            maximized: IsZoomed(window).as_bool()
+                && has_frame(GetWindowLongPtrW(window, GWL_STYLE) as u32),
             is_shell_or_self,
         }
     }
@@ -521,6 +531,15 @@ mod tests {
     fn the_desktop_the_taskbar_and_tiddy_itself_never_hide_the_pill() {
         assert!(!is_full_screen(foreground(false, true, true)));
         assert!(!is_full_screen(foreground(true, true, true)));
+    }
+
+    #[test]
+    fn a_frame_tells_a_maximized_program_from_a_borderless_game() {
+        // Call of Duty's window: visible and maximized, with no frame.
+        assert!(!has_frame(0x1500_0000));
+        // An ordinary maximized window, and one that draws its own title.
+        assert!(has_frame(0x15CF_0000));
+        assert!(has_frame(0x1507_0000));
     }
 
     #[test]

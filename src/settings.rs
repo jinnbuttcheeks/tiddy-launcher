@@ -53,6 +53,9 @@ pub struct Settings {
     pub library_recent_first: bool,
     /// Draw the Library's covers smaller, eight across in place of six.
     pub small_covers: bool,
+    /// Ask GitHub about once a day whether there is a newer Tiddy. Nothing
+    /// is installed without the owner asking for it.
+    pub check_updates: bool,
     /// The Tasks tab: the programs that run, and closing them. While off,
     /// it is not on the rail and its shortcuts are not taken.
     pub tasks: bool,
@@ -216,6 +219,7 @@ impl Default for Settings {
             show_music: true,
             library_recent_first: false,
             small_covers: false,
+            check_updates: true,
             tasks: true,
             tasks_hotkey: "Ctrl+Shift+F10".to_owned(),
             recovery_hotkey: "Ctrl+Shift+F12".to_owned(),

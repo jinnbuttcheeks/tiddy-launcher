@@ -18,8 +18,9 @@ for games that will not start without administrator rights. With it on:
 - **Tiddy runs from Program Files.** The copy that Windows starts with
   administrator rights is `%ProgramFiles%\Tiddy\tiddy.exe`, in a folder
   only administrators can change. The task that starts it is defined from
-  a file in that same folder. Turning the switch on, and each update after,
-  asks for permission once through the usual Windows prompt.
+  a file in that same folder. Turning the switch on, and installing a
+  version by hand after that, asks for permission once through the usual
+  Windows prompt.
 - **Almost nothing inherits those rights.** Apps, shortcuts, Store apps,
   the file manager and `steam://` links are started through the Windows
   desktop, so they get ordinary rights. If that is not possible, they are
@@ -52,6 +53,27 @@ WebView2, the engine of Microsoft Edge, in a separate process.
 - **Updates to the engine** come from Microsoft through Windows, not from
   Tiddy.
 
+## Updates
+
+Tiddy looks for a newer release on GitHub at most once a day and installs one
+only when you press the button.
+
+- **The programs are checked before they are used.** They are downloaded over
+  HTTPS into memory and compared with the release's `SHA256SUMS`. Only then
+  are they written, straight into the folder Tiddy runs from. In
+  administrator mode that is Program Files, where no ordinary program can
+  swap them afterwards. No Windows prompt appears then, because Tiddy already
+  has the rights it needs.
+- **What the checksums do not cover.** They come from the same place as the
+  programs, and the programs are not signed. They catch a damaged or altered
+  download, not a release made by someone who had taken over this
+  repository.
+- **The version before is kept** beside the new one as `tiddy.old.exe`, and
+  Settings can put it back.
+- **Your own `curl` settings are ignored.** Tiddy downloads with the `curl`
+  that comes with Windows, and does not let a settings file or certificate
+  list in your account change how it does so.
+
 ## What remains your call
 
 These follow from what the features are for. They are listed so the choice
@@ -83,6 +105,10 @@ By itself, Tiddy sends only the titles of games that have no cover, and for a
 game from the Microsoft Store its package name, to the public searches of
 Steam's shop and the Microsoft Store. Requests and downloads are HTTPS only,
 and Tiddy has no telemetry.
+
+It also asks GitHub once a day for the number of the latest version, unless
+**Look for updates** is off in Settings. The request says nothing about you or
+the PC; as with any web request, GitHub sees the address it comes from.
 
 With Peek on, the pages you open connect to their own sites and to whatever
 those pages load. The engine is Microsoft's and may contact Microsoft as Edge

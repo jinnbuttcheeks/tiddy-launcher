@@ -15,7 +15,7 @@ use crate::ui::widgets::{self as w, Weight};
 /// The song's place in the top bar, measured from the panel's right edge:
 /// left of it Home asks for a search, right of it are the readings and the
 /// clock.
-const LEFT: f32 = 554.0;
+pub(super) const LEFT: f32 = 554.0;
 const RIGHT: f32 = 236.0;
 /// The cover's side in the top bar and on the pill.
 const COVER: f32 = 34.0;

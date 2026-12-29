@@ -21,6 +21,7 @@ mod song;
 mod sound_tab;
 mod tasks_tab;
 pub mod state;
+mod update_row;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -109,6 +110,11 @@ pub struct PillLaunch {
     pub display: [f32; 2],
     /// Tiddy has just been set up on this PC: open the panel once and say so.
     pub welcome: bool,
+    /// Tiddy was just updated, or put back: open the panel once and say so.
+    pub updated: bool,
+    /// Test hook: a folder that stands in for the latest release. Used only
+    /// by a test copy.
+    pub update_from: Option<PathBuf>,
 }
 
 /// The viewport the pill's window is created with: transparent, borderless,
@@ -188,6 +194,14 @@ enum DesktopAction {
     ShowAgain(usize),
     /// That page: on to the next of them.
     MoreHidden,
+    /// Settings: installs the newer version there is.
+    Update,
+    /// Settings: whether to look for newer versions.
+    CheckUpdates,
+    /// Settings: looks for one now.
+    CheckNow,
+    /// Settings: back to the version before the last update.
+    GoBack,
 }
 
 /// The choices for how long the pointer rests on the pill before the
@@ -536,6 +550,8 @@ pub struct PillApp {
     desktop_confirm: Option<(DesktopAction, f64)>,
     /// A tidy-up of RustyFiles' desktop under way on another thread.
     desktop_job: Option<Receiver<Result<String, String>>>,
+    /// Newer versions of Tiddy.
+    updates: update_row::Updates,
     /// Whether Tiddy is registered to start at sign-in, as last checked.
     starts_at_sign_in: bool,
     /// A check of that registration in progress.
@@ -638,8 +654,10 @@ impl PillApp {
         if settings.keep_tidy {
             desktop::set_keep_tidy(true, data_dir.clone(), settings.clone());
         }
+        let pretend = launch.update_from.clone().filter(|_| launch.control.is_some());
         let app = Self {
             launch,
+            updates: update_row::Updates::load(&data_dir, pretend),
             picks: store::load(&data_dir, quick::PICKS_FILE),
             profiles: crate::profiles::Profiles::load(&data_dir),
             data_dir,
@@ -1173,6 +1191,7 @@ impl PillApp {
                 win.note_foreground();
             }
         }
+        self.look_for_update_if_due();
         // The page of a game is still open only when the panel opens over
         // that game again.
         if let Some(setup) = &self.setup {
@@ -2046,7 +2065,8 @@ impl PillApp {
             .iter()
             .find(|(ms, _)| *ms == self.settings.hover_open_ms)
             .map_or("Custom", |(_, name)| name);
-        let mut rows = vec![
+        let mut rows: Vec<_> = self.newer_version_row().into_iter().collect();
+        rows.extend([
             (DesktopAction::Look, choice("Look", self.settings.look.title())),
             // Listed in every look, though only a glass look uses it.
             (DesktopAction::Glass, choice("Glass", self.settings.glass.title())),
@@ -2109,13 +2129,14 @@ impl PillApp {
                 DesktopAction::RunAsAdmin,
                 switch("Run as administrator", self.settings.run_as_admin),
             ),
-        ];
+        ]);
         if self.settings.run_as_admin {
             rows.push((
                 DesktopAction::SteamAdmin,
                 switch("Steam as administrator", self.settings.steam_as_admin),
             ));
         }
+        rows.extend(self.update_rows());
         // Only there while something is hidden.
         let hidden = self.hidden_items().len();
         if hidden > 0 {
@@ -2481,6 +2502,10 @@ impl PillApp {
             DesktopAction::Tasks | DesktopAction::TasksKey(_) | DesktopAction::TasksRefresh => {
                 self.change_tasks(action, now);
             }
+            DesktopAction::Update
+            | DesktopAction::CheckUpdates
+            | DesktopAction::CheckNow
+            | DesktopAction::GoBack => self.change_updates(action, now),
             DesktopAction::PeekSize => {
                 let all = crate::settings::PeekSize::ALL;
                 let next = (self.settings.peek_size.index() + 1) % all.len();
@@ -3352,6 +3377,12 @@ impl PillApp {
             }
             return;
         }
+        if target == Some(Target::Update) && self.pin_drag.is_none() && !self.dragging_volume() {
+            if clicked {
+                self.install_update(now);
+            }
+            return;
+        }
         if target == Some(Target::SongPlayer) && self.pin_drag.is_none() && !self.dragging_volume() {
             if clicked {
                 self.go(Screen::Music, ctx);
@@ -3914,6 +3945,7 @@ impl PillApp {
         // A song takes the date's room, and gives way to a search.
         let query = if self.browse.screen == Screen::Tasks { &self.tasks.query } else { &self.query };
         let song = self.song().is_some() && (query.is_empty() || self.setup.is_some());
+        let searching = !query.is_empty() && self.setup.is_none();
         let date = clock.date_text();
         let taken_from = shell::header(
             painter,
@@ -3935,6 +3967,11 @@ impl PillApp {
         );
         if song {
             self.draw_song(painter, &theme, card, taken_from, alpha);
+        }
+        // Before the song or the date, unless a search needs the room.
+        if !searching {
+            let right = if song { card.right() - song::LEFT } else { taken_from };
+            self.draw_update_notice(painter, &theme, card, right - 16.0, alpha);
         }
         let icon_cache = self.data_dir.join("cache");
         // Lay out against the full-size panel so nothing shifts as it grows.
@@ -4637,6 +4674,7 @@ impl PillApp {
             self.optimize.busy,
             self.optimize.last_result,
         );
+        let state = format!("{state}{}\n", self.updates_in_words());
         let pinned: Vec<&str> = c.apps.iter().map(|app| app.name.as_str()).collect();
         let state = format!(
             "{state}song={}\nmoving_pin={} | dragging={}\nhome_apps={}\nadmin_waiting={} | admin_marked={}\n",
@@ -4803,6 +4841,16 @@ impl eframe::App for PillApp {
             self.open(&ctx);
             self.toast = Some((crate::setup::WELCOME.to_owned(), now + 15.0));
         }
+        if self.frames == 4
+            && self.launch.updated
+            && !self.win.as_ref().is_some_and(|win| fullscreen::check_now(win.raw()))
+        {
+            // The owner had the panel open for this, so it is open again,
+            // unless a game would lose the keyboard to it.
+            self.open_with(&ctx, self.launch.control.is_none());
+            let text = format!("This is now Tiddy {}", crate::update::Version::running());
+            self.toast = Some((text, now + 10.0));
+        }
         if self.frames < 5 {
             ctx.request_repaint();
         }
@@ -4834,6 +4882,7 @@ impl eframe::App for PillApp {
                 Err(error) => self.complain(error, now),
             }
         }
+        self.take_update_news(now);
         self.take_optimize_news(now);
         self.take_command_news(now);
         self.take_setup_news(now);

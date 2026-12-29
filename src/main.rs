@@ -129,6 +129,15 @@ fn main() -> eframe::Result {
         println!("{:?}", tiddy::launch::open_as_user_anyway(target.as_ref()));
         return Ok(());
     }
+    if has("--go-back") {
+        // Puts the version before the last update back, for when the new one
+        // does not get as far as its Settings.
+        match tiddy::update::go_back(&tiddy::store::data_dir()) {
+            Ok(()) => println!("The earlier Tiddy is back. Close Tiddy and start it again."),
+            Err(error) => println!("{error}"),
+        }
+        return Ok(());
+    }
     if has("--uninstall") {
         tiddy::autostart::disable();
         println!("Tiddy will no longer start at sign-in.");
@@ -320,6 +329,11 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    // Started by the Tiddy this one replaces: that one ends first.
+    let updated = value_of(tiddy::update::AFTER_FLAG).and_then(|process| process.parse().ok());
+    if let Some(process) = updated {
+        tiddy::update::wait_for(process);
+    }
     // Holding Shift while Tiddy starts skips it, as a way out if it ever
     // misbehaves at sign-in.
     // SAFETY: GetAsyncKeyState takes a key code and has no preconditions.
@@ -381,6 +395,8 @@ fn main() -> eframe::Result {
         control_second: has("--control-second"),
         display,
         welcome,
+        updated: updated.is_some(),
+        update_from: value_of("--update-from").map(PathBuf::from),
     };
     // The window is first made at the size the saved look wants, so a
     // floating capsule has its room from the start.

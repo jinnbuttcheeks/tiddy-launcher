@@ -10,7 +10,7 @@
 //! for the app, is sent.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -392,34 +392,10 @@ fn items_address(appids: &[u32]) -> String {
     )
 }
 
-/// Downloads `address` with the `curl` that ships with Windows, without a
-/// console window showing. `None` on any failure.
+/// Downloads `address`, if it is no larger than a cover picture could be.
+/// `None` on any failure.
 fn download(address: &str) -> Option<Vec<u8>> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let system = std::env::var_os("SystemRoot").map(PathBuf::from)?;
-    let output = std::process::Command::new(system.join("System32").join("curl.exe"))
-        // Only ever over HTTPS, redirects included, and nothing larger
-        // than a cover picture could be.
-        .args([
-            "--silent",
-            "--fail",
-            "--location",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-filesize",
-            "8000000",
-            "--max-time",
-            "20",
-            address,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    (output.status.success() && !output.stdout.is_empty()).then_some(output.stdout)
+    crate::fetch::get(address, 8_000_000, 20)
 }
 
 /// Whether the bytes start like a JPEG or PNG picture.
@@ -890,7 +866,7 @@ mod tests {
             cover: None,
             hero: None,
             logo: None,
-            launch: crate::model::LaunchSpec::Open { target: PathBuf::new() },
+            launch: crate::model::LaunchSpec::Open { target: std::path::PathBuf::new() },
             last_played: None,
             install_dir: None,
             process_name: None,
