@@ -124,8 +124,6 @@ impl Default for GridState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibraryItem<'a> {
     Game(&'a Game),
-    /// A game the owner hid. Shown dimmed after the visible games.
-    Hidden(&'a Game),
     /// The tile that adds a game by hand. Always last.
     Add,
 }
@@ -172,24 +170,16 @@ impl LibraryFilter {
 }
 
 /// Number of tiles on the Library screen.
-pub fn library_len(games: &[Game], hidden: &[Game]) -> usize {
-    games.len() + hidden.len() + 1
+pub fn library_len(games: &[Game]) -> usize {
+    games.len() + 1
 }
 
-/// The Library tile at `index`: visible games, then hidden ones, then Add.
-pub fn library_item<'a>(
-    games: &'a [Game],
-    hidden: &'a [Game],
-    index: usize,
-) -> Option<LibraryItem<'a>> {
-    if let Some(game) = games.get(index) {
-        Some(LibraryItem::Game(game))
-    } else if let Some(game) = hidden.get(index - games.len()) {
-        Some(LibraryItem::Hidden(game))
-    } else if index == games.len() + hidden.len() {
-        Some(LibraryItem::Add)
-    } else {
-        None
+/// The Library tile at `index`: the games, then Add.
+pub fn library_item(games: &[Game], index: usize) -> Option<LibraryItem<'_>> {
+    match games.get(index) {
+        Some(game) => Some(LibraryItem::Game(game)),
+        None if index == games.len() => Some(LibraryItem::Add),
+        None => None,
     }
 }
 
@@ -453,30 +443,19 @@ mod tests {
     }
 
     #[test]
-    fn library_lists_games_then_hidden_then_add() {
+    fn library_lists_games_then_add() {
         let games = [game("A"), game("B")];
-        let hidden = [game("H")];
-        assert_eq!(library_len(&games, &hidden), 4);
-        assert_eq!(
-            library_item(&games, &hidden, 0),
-            Some(LibraryItem::Game(&games[0]))
-        );
-        assert_eq!(
-            library_item(&games, &hidden, 1),
-            Some(LibraryItem::Game(&games[1]))
-        );
-        assert_eq!(
-            library_item(&games, &hidden, 2),
-            Some(LibraryItem::Hidden(&hidden[0]))
-        );
-        assert_eq!(library_item(&games, &hidden, 3), Some(LibraryItem::Add));
-        assert_eq!(library_item(&games, &hidden, 4), None);
+        assert_eq!(library_len(&games), 3);
+        assert_eq!(library_item(&games, 0), Some(LibraryItem::Game(&games[0])));
+        assert_eq!(library_item(&games, 1), Some(LibraryItem::Game(&games[1])));
+        assert_eq!(library_item(&games, 2), Some(LibraryItem::Add));
+        assert_eq!(library_item(&games, 3), None);
     }
 
     #[test]
     fn an_empty_library_still_offers_add() {
-        assert_eq!(library_len(&[], &[]), 1);
-        assert_eq!(library_item(&[], &[], 0), Some(LibraryItem::Add));
+        assert_eq!(library_len(&[]), 1);
+        assert_eq!(library_item(&[], 0), Some(LibraryItem::Add));
     }
 
     #[test]

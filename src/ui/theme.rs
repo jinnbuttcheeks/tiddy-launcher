@@ -292,7 +292,7 @@ pub struct Theme {
     /// so the ground under it shows through.
     pub tile: Color32,
     /// The veil laid over a tile's picture to dim it, with a note on top:
-    /// a hidden game or app, a game whose files are gone.
+    /// a game whose files are gone.
     pub dim: Color32,
     /// A small menu that opens over a screen, such as the Power menu. In a
     /// glass look it is a denser pane of the same glass, so the screen

@@ -670,6 +670,7 @@ fn command_icon(command: &crate::commands::Command) -> Icon {
     use crate::commands::Command;
     match command {
         Command::Sound(_) | Command::Type("vol ") => Icon::Sound,
+        Command::Spotifast(_) | Command::Type("play ") => Icon::Sound,
         Command::Go(crate::ui::screens::Screen::Sound) => Icon::Sound,
         Command::Readings => Icon::Optimize,
         Command::Tidy | Command::PutBack | Command::Taskbar => Icon::Desktop,
@@ -708,12 +709,11 @@ fn prepare_grid(
     (grid, scroll)
 }
 
-/// The Library tab: every game, hidden ones dimmed, and an Add tile. Games
+/// The Library tab: every game that is not hidden, and an Add tile. Games
 /// in `admin` start with administrator rights and are tagged so.
 pub fn library(
     frame: &Frame<'_>,
     games: &[Game],
-    hidden: &[Game],
     pins: &[String],
     admin: &HashSet<String>,
     small: bool,
@@ -724,13 +724,10 @@ pub fn library(
     hits: &mut Vec<Hit>,
 ) {
     use crate::ui::theme::{size, type_size};
-    let mut line = match games.len() {
+    let line = match games.len() {
         1 => "1 game".to_owned(),
         n => format!("{n} games"),
     };
-    if !hidden.is_empty() {
-        line += &format!("  ·  {} hidden", hidden.len());
-    }
     label(
         frame.ui.painter(),
         frame,
@@ -759,7 +756,7 @@ pub fn library(
     };
     let width = ((frame.area.width() - gap[0] * (across - 1.0)) / across).floor();
     let cover_size = Vec2::new(width, (width * size::COVER_SHAPE).round());
-    let len = library_len(games, hidden);
+    let len = library_len(games);
     let (grid, scroll) = prepare_grid(
         frame,
         frame.area.top() + size::GRID_LINE,
@@ -774,7 +771,7 @@ pub fn library(
 
     for index in grid.showing(len, scroll, 8.0) {
         let cell = grid.rect(index, scroll);
-        let Some(item) = library_item(games, hidden, index) else {
+        let Some(item) = library_item(games, index) else {
             continue;
         };
         let focused = index == state.focus;
@@ -797,10 +794,6 @@ pub fn library(
                 }
                 (game.name.as_str(), game.missing.then_some("Not found"))
             }
-            LibraryItem::Hidden(game) => {
-                cover(&painter, frame, images, game, rect, 1.0);
-                (game.name.as_str(), Some("Hidden"))
-            }
             LibraryItem::Add => {
                 add_tile(&painter, frame, rect, f);
                 ("Add a game", None)
@@ -818,13 +811,12 @@ pub fn library(
     }
 }
 
-/// The Apps tab: every app, with the ones shown on Home marked, then the
-/// hidden ones dimmed, then a tile for adding one. Apps in `admin` start
+/// The Apps tab: every app that is not hidden, with the ones shown on Home
+/// marked, then a tile for adding one. Apps in `admin` start
 /// with administrator rights and are tagged so.
 pub fn apps(
     frame: &Frame<'_>,
     apps: &[App],
-    hidden: &[App],
     admin: &HashSet<String>,
     state: &mut GridState,
     images: &mut Images,
@@ -837,15 +829,7 @@ pub fn apps(
         frame.ui.painter(),
         frame,
         Pos2::new(frame.area.left(), frame.area.top() + 8.0),
-        &if hidden.is_empty() {
-            format!("{} apps  ·  {pinned} pinned to Home", apps.len())
-        } else {
-            format!(
-                "{} apps  ·  {pinned} pinned to Home  ·  {} hidden",
-                apps.len(),
-                hidden.len()
-            )
-        },
+        &format!("{} apps  ·  {pinned} pinned to Home", apps.len()),
     );
 
     let tile = size::APP_TILE;
@@ -853,7 +837,7 @@ pub fn apps(
         frame,
         frame.area.top() + size::GRID_LINE,
         state,
-        apps.len() + hidden.len() + 1,
+        apps.len() + 1,
         Vec2::new(tile, tile + size::APP_TILE_LABEL),
         Vec2::from(size::APP_TILE_GAP),
         springs,
@@ -861,7 +845,7 @@ pub fn apps(
     );
     let painter = frame.ui.painter().with_clip_rect(grid.view.expand(6.0));
 
-    for index in grid.showing(apps.len() + hidden.len() + 1, scroll, 8.0) {
+    for index in grid.showing(apps.len() + 1, scroll, 8.0) {
         let cell = grid.rect(index, scroll);
         let focused = index == state.focus;
         let f = springs.value(
@@ -886,10 +870,6 @@ pub fn apps(
             if admin.contains(&app.id) {
                 admin_tag(&painter, frame, rect, 5.0, 8.0);
             }
-            app.name.as_str()
-        } else if let Some(app) = hidden.get(index - apps.len()) {
-            app_tile(&painter, frame, images, app, rect);
-            dimmed(&painter, frame, rect, "Hidden");
             app.name.as_str()
         } else {
             add_tile(&painter, frame, rect, f);
@@ -1031,7 +1011,7 @@ pub fn power_menu(
 /// One row on the Desktop tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopRow {
-    pub title: &'static str,
+    pub title: std::borrow::Cow<'static, str>,
     /// For a switch, whether it is on. `None` for a button.
     pub on: Option<bool>,
     /// For a choice among several, the one chosen. Shown in place of On
@@ -1091,22 +1071,15 @@ pub fn desktop(
         } else {
             frame.c(lerp_color(frame.theme.mid, frame.theme.ink, f))
         };
-        w::text(
-            painter,
-            Pos2::new(rect.left() + 20.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            row.title,
-            w::font(16.0, Weight::Semibold),
-            ink,
-        );
         let value = row
             .value
             .as_deref()
             .or(row.on.map(|on| if on { "On" } else { "Off" }));
+        let mut end = rect.right() - 20.0;
         if let Some(value) = value {
             // A switch that is off is quieter than one that is on.
             let lit = row.on != Some(false) && !row.disabled;
-            w::text(
+            let shown = w::text(
                 painter,
                 Pos2::new(rect.right() - 20.0, rect.center().y),
                 Align2::RIGHT_CENTER,
@@ -1114,7 +1087,18 @@ pub fn desktop(
                 w::font(14.0, if lit { Weight::Semibold } else { Weight::Regular }),
                 frame.c(if lit { frame.theme.ink } else { frame.theme.low }),
             );
+            end = shown.left() - 12.0;
         }
+        // The name of a hidden game can be long; it stops before the value.
+        let left = rect.left() + 20.0;
+        w::text_elided(
+            painter,
+            Pos2::new(left, rect.center().y),
+            end - left,
+            &row.title,
+            w::font(16.0, Weight::Semibold),
+            ink,
+        );
         hits.push(Hit {
             rect,
             target: Target::Item(index),

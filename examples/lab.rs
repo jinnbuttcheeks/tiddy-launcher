@@ -302,7 +302,6 @@ fn drawing_lines(lab: &mut Lab) {
                     frame,
                     &games,
                     &[],
-                    &[],
                     &nobody,
                     false,
                     "All",
@@ -320,7 +319,6 @@ fn drawing_lines(lab: &mut Lab) {
                 panel::apps(
                     frame,
                     &apps,
-                    &[],
                     &nobody,
                     &mut state,
                     &mut images,

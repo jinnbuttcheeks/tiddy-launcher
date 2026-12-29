@@ -179,9 +179,20 @@ impl PillApp {
         let right = (panel.right() - RIGHT).min(limit - GAP);
         let words = alpha * if song.playing { 1.0 } else { PAUSED };
         let cover = Rect::from_min_size(Pos2::new(left, y - COVER / 2.0), Vec2::splat(COVER));
-        music.draw_cover(painter, theme, cover, words);
 
         let buttons = right - BUTTON * 3.0 - 8.0;
+        // Only Spotifast can be asked for its window.
+        if song.spotifast {
+            let rect = Rect::from_min_max(
+                Pos2::new(left - 6.0, y - COVER / 2.0 - 4.0),
+                Pos2::new(buttons - GAP / 2.0, y + COVER / 2.0 + 4.0),
+            );
+            if self.last_pointer.is_some_and(|pos| rect.contains(pos)) {
+                painter.rect_filled(rect, 8.0, theme.ink.gamma_multiply(0.10 * alpha));
+            }
+            self.hits.push(Hit { rect, target: Target::SongPlayer });
+        }
+        music.draw_cover(painter, theme, cover, words);
         let text = cover.right() + GAP;
         // A song without an artist has its name in the middle.
         let lines = if song.artist.is_empty() {

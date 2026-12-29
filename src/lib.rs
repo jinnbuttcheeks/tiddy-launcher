@@ -31,6 +31,7 @@ pub mod rtss;
 pub mod settings;
 pub mod setup;
 pub mod sound;
+pub mod spotifast;
 pub mod steam;
 pub mod store;
 pub mod taskbar;

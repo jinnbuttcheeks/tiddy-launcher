@@ -55,6 +55,8 @@ pub struct Song {
     pub can_go_back: bool,
     pub can_toggle: bool,
     pub can_skip: bool,
+    /// The player is Spotifast, which can be asked for its window.
+    pub spotifast: bool,
 }
 
 impl Song {
@@ -152,6 +154,7 @@ fn rehearse(orders: &Receiver<Order>, say: impl Fn(News)) {
             can_go_back: second,
             can_toggle: true,
             can_skip: !second,
+            spotifast: !second,
         }
     };
     let (mut second, mut playing) = (false, true);
@@ -328,6 +331,9 @@ fn words(session: &Session) -> Option<Song> {
         can_go_back: false,
         can_toggle: false,
         can_skip: false,
+        spotifast: session
+            .SourceAppUserModelId()
+            .is_ok_and(|id| crate::spotifast::is_player(&id.to_string_lossy())),
     })
 }
 

@@ -141,7 +141,7 @@ Tiddy uses these when they are there and works the same without them.
 | Everything you can do with a game or an app, in a menu | Right-click, `Shift+F10` | |
 | Pin to Home, or unpin | `Del` | Menu |
 | Arrange the pins on Home | `Alt` and an arrow key, or drag a pin | Left stick click, then the D-pad |
-| Hide, or show again | `F2`, middle-click | X |
+| Hide | `F2`, middle-click | X |
 | Open Peek, once it is on | `Alt+Q` | |
 | Pin Peek's page over the game, or take it away | `Alt+Shift+Q` | |
 | Move between Apps and Library | `F3` | Left stick click |
@@ -175,6 +175,7 @@ Type these into the search on Home. Type `?` to see a few of them.
 | `dl`, `docs`, `pics`, `vids` | Opens that folder |
 | `close` and an app's name | Asks that app to close, as its own close button does |
 | `sleep`, `restart`, `shutdown`, `sign out` | What they say |
+| `play` and a song, `like`, `shuffle`, `repeat` | With [Spotifast](#spotifast) on this PC |
 
 Whatever ends something asks for a second press first. Short names find
 games and apps too, and what you picked for the same letters comes first the
@@ -189,8 +190,9 @@ administrator, change its cover, move it between Apps and Library, or open
 the folder it is in. Only what works for that item is listed.
 
 **Remove from Tiddy** takes it out of Tiddy and nothing else: nothing is
-uninstalled or deleted. It waits, dimmed, at the end of the Library or Apps;
-right-click it there and choose **Show again** to bring it back.
+uninstalled or deleted. It is gone from Home, the Library, Apps and search.
+To bring it back, open **Settings**, **Hidden items** and choose it there;
+the row is there only while something is hidden.
 
 ## Choosing what is on Home
 
@@ -260,6 +262,22 @@ and most browsers do. Windows tells Tiddy when the song changes, so nothing
 is checked on a timer, and Tiddy listens only while the pill is under the
 pointer or the panel is open. Nothing about your music is saved or sent.
 **Settings**, **Show music** turns it off.
+
+### Spotifast
+
+[Spotifast](https://github.com/crmne/spotifast) is a small Spotify player by
+other hands. If it is among your apps, Tiddy can ask it for more than the
+three buttons:
+
+- Type `play` and a song into the search on Home, or `play artist`,
+  `play album` or `play playlist` and a name. Spotifast plays the best match.
+- `like`, `shuffle` and `repeat` do what their buttons in Spotifast do.
+- Click the song in the panel's top bar to open Spotifast.
+
+Tiddy uses the commands Spotifast documents for this, and Spotifast has to
+be running. Signing in to Spotify happens in Spotifast; Tiddy never sees
+the account. Only what you type after `play` is passed on, and Spotifast
+searches Spotify for it. Without Spotifast, none of this is shown.
 
 ## Peek
 

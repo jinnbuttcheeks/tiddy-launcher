@@ -19,6 +19,8 @@ pub enum Target {
     Filter,
     /// A button of the player's in the top bar.
     Song(crate::music::Press),
+    /// The song itself in the top bar, which opens its player.
+    SongPlayer,
     /// The Power button at the foot of the rail, which opens or closes the
     /// Power menu.
     Power,

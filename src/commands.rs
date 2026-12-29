@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::power::PowerAction;
 use crate::sound::Change;
+use crate::spotifast::{Kind, Order};
 use crate::ui::screens::Screen;
 
 /// One of the owner's own folders.
@@ -34,6 +35,8 @@ pub enum Command {
     Folder(Folder),
     /// Shows a saved reference on the Peek tab.
     Page(u64),
+    /// Has Spotifast do something.
+    Spotifast(Order),
     /// Asks an app's windows to close.
     Close(Vec<isize>),
     Power(PowerAction),
@@ -99,12 +102,22 @@ const ENTRIES: &[Entry] = &[
     (&["quit", "close tiddy", "quit tiddy"], "Close Tiddy", Command::CloseTiddy),
 ];
 
+/// Those there only while Spotifast is on this PC.
+const SPOTIFAST: &[Entry] = &[
+    (&["play"], "Play from Spotify", Command::Type("play ")),
+    (&["like", "unlike"], "Like this song, or take the like back", Command::Spotifast(Order::Like)),
+    (&["shuffle"], "Shuffle on or off", Command::Spotifast(Order::Shuffle)),
+    (&["repeat"], "Repeat all, one or off", Command::Spotifast(Order::Repeat)),
+];
+
 /// The names shown for a lone question mark.
 const EXAMPLES: [&str; 7] = ["vol", "temp", "tidy", "bar", "dl", "close", "restart"];
 
 fn row_of((names, title, command): &Entry) -> Row {
     let what = match command {
         Command::Folder(_) => "Folder",
+        Command::Spotifast(_) => "Spotifast",
+        Command::Type("play ") => "Spotifast",
         command if command.asks() => "Command, asks first",
         _ => "Command",
     };
@@ -146,10 +159,35 @@ fn volume(query: &str) -> Option<Row> {
     })
 }
 
+/// What to play: `play` and a song, or `play artist`, `play album` or
+/// `play playlist` and a name.
+fn song(query: &str) -> Option<Row> {
+    let words = query.strip_prefix("play ")?.trim();
+    let (kind, words) = [
+        ("artist ", Kind::Artist),
+        ("album ", Kind::Album),
+        ("playlist ", Kind::Playlist),
+    ]
+    .into_iter()
+    .find_map(|(name, kind)| Some((kind, words.strip_prefix(name)?.trim())))
+    .unwrap_or((Kind::Song, words));
+    (!words.is_empty()).then(|| Row {
+        title: format!("Play {}{words}", kind.before_name()),
+        command: Command::Spotifast(Order::Play(kind, words.to_owned())),
+        kind: "Spotifast".to_owned(),
+    })
+}
+
 /// What `query` means. `pages` are the saved references by number and name,
 /// and `running` the apps that could be closed, needed only when
-/// [`app_to_close`] finds a name.
-pub fn matching(query: &str, pages: &[(u64, String)], running: &[Running]) -> Matches {
+/// [`app_to_close`] finds a name. `spotifast` says whether that player is
+/// on this PC; its commands are offered only then.
+pub fn matching(
+    query: &str,
+    pages: &[(u64, String)],
+    running: &[Running],
+    spotifast: bool,
+) -> Matches {
     let query = query.trim_start().to_lowercase();
     let mut matches = Matches::default();
     if let Some(app) = app_to_close(&query) {
@@ -179,11 +217,15 @@ pub fn matching(query: &str, pages: &[(u64, String)], running: &[Running]) -> Ma
         return matches;
     }
     matches.first.extend(volume(query));
+    if spotifast {
+        matches.first.extend(song(query));
+    }
     // One letter means too little to offer a command for.
     if query.chars().count() < 2 {
         return matches;
     }
-    for entry in ENTRIES {
+    let players: &[Entry] = if spotifast { SPOTIFAST } else { &[] };
+    for entry in ENTRIES.iter().chain(players) {
         if entry.0.contains(&query) {
             matches.first.push(row_of(entry));
         } else if entry.0.iter().any(|name| name.starts_with(query)) {
@@ -341,7 +383,7 @@ mod tests {
     use super::*;
 
     fn first(query: &str) -> Option<Command> {
-        matching(query, &[], &[]).first.into_iter().next().map(|row| row.command)
+        matching(query, &[], &[], false).first.into_iter().next().map(|row| row.command)
     }
 
     #[test]
@@ -362,21 +404,21 @@ mod tests {
         assert_eq!(first("restart"), Some(Command::Power(PowerAction::Restart)));
         assert_eq!(first("reboot"), Some(Command::Power(PowerAction::Restart)));
         assert_eq!(first("dl"), Some(Command::Folder(Folder::Downloads)));
-        let begun = matching("rest", &[], &[]);
+        let begun = matching("rest", &[], &[], false);
         assert!(begun.first.is_empty());
         assert_eq!(begun.after[0].command, Command::Power(PowerAction::Restart));
     }
 
     #[test]
     fn one_letter_offers_no_command_and_a_question_mark_shows_some() {
-        assert_eq!(matching("r", &[], &[]), Matches::default());
-        assert_eq!(matching("", &[], &[]), Matches::default());
-        assert_eq!(matching("?", &[], &[]).first.len(), EXAMPLES.len());
+        assert_eq!(matching("r", &[], &[], false), Matches::default());
+        assert_eq!(matching("", &[], &[], false), Matches::default());
+        assert_eq!(matching("?", &[], &[], false).first.len(), EXAMPLES.len());
     }
 
     #[test]
     fn whatever_ends_something_asks_first() {
-        for (names, _, command) in ENTRIES {
+        for (names, _, command) in ENTRIES.iter().chain(SPOTIFAST) {
             let ends = ["sleep", "restart", "shutdown", "sign out", "quit"].contains(&names[0]);
             assert_eq!(command.asks(), ends, "{}", names[0]);
         }
@@ -385,7 +427,7 @@ mod tests {
 
     #[test]
     fn no_name_belongs_to_two_commands() {
-        let mut names: Vec<&str> = ENTRIES.iter().flat_map(|entry| entry.0).copied().collect();
+        let mut names: Vec<&str> = ENTRIES.iter().chain(SPOTIFAST).flat_map(|entry| entry.0).copied().collect();
         let all = names.len();
         names.sort_unstable();
         names.dedup();
@@ -399,7 +441,7 @@ mod tests {
             Running { name: "Notepad".into(), windows: vec![9] },
         ];
         let titles = |query: &str| -> Vec<String> {
-            matching(query, &[], &running).first.into_iter().map(|row| row.title).collect()
+            matching(query, &[], &running, false).first.into_iter().map(|row| row.title).collect()
         };
         assert_eq!(titles("close dc"), ["Close Discord"]);
         assert_eq!(titles("close note"), ["Close Notepad"]);
@@ -410,10 +452,31 @@ mod tests {
     }
 
     #[test]
+    fn songs_are_offered_only_with_spotifast_there() {
+        let first = |query: &str| matching(query, &[], &[], true).first.into_iter().next();
+        let play = |kind, words: &str| Command::Spotifast(Order::Play(kind, words.to_owned()));
+        let song = first("Play  Harbour Lights ").unwrap();
+        assert_eq!(song.command, play(Kind::Song, "harbour lights"));
+        assert_eq!(song.title, "Play harbour lights");
+        let artist = first("play artist someone").unwrap();
+        assert_eq!(artist.command, play(Kind::Artist, "someone"));
+        assert_eq!(artist.title, "Play the artist someone");
+        // The kind on its own is a song's name.
+        assert_eq!(first("play album").unwrap().command, play(Kind::Song, "album"));
+        assert_eq!(first("play").unwrap().command, Command::Type("play "));
+        assert_eq!(first("play ").unwrap().command, Command::Type("play "));
+        assert_eq!(first("like").unwrap().command, Command::Spotifast(Order::Like));
+        assert!(first("playground").is_none());
+        for query in ["play", "play x", "like", "shuffle", "repeat"] {
+            assert_eq!(matching(query, &[], &[], false), Matches::default(), "{query}");
+        }
+    }
+
+    #[test]
     fn references_are_found_by_any_word() {
         let pages = [(3, "Tanglewood map".to_owned())];
-        assert_eq!(matching("map", &pages, &[]).after[0].command, Command::Page(3));
-        assert!(matching("wood", &pages, &[]).after.is_empty());
+        assert_eq!(matching("map", &pages, &[], false).after[0].command, Command::Page(3));
+        assert!(matching("wood", &pages, &[], false).after.is_empty());
     }
 
     #[test]

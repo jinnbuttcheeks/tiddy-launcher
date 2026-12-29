@@ -8,8 +8,9 @@ use eframe::egui;
 use super::panel::{self, Found};
 use super::{DesktopAction, PillApp, quit};
 use crate::commands::{self, Command, Folder};
+use crate::spotifast::Order;
 use crate::ui::screens::{PowerEntry, Screen};
-use crate::{launch, store};
+use crate::{launch, spotifast, store};
 
 /// How long a command that ends something waits for its second press, in
 /// seconds.
@@ -44,7 +45,12 @@ impl PillApp {
             Vec::new()
         };
         let mut found =
-            commands::matching(&self.query, &pages, self.running.as_deref().unwrap_or_default());
+            commands::matching(
+            &self.query,
+            &pages,
+            self.running.as_deref().unwrap_or_default(),
+            self.spotifast().is_some(),
+        );
 
         let games = self.content.all_games.len();
         let place = |index: usize| {
@@ -143,6 +149,8 @@ impl PillApp {
                 self.update_results();
                 if text == "vol " {
                     self.say("Type a number, or up or down", now);
+                } else if text == "play " {
+                    self.say("Type a song, or artist, album or playlist and a name", now);
                 }
             }
             // Nor does it change how loud the owner's PC is.
@@ -158,6 +166,7 @@ impl PillApp {
                 });
                 self.command_news = Some(rx);
             }
+            Command::Spotifast(order) => self.ask_spotifast(order, ctx, now),
             Command::Readings => match crate::afterburner::read().map(|stats| stats.line()) {
                 Some(line) if !line.is_empty() => self.toast = Some((line, now + 7.0)),
                 _ => self.say("No readings: MSI Afterburner is not running", now),
@@ -204,6 +213,31 @@ impl PillApp {
             Command::Power(action) => self.run_power(PowerEntry::Pc(action), now),
             Command::CloseTiddy => quit(),
         }
+    }
+
+    /// Spotifast among the apps on this PC, hidden or not.
+    pub(super) fn spotifast(&self) -> Option<&crate::model::App> {
+        let content = &self.content;
+        content.all_apps.iter().chain(&content.hidden_apps).find(|app| spotifast::is_it(app))
+    }
+
+    /// Has Spotifast carry out `order`, on another thread since it answers
+    /// through a program of its own.
+    pub(super) fn ask_spotifast(&mut self, order: Order, ctx: &egui::Context, now: f64) {
+        // A test copy leaves the owner's music alone.
+        if self.launch.control.is_some() {
+            return self.say(format!("Test copy: would ask Spotifast for {order:?}"), now);
+        }
+        let Some(shortcut) = self.spotifast().map(|app| app.shortcut.clone()) else {
+            return self.say("Spotifast is not among the apps on this PC", now);
+        };
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(spotifast::ask(&shortcut, &order));
+            ctx.request_repaint();
+        });
+        self.command_news = Some(rx);
     }
 
     /// Says what a command that ran on a thread of its own came to.

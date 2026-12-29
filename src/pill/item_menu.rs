@@ -12,7 +12,7 @@ use super::{FocusedProgram, ItemRef};
 use crate::content::FILES_ID;
 use crate::model::{App, Game, LaunchSpec};
 use crate::pad::Nav;
-use crate::ui::screens::{self, LibraryItem, Screen};
+use crate::ui::screens::Screen;
 use crate::ui::theme::{Theme, size};
 use crate::{launch, library, trimmer, usage};
 
@@ -56,8 +56,6 @@ struct Facts {
     game: bool,
     /// The Files tile, which only opens.
     files: bool,
-    /// It was left out of Tiddy and is shown dimmed.
-    hidden: bool,
     pinned: bool,
     /// It is a pin on Home that has a place of its own.
     movable: bool,
@@ -77,7 +75,6 @@ struct Facts {
 /// The open menu.
 pub(super) struct ItemMenu {
     subject: Subject,
-    hidden: bool,
     location: Option<PathBuf>,
     rows: Vec<(Choice, &'static str)>,
     focus: usize,
@@ -107,31 +104,27 @@ fn rows(facts: Facts) -> Vec<(Choice, &'static str)> {
     if facts.files {
         return vec![(Choice::Open, "Open")];
     }
-    if facts.hidden {
-        rows.push((Choice::Hide, "Show again"));
-    } else {
-        rows.push((Choice::Open, if facts.game { "Play" } else { "Open" }));
-        // A game played lately stays on Home without its pin.
-        let pin = match (facts.pinned, facts.game) {
-            (false, _) => "Pin to Home",
-            (true, true) => "Unpin from Home",
-            (true, false) => "Remove from Home",
-        };
-        rows.push((Choice::Pin, pin));
-        if facts.movable {
-            rows.push((Choice::Arrange, "Move on Home"));
-        }
-        if facts.setup {
-            rows.push((Choice::Setup, "Setup and notes"));
-        }
-        if facts.admin {
-            rows.push((Choice::AdminOnce, "Run as administrator"));
-        }
-        match facts.always_admin {
-            Some(true) => rows.push((Choice::AdminAlways, "Stop always running as administrator")),
-            Some(false) => rows.push((Choice::AdminAlways, "Always run as administrator")),
-            None => {}
-        }
+    rows.push((Choice::Open, if facts.game { "Play" } else { "Open" }));
+    // A game played lately stays on Home without its pin.
+    let pin = match (facts.pinned, facts.game) {
+        (false, _) => "Pin to Home",
+        (true, true) => "Unpin from Home",
+        (true, false) => "Remove from Home",
+    };
+    rows.push((Choice::Pin, pin));
+    if facts.movable {
+        rows.push((Choice::Arrange, "Move on Home"));
+    }
+    if facts.setup {
+        rows.push((Choice::Setup, "Setup and notes"));
+    }
+    if facts.admin {
+        rows.push((Choice::AdminOnce, "Run as administrator"));
+    }
+    match facts.always_admin {
+        Some(true) => rows.push((Choice::AdminAlways, "Stop always running as administrator")),
+        Some(false) => rows.push((Choice::AdminAlways, "Always run as administrator")),
+        None => {}
     }
     if facts.cover {
         rows.push((Choice::NextCover, "Try another cover"));
@@ -146,9 +139,7 @@ fn rows(facts: Facts) -> Vec<(Choice, &'static str)> {
     if facts.location {
         rows.push((Choice::Location, "Open file location"));
     }
-    if !facts.hidden {
-        rows.push((Choice::Hide, "Remove from Tiddy"));
-    }
+    rows.push((Choice::Hide, "Remove from Tiddy"));
     rows
 }
 
@@ -216,39 +207,21 @@ fn location(subject: &Subject, exe: Option<&Path>) -> Option<PathBuf> {
 }
 
 impl PillApp {
-    /// The focused item, hidden ones included, and whether it is hidden.
-    fn menu_subject(&self) -> Option<(Subject, bool)> {
+    /// The focused item, if a menu can open on it.
+    fn menu_subject(&self) -> Option<Subject> {
         if self.setup.is_some() {
             return None;
         }
-        if let Some((_, item)) = self.focused_item() {
-            return Some(match item {
-                ItemRef::Game(game) => (Subject::Game(game.clone()), false),
-                ItemRef::App(app) => (Subject::App(app.clone()), false),
-            });
-        }
-        match self.browse.screen {
-            Screen::Library => match screens::library_item(
-                &self.shown_games,
-                &self.shown_hidden,
-                self.browse.library.focus,
-            )? {
-                LibraryItem::Hidden(game) => Some((Subject::Game(game.clone()), true)),
-                _ => None,
-            },
-            Screen::Apps => {
-                let at = self.browse.apps.focus.checked_sub(self.content.all_apps.len())?;
-                let app = self.content.hidden_apps.get(at)?;
-                Some((Subject::App(app.clone()), true))
-            }
-            _ => None,
-        }
+        self.focused_item().map(|(_, item)| match item {
+            ItemRef::Game(game) => Subject::Game(game.clone()),
+            ItemRef::App(app) => Subject::App(app.clone()),
+        })
     }
 
     /// Opens the focused item's menu at `at`.
     pub(super) fn open_item_menu(&mut self, at: Pos2) {
         self.close_item_menu();
-        let Some((subject, hidden)) = self.menu_subject() else {
+        let Some(subject) = self.menu_subject() else {
             return;
         };
         let plan = match self.focused_program() {
@@ -262,7 +235,6 @@ impl PillApp {
         let facts = Facts {
             game: matches!(subject, Subject::Game(_)),
             files: matches!(&subject, Subject::App(app) if app.id == FILES_ID),
-            hidden,
             pinned: match &subject {
                 Subject::Game(game) => self.content.game_pins.contains(&game.id),
                 Subject::App(app) => app.pinned,
@@ -285,7 +257,6 @@ impl PillApp {
         self.moving_pin = false;
         self.item_menu = Some(ItemMenu {
             subject,
-            hidden,
             location,
             rows: rows(facts),
             focus: 0,
@@ -410,15 +381,15 @@ impl PillApp {
             (Choice::Move, Subject::App(app)) => self.move_to_library(app, now),
             (Choice::Location, _) => self.open_location(menu.location.as_deref(), now),
             (Choice::Hide, Subject::Game(game)) => {
-                library::set_hidden(&self.data_dir, &game.id, !menu.hidden);
-                self.say(hidden_line(&game.name, !menu.hidden, "Library"), now);
+                library::set_hidden(&self.data_dir, &game.id, true);
+                self.say(hidden_line(&game.name), now);
             }
             (Choice::Hide, Subject::App(app)) => {
-                crate::apps::set_hidden(&self.data_dir, &app.id, !menu.hidden);
+                crate::apps::set_hidden(&self.data_dir, &app.id, true);
                 if app.pinned {
                     usage::set_pin(&self.data_dir, &app.id, false);
                 }
-                self.say(hidden_line(&app.name, !menu.hidden, "Apps"), now);
+                self.say(hidden_line(&app.name), now);
             }
             _ => {}
         }
@@ -433,7 +404,7 @@ impl PillApp {
         let Some(menu) = &self.item_menu else {
             return false;
         };
-        self.menu_subject().is_some_and(|(subject, _)| match &subject {
+        self.menu_subject().is_some_and(|subject| match &subject {
             Subject::Game(game) => game.id == menu.id(),
             Subject::App(app) => app.id == menu.id(),
         })
@@ -531,12 +502,9 @@ impl PillApp {
     }
 }
 
-fn hidden_line(name: &str, hidden: bool, list: &str) -> String {
-    if hidden {
-        format!("Removed {name}. It is at the end of {list} if you want it back.")
-    } else {
-        format!("Showing {name} again")
-    }
+/// What is said when a game or an app has been hidden.
+pub(super) fn hidden_line(name: &str) -> String {
+    format!("Removed {name}. Settings, Hidden items brings it back.")
 }
 
 #[cfg(test)]
@@ -550,7 +518,6 @@ mod tests {
     const ALL: Facts = Facts {
         game: true,
         files: false,
-        hidden: false,
         pinned: true,
         movable: true,
         setup: true,
@@ -576,9 +543,6 @@ mod tests {
         let least = titles(Facts::default());
         assert_eq!(least, ["Open", "Pin to Home", "Remove from Tiddy"]);
         assert_eq!(titles(Facts { files: true, ..ALL }), ["Open"]);
-        let hidden = titles(Facts { hidden: true, ..ALL });
-        assert_eq!(hidden[0], "Show again");
-        assert!(!hidden.contains(&"Play") && !hidden.contains(&"Remove from Tiddy"));
     }
 
     #[test]
