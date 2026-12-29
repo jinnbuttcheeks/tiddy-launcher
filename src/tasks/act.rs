@@ -60,6 +60,8 @@ pub enum Order {
     Restore(isize),
     /// Asks, as the window's own close button does.
     Close(Closing),
+    /// Asks several apps to close, each by its name. None is ever ended.
+    CloseAll(Vec<(String, Closing)>),
     /// Ends these at once. What was not saved is lost.
     End(Vec<Chosen>),
     /// Asks the app to close, and starts it again once it is gone.
@@ -81,6 +83,8 @@ pub enum Outcome {
     Refused(Why),
     /// So many of so many ended.
     Partly(usize, usize),
+    /// What came of each of several apps.
+    Each(Vec<(String, Outcome)>),
     /// A test copy leaves other programs alone.
     TestCopy,
     Failed(String),
@@ -89,11 +93,14 @@ pub enum Outcome {
 impl Order {
     /// What happened to `name`, and whether it is what was asked for.
     pub fn say(&self, name: &str, outcome: &Outcome) -> (String, bool) {
+        if let Outcome::Each(each) = outcome {
+            return say_each(each);
+        }
         let ended = matches!(self, Order::End(_));
         let text = match outcome {
             Outcome::Done => match self {
                 Order::Close(closing) if closing.one_window => format!("Closed a window of {name}"),
-                Order::Close(_) => format!("Closed {name}"),
+                Order::Close(_) | Order::CloseAll(_) => format!("Closed {name}"),
                 Order::End(_) => format!("Ended {name}"),
                 Order::Restart(..) => format!("Restarted {name}"),
                 Order::Switch(_) | Order::Minimize(_) | Order::Restore(_) => String::new(),
@@ -113,6 +120,7 @@ impl Order {
             }
             Outcome::Refused(why) => format!("Tiddy does not end {name}: {}", why.text()),
             Outcome::Partly(done, of) => format!("Ended {done} of {of} processes of {name}"),
+            Outcome::Each(_) => String::new(),
             Outcome::TestCopy => "A test copy leaves other programs alone".to_owned(),
             Outcome::Failed(error) if ended => format!("Windows did not end {name}: {error}"),
             Outcome::Failed(error) => format!("{name}: {error}"),
@@ -125,6 +133,29 @@ impl Order {
             ),
         )
     }
+}
+
+/// What came of closing several apps: a line for all of them, and below it
+/// one for each that is not simply closed.
+fn say_each(each: &[(String, Outcome)]) -> (String, bool) {
+    let shut = |outcome: &Outcome| matches!(outcome, Outcome::Done | Outcome::AlreadyGone);
+    let closed = each.iter().filter(|(_, outcome)| shut(outcome)).count();
+    let first = match (closed, each.len()) {
+        (1, 1) => "Closed 1 app".to_owned(),
+        (closed, all) if closed == all => format!("Closed {all} apps"),
+        (closed, all) => format!("Closed {closed} of {all} apps"),
+    };
+    let order = Order::Close(Closing::default());
+    let rest =
+        each.iter()
+            .filter(|(_, outcome)| !shut(outcome))
+            .map(|(name, outcome)| match outcome {
+                // Nothing is ended from here, so that is not offered either.
+                Outcome::NotResponding => format!("{name} is not responding and stays open"),
+                _ => order.say(name, outcome).0,
+            });
+    let lines: Vec<String> = std::iter::once(first).chain(rest).collect();
+    (lines.join("\n"), closed == each.len())
 }
 
 /// The one program a test copy of Tiddy may close or end.
@@ -141,6 +172,7 @@ pub fn carry_out(order: &mut Order, rehearsal: bool) -> Outcome {
         Order::Minimize(at) => show(*at, false),
         Order::Restore(at) => show(*at, true),
         Order::Close(closing) => close(closing, CLOSE_WAIT),
+        Order::CloseAll(all) => Outcome::Each(close_all(all)),
         Order::End(chosen) => end(chosen),
         Order::Restart(closing, launch) => match close(closing, RESTART_WAIT) {
             Outcome::Done | Outcome::AlreadyGone => {
@@ -164,6 +196,9 @@ impl Order {
             Order::Close(closing) | Order::Restart(closing, _) => {
                 closing.windows.iter().all(|(at, _)| dummy(*at))
             }
+            Order::CloseAll(all) => all
+                .iter()
+                .all(|(_, closing)| closing.windows.iter().all(|(at, _)| dummy(*at))),
             Order::End(chosen) => chosen.iter().all(|one| one.program == DUMMY),
         }
     }
@@ -222,6 +257,39 @@ fn switch_to(at: isize) -> Outcome {
         true => Outcome::NotResponding,
         false => Outcome::Failed("Windows kept another window in front".to_owned()),
     }
+}
+
+/// Asks several apps to close, all at once, so that one that asks about
+/// unsaved work does not hold up the others. Each is looked at again first.
+fn close_all(all: &[(String, Closing)]) -> Vec<(String, Outcome)> {
+    let one = |closing: &Closing| {
+        let Some(first) = closing.app.first() else {
+            return Outcome::Refused(Why::Unknown);
+        };
+        let process = match the_same(
+            first.key,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+        ) {
+            Ok(process) => process,
+            Err(outcome) => return outcome,
+        };
+        let path = window::program_of(first.key.id);
+        match read::never(&process, first.key.id, &path, &window::file_name(&path)) {
+            Some(why) => Outcome::Refused(why),
+            None => close(closing, CLOSE_WAIT),
+        }
+    };
+    std::thread::scope(|scope| {
+        let under_way: Vec<_> = all
+            .iter()
+            .map(|(name, closing)| (name, scope.spawn(move || one(closing))))
+            .collect();
+        let done = |(name, thread): (&String, std::thread::ScopedJoinHandle<'_, Outcome>)| {
+            let gone = |_| Outcome::Failed("it could not be asked to close".to_owned());
+            (name.clone(), thread.join().unwrap_or_else(gone))
+        };
+        under_way.into_iter().map(done).collect()
+    })
 }
 
 /// Asks the windows to close, and watches what they do for up to `wait`.
@@ -391,6 +459,45 @@ mod tests {
             },
             program: "ping.exe".to_owned(),
         }
+    }
+
+    #[test]
+    fn closing_several_says_what_did_not_close() {
+        let said = |each: &[(&str, Outcome)]| {
+            let own = |(name, outcome): &(&str, Outcome)| ((*name).to_owned(), outcome.clone());
+            say_each(&each.iter().map(own).collect::<Vec<_>>())
+        };
+        let all = said(&[("A", Outcome::Done), ("B", Outcome::AlreadyGone)]);
+        assert_eq!(all, ("Closed 2 apps".to_owned(), true));
+        let (text, well) = said(&[
+            ("A", Outcome::Done),
+            ("B", Outcome::StillOpen),
+            ("C", Outcome::InBackground),
+            ("D", Outcome::NotResponding),
+        ]);
+        assert!(!well);
+        assert!(text.starts_with("Closed 1 of 4 apps\nB is still open."));
+        assert!(text.contains("C closed its windows and still runs in the background"));
+        assert!(text.ends_with("D is not responding and stays open"));
+    }
+
+    #[test]
+    fn several_are_closed_only_if_they_are_still_the_same() {
+        let mut child = idler();
+        let mut other = chosen(&child);
+        other.key.born += 1;
+        let closing = Closing {
+            app: vec![other],
+            ..Closing::default()
+        };
+        let each = close_all(&[
+            ("Another".to_owned(), closing),
+            ("Nobody".to_owned(), Closing::default()),
+        ]);
+        assert_eq!(each[0].1, Outcome::AlreadyGone);
+        assert_eq!(each[1].1, Outcome::Refused(Why::Unknown));
+        assert!(child.try_wait().expect("its state").is_none());
+        child.kill().expect("it ends");
     }
 
     #[test]

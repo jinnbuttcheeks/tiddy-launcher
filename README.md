@@ -336,6 +336,24 @@ title or process number, and click a column to sort by it.
 - **Right-click** also has minimize, restore, the file's folder, its
   properties, copying its number or path, and pinning it to Home.
 
+### Prepare for a game
+
+The **Prepare** page closes several apps at once. There are two lists,
+**Competitive** and **Casual**. Both start empty: tick the open apps to close
+and the list in use remembers them, across updates of those apps as well.
+
+**Close Selected** first shows which apps close, what they use now and what
+stays open. Then each is asked to close, as by its own close button. One with
+unsaved work can ask about it and stays open until you answer; none is ever
+ended by force. Afterwards Tiddy says which ones are still open. Not all the
+memory they used may become free, and a game may not run faster.
+
+Right-click an app and choose **Protect from Prepare** to keep it open
+whatever the lists say. Games, what comes with Windows, security and
+anti-cheat programs, and anything that Windows does not identify always stay
+open. An app without a window is not listed, since it cannot be asked to
+close.
+
 ### When a game hangs
 
 When a game, or anything else that fills the screen, has not answered for

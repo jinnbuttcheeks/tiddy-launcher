@@ -7,6 +7,7 @@
 
 pub mod act;
 pub mod gpu;
+pub mod prepare;
 pub mod read;
 pub mod service;
 

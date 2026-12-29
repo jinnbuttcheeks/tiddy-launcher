@@ -21,6 +21,7 @@ use crate::pad::Nav;
 use crate::peek::window;
 use crate::settings::Settings;
 use crate::tasks::act::{self, Chosen, Closing, Launch, Order};
+use crate::tasks::prepare::{self, Entry, List, Lists, Stays};
 use crate::tasks::service::Service;
 use crate::tasks::{self, App, Key, Load, Process, Sort, View, Why};
 use crate::ui::screens::Screen;
@@ -49,6 +50,11 @@ const FIGURES: f32 = 384.0;
 const PAGES: usize = usize::MAX - 8;
 const PAUSE: usize = usize::MAX - 9;
 const HEADS: usize = usize::MAX - 24;
+/// The names of the lists on the Prepare page, and its button.
+const LISTS: usize = usize::MAX - 12;
+const GO: usize = usize::MAX - 13;
+/// The most apps a sheet names before it says how many more there are.
+const NAMED: usize = 10;
 
 /// Something needs a look: a program that does not respond.
 pub(super) const AMBER: Color32 = Color32::from_rgb(240, 180, 70);
@@ -64,16 +70,19 @@ enum Page {
     #[default]
     Apps,
     Background,
+    /// Choosing apps to close together before a game.
+    Prepare,
     Overview,
 }
 
 impl Page {
-    const ALL: [Page; 3] = [Page::Apps, Page::Background, Page::Overview];
+    const ALL: [Page; 4] = [Page::Apps, Page::Background, Page::Prepare, Page::Overview];
 
     fn title(self) -> &'static str {
         match self {
             Page::Apps => "Apps",
             Page::Background => "Background",
+            Page::Prepare => "Prepare",
             Page::Overview => "Overview",
         }
     }
@@ -89,13 +98,20 @@ enum Id {
     Process(Key, Key),
     /// Opens and closes the list of what belongs to Windows.
     System,
+    /// An app of the owner's lists that is not running, by its place among
+    /// those: first the list in use, then the protected ones.
+    Absent(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Spot {
     /// The names of the pages.
     Pages,
+    /// The names of the lists, on the Prepare page.
+    Lists,
     Row(Id),
+    /// The button that closes what is chosen, on the Prepare page.
+    Go,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +126,8 @@ struct Row {
     hung: bool,
     /// Whether what it holds is shown, if it holds anything.
     open: Option<bool>,
+    /// Whether it is chosen, where it can be.
+    tick: Option<bool>,
 }
 
 /// Something the menu of a row offers.
@@ -128,6 +146,8 @@ enum Choice {
     CopyId,
     CopyPath,
     Pin,
+    Protect,
+    Unprotect,
 }
 
 struct Menu {
@@ -206,6 +226,10 @@ pub(super) struct TasksTab {
     known_news: Option<Receiver<HashMap<String, Tile>>>,
     /// Where the rows' close buttons were last drawn.
     closes: Vec<(Id, Rect)>,
+    /// The owner's lists for the Prepare page, once they have been read.
+    lists: Option<Lists>,
+    /// The apps that are games, or fill the screen as one.
+    games: HashSet<Key>,
 }
 
 impl Default for TasksTab {
@@ -234,6 +258,8 @@ impl Default for TasksTab {
             known_of: None,
             known_news: None,
             closes: Vec::new(),
+            lists: None,
+            games: HashSet::new(),
         }
     }
 }
@@ -290,7 +316,7 @@ impl TasksTab {
     fn row(&self) -> Option<&Row> {
         match self.focus {
             Spot::Row(id) => self.rows.iter().find(|row| row.id == id),
-            Spot::Pages => None,
+            _ => None,
         }
     }
 
@@ -307,7 +333,7 @@ impl TasksTab {
     fn app(&self, id: Id) -> Option<&App> {
         let key = match id {
             Id::App(key) | Id::Window(key, _) | Id::Process(key, _) => key,
-            Id::System => return None,
+            Id::System | Id::Absent(_) => return None,
         };
         self.view.as_ref()?.all().find(|app| app.main().key == key)
     }
@@ -363,6 +389,7 @@ impl TasksTab {
                         born: 0,
                         hung: false,
                         open: Some(open),
+                        tick: None,
                     });
                     rows = under;
                     if open {
@@ -373,6 +400,7 @@ impl TasksTab {
                     }
                 }
             }
+            Page::Prepare => rows = self.rows_to_prepare(view, &query),
             Page::Overview => {}
         }
         self.rows = rows;
@@ -382,7 +410,7 @@ impl TasksTab {
         {
             let app = match id {
                 Id::App(key) | Id::Window(key, _) | Id::Process(key, _) => Some(Id::App(key)),
-                Id::System => None,
+                Id::System | Id::Absent(_) => None,
             };
             let at = self.first.min(self.rows.len().saturating_sub(1));
             let near = self
@@ -417,15 +445,14 @@ impl TasksTab {
 
     fn walk(&mut self, step: isize) {
         self.free = false;
-        let at = match self.focus {
-            Spot::Pages => 0,
-            Spot::Row(id) => 1 + self.rows.iter().position(|row| row.id == id).unwrap_or(0),
-        };
-        let to = at.saturating_add_signed(step).min(self.rows.len());
-        self.focus = match to.checked_sub(1) {
-            Some(place) => Spot::Row(self.rows[place].id),
-            None => Spot::Pages,
-        };
+        let mut spots = vec![Spot::Pages];
+        let prepares = self.page == Page::Prepare;
+        spots.extend(prepares.then_some(Spot::Lists));
+        spots.extend(self.rows.iter().map(|row| Spot::Row(row.id)));
+        spots.extend(prepares.then_some(Spot::Go));
+        let at = spots.iter().position(|spot| *spot == self.focus);
+        let to = at.unwrap_or(0).saturating_add_signed(step);
+        self.focus = spots[to.min(spots.len() - 1)];
     }
 
     /// Shows what a row holds, or puts it away. False if it holds nothing.
@@ -445,6 +472,121 @@ impl TasksTab {
         }
         self.fill();
         true
+    }
+
+    /// How many rows the page has room for.
+    fn room(&self) -> usize {
+        match self.page {
+            Page::Prepare => ROOM - 1,
+            _ => ROOM,
+        }
+    }
+
+    /// Why an app is not closed with others, if so.
+    fn stays(&self, app: &App) -> Option<Stays> {
+        let game = self.games.contains(&app.main().key);
+        match &self.lists {
+            Some(lists) => prepare::stays(app, lists, game),
+            None => Some(Stays::Unknown),
+        }
+    }
+
+    /// The apps that are chosen, open and may be closed.
+    fn chosen(&self) -> Vec<&App> {
+        let (Some(view), Some(lists)) = (&self.view, &self.lists) else {
+            return Vec::new();
+        };
+        let on_list = |app: &App| lists.is_chosen(&prepare::identity(&app.main().facts.path));
+        view.apps
+            .iter()
+            .filter(|app| on_list(app) && self.stays(app).is_none())
+            // One that is being closed is not asked again.
+            .filter(|app| !self.busy.contains_key(&app.main().key))
+            .collect()
+    }
+
+    /// The apps on the owner's lists that have no window now, and whether
+    /// each is there because it is protected.
+    fn absent(&self) -> Vec<(&Entry, bool)> {
+        let (Some(view), Some(lists)) = (&self.view, &self.lists) else {
+            return Vec::new();
+        };
+        let here: HashSet<String> = view
+            .apps
+            .iter()
+            .map(|app| prepare::identity(&app.main().facts.path))
+            .collect();
+        let chosen = lists
+            .chosen()
+            .iter()
+            .filter(|one| !lists.is_protected(&one.program));
+        chosen
+            .map(|one| (one, false))
+            .chain(lists.protected.iter().map(|one| (one, true)))
+            .filter(|(one, _)| !here.contains(&one.program))
+            .collect()
+    }
+
+    /// The Prepare page's rows: what can be chosen, then what stays open
+    /// and why, then what is on the lists and not open.
+    fn rows_to_prepare(&self, view: &View, query: &str) -> Vec<Row> {
+        let Some(lists) = &self.lists else {
+            return Vec::new();
+        };
+        let mut apps: Vec<_> = view
+            .apps
+            .iter()
+            .filter(|app| fits(app, query))
+            .map(|app| (app, app.load(), self.stays(app)))
+            .collect();
+        apps.sort_by(|(a, a_load, a_stays), (b, b_load, b_stays)| {
+            a_stays.is_some().cmp(&b_stays.is_some()).then_with(|| {
+                let a = (a.name(), a_load, a.main().key.born);
+                let b = (b.name(), b_load, b.main().key.born);
+                tasks::order(self.sort, self.turned, a, b)
+            })
+        });
+        let mut rows = Vec::new();
+        for (app, load, stays) in apps {
+            let main = app.main();
+            let mut row = app_row(app, load, None, self.busy.get(&main.key).copied());
+            match stays {
+                Some(stays) => row.note = format!("Stays open \u{b7} {}", stays.text()),
+                None => row.tick = Some(lists.is_chosen(&prepare::identity(&main.facts.path))),
+            }
+            rows.push(row);
+        }
+        for (place, (entry, protected)) in self.absent().into_iter().enumerate() {
+            if !entry.name.to_lowercase().contains(query) {
+                continue;
+            }
+            rows.push(Row {
+                id: Id::Absent(place),
+                name: entry.name.clone(),
+                note: match protected {
+                    true => "Not open \u{b7} You protect it".to_owned(),
+                    false => "Not open".to_owned(),
+                },
+                icon: PathBuf::new(),
+                load: Load::default(),
+                born: 0,
+                hung: false,
+                open: None,
+                tick: (!protected).then_some(true),
+            });
+        }
+        rows
+    }
+
+    /// What a row's app is remembered by, and what it is called.
+    fn entry(&self, id: Id) -> Option<Entry> {
+        if let Id::Absent(place) = id {
+            return self.absent().get(place).map(|(one, _)| (*one).clone());
+        }
+        let app = self.app(id)?;
+        let program = prepare::identity(&app.main().facts.path);
+        let name = app.main().facts.name.clone();
+        (!program.is_empty()).then_some(Entry { program, name })
     }
 
     fn show(&mut self, page: Page) {
@@ -505,6 +647,7 @@ fn app_row(app: &App, load: Load, open: Option<bool>, busy: Option<&'static str>
         born: main.key.born,
         hung: app.hung(),
         open,
+        tick: None,
     }
 }
 
@@ -526,6 +669,7 @@ fn inside(app: &App, rows: &mut Vec<Row>) {
             born: 0,
             hung: window.hung,
             open: None,
+            tick: None,
         });
     }
     let mut processes: Vec<&Process> = app.processes.iter().collect();
@@ -540,8 +684,36 @@ fn inside(app: &App, rows: &mut Vec<Row>) {
             born: one.key.born,
             hung: false,
             open: None,
+            tick: None,
         });
     }
+}
+
+/// What something uses, in words: its memory and its part of the processor.
+fn uses(load: &Load) -> String {
+    let mut parts = Vec::new();
+    parts.extend(load.memory.map(tasks::size));
+    parts.extend(load.cpu.map(|cpu| format!("{} CPU", tasks::percent(cpu))));
+    match parts.is_empty() {
+        true => "an unknown amount".to_owned(),
+        false => parts.join(" and "),
+    }
+}
+
+/// The box in front of an app that can be chosen.
+fn tick_box(painter: &egui::Painter, at: Pos2, on: bool, frame: &Frame<'_>) {
+    let rect = Rect::from_center_size(at, Vec2::splat(15.0));
+    if !on {
+        let stroke = egui::Stroke::new(1.4, frame.c(frame.theme.low));
+        painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+        return;
+    }
+    painter.rect_filled(rect, 4.0, frame.c(frame.theme.ink));
+    let ink = Color32::from_rgb(18, 18, 20);
+    let points = [(-3.6, 0.2), (-1.0, 2.8), (3.8, -2.8)];
+    let points = points.map(|(x, y)| at + Vec2::new(x, y)).to_vec();
+    let stroke = egui::Stroke::new(1.8, frame.c(ink));
+    painter.add(egui::Shape::line(points, stroke));
 }
 
 /// What closing an app asks: every window of it, or only `window`.
@@ -685,7 +857,21 @@ impl PillApp {
             if let Some(service) = &self.tasks.service {
                 service.now();
             }
-            if well && !text.is_empty() {
+            // Several apps: a line for all, and one for each that did not
+            // simply close, which needs more room than a toast.
+            if let Some((first, rest)) = text.split_once('\n') {
+                if self.browse.screen == Screen::Tasks && !self.tasks.holds() {
+                    self.tasks.sheet = Some(Sheet {
+                        title: first.to_owned(),
+                        text: rest.to_owned(),
+                        order: None,
+                        yes: "Close",
+                        on_yes: true,
+                    });
+                } else {
+                    self.complain(first.to_owned(), now);
+                }
+            } else if well && !text.is_empty() {
                 self.say(text, now);
             } else if !well {
                 self.complain(text, now);
@@ -714,6 +900,9 @@ impl PillApp {
             let every = Duration::from_millis(self.settings.tasks_refresh_ms.clamp(500, 10_000));
             self.tasks.service = Some(Service::start(every, move || wake.request_repaint()));
             self.learn_programs(ctx);
+            if self.tasks.lists.is_none() {
+                self.tasks.lists = Some(crate::store::load(&self.data_dir, prepare::FILE));
+            }
         }
         if let Some(known) = self
             .tasks
@@ -746,6 +935,22 @@ impl PillApp {
         if !tab.covered()
             && let Some(view) = tab.next.take()
         {
+            let front = self.win.as_ref().map_or(0, |win| win.previous_foreground());
+            let front = match super::fullscreen::fills_display(front) {
+                true => window::process_id(front),
+                false => 0,
+            };
+            let games = &self.content.all_games;
+            let is_game = |app: &&App| {
+                game_of(games, &app.main().facts.path).is_some()
+                    || app.processes.iter().any(|one| one.key.id == front)
+            };
+            tab.games = view
+                .apps
+                .iter()
+                .filter(is_game)
+                .map(|app| app.main().key)
+                .collect();
             let fresh = tab.view.replace(view).is_none();
             tab.fill();
             if fresh && let Some(first) = tab.rows.first() {
@@ -790,11 +995,24 @@ impl PillApp {
     /// Gives an order for `name` to a thread of its own.
     fn give(&mut self, ctx: &egui::Context, key: Option<Key>, name: String, mut order: Order) {
         let under_way = match order {
-            Order::Close(_) => Some("Closing\u{2026}"),
+            Order::Close(_) | Order::CloseAll(_) => Some("Closing\u{2026}"),
             Order::End(_) => Some("Ending\u{2026}"),
             Order::Restart(..) => Some("Restarting\u{2026}"),
             _ => None,
         };
+        // Several apps are each marked, and all are let go together.
+        let several: Vec<Key> = match &order {
+            Order::CloseAll(all) => {
+                let first = |(_, closing): &(String, Closing)| Some(closing.app.first()?.key);
+                all.iter().filter_map(first).collect()
+            }
+            _ => Vec::new(),
+        };
+        if !several.is_empty() {
+            let closing = several.iter().map(|key| (*key, "Closing\u{2026}"));
+            self.tasks.busy.extend(closing);
+            self.tasks.fill();
+        }
         if let (Some(key), Some(what)) = (key, under_way) {
             if self.tasks.busy.contains_key(&key) && !matches!(order, Order::End(_)) {
                 return;
@@ -808,8 +1026,117 @@ impl PillApp {
         crate::quiet::spawn("tiddy-tasks-act", move || {
             let outcome = act::carry_out(&mut order, rehearsal);
             let (text, well) = order.say(&name, &outcome);
+            for key in several {
+                let _ = tell.send((Some(key), String::new(), true));
+            }
             let _ = tell.send((key, text, well));
             wake.request_repaint();
+        });
+    }
+
+    /// Keeps the owner's lists for the Prepare page.
+    fn save_lists(&mut self, now: f64) {
+        self.tasks.fill();
+        let Some(lists) = &self.tasks.lists else {
+            return;
+        };
+        if let Err(error) = crate::store::save(&self.data_dir, prepare::FILE, lists) {
+            self.complain(format!("The list could not be saved: {error}"), now);
+        }
+    }
+
+    /// Chooses the focused app, or no longer.
+    fn tick_task(&mut self, now: f64) {
+        let Some(row) = self.tasks.row() else { return };
+        let (id, note) = (row.id, row.note.clone());
+        if row.tick.is_none() {
+            return match id {
+                Id::Absent(_) => self.open_task_menu(None),
+                _ => self.say(note, now),
+            };
+        }
+        let entry = self.tasks.entry(id);
+        if let (Some(entry), Some(lists)) = (entry, &mut self.tasks.lists) {
+            lists.choose(entry);
+            self.save_lists(now);
+        }
+    }
+
+    fn use_list(&mut self, list: List, now: f64) {
+        if let Some(lists) = &mut self.tasks.lists
+            && lists.list != list
+        {
+            lists.list = list;
+            self.tasks.first = 0;
+            self.save_lists(now);
+        }
+    }
+
+    fn protect_task(&mut self, id: Id, now: f64) {
+        let entry = self.tasks.entry(id);
+        let (Some(entry), Some(lists)) = (entry, &mut self.tasks.lists) else {
+            return;
+        };
+        let name = entry.name.clone();
+        let text = match lists.protect(entry) {
+            true => format!("{name} is never closed with others now"),
+            false => format!("{name} is no longer protected"),
+        };
+        self.say(text, now);
+        self.save_lists(now);
+    }
+
+    /// Shows what closing the chosen apps means, before any is asked to.
+    fn ask_to_close_chosen(&mut self, now: f64) {
+        let apps = self.tasks.chosen();
+        if apps.is_empty() {
+            return self.say("Choose the apps to close first", now);
+        }
+        let mut text = Vec::new();
+        for app in apps.iter().take(NAMED) {
+            text.push(format!("\u{2022} {}   {}", app.name(), uses(&app.load())));
+        }
+        if apps.len() > NAMED {
+            text.push(format!("and {} more", apps.len() - NAMED));
+        }
+        let all = Load::of(apps.iter().flat_map(|app| &app.processes));
+        text.push(format!(
+            "\nTogether they use {} now. Not all of that memory may become free, and a game may not run faster.",
+            uses(&all)
+        ));
+        text.push(
+            "Each is asked to close as by its own close button. One with unsaved work can ask you first, and none is forced."
+                .to_owned(),
+        );
+        let keys: HashSet<Key> = apps.iter().map(|app| app.main().key).collect();
+        let view = self.tasks.view.as_ref();
+        let mut stay: Vec<&str> = view
+            .into_iter()
+            .flat_map(|view| &view.apps)
+            .filter(|app| !keys.contains(&app.main().key))
+            .filter(|app| app.main().facts.never != Some(Why::Tiddy))
+            .map(App::name)
+            .collect();
+        let mut named = HashSet::new();
+        stay.retain(|name| named.insert(*name));
+        if !stay.is_empty() {
+            let more = match stay.len().checked_sub(NAMED) {
+                Some(more) if more > 0 => format!(" and {more} more"),
+                _ => String::new(),
+            };
+            let names: Vec<&str> = stay.iter().take(NAMED).copied().collect();
+            text.push(format!("\nStay open: {}{more}", names.join(", ")));
+        }
+        let order = apps
+            .iter()
+            .map(|app| (app.name().to_owned(), closing(app, None)))
+            .collect();
+        self.tasks.sheet = Some(Sheet {
+            title: format!("Close {}?", count(apps.len(), "app", "apps")),
+            text: text.join("\n"),
+            order: Some((String::new(), Order::CloseAll(order))),
+            yes: "Close Selected",
+            on_yes: false,
         });
     }
 
@@ -992,6 +1319,25 @@ impl PillApp {
         let Some(at) = at.or(drawn.map(|hit| hit.rect.center())) else {
             return;
         };
+        let guards = |tab: &TasksTab| {
+            let lists = tab.lists.as_ref()?;
+            let entry = tab.entry(id)?;
+            Some(match lists.is_protected(&entry.program) {
+                true => (Choice::Unprotect, "Stop protecting".to_owned()),
+                false => (Choice::Protect, "Protect from Prepare".to_owned()),
+            })
+        };
+        let guard = guards(&self.tasks);
+        if matches!(id, Id::Absent(_)) {
+            let rows = guard.into_iter().collect();
+            self.tasks.menu = Some(Menu {
+                id,
+                rows,
+                focus: 0,
+                at,
+            });
+            return;
+        }
         let Some(app) = self.tasks.app(id) else {
             return;
         };
@@ -1047,6 +1393,9 @@ impl PillApp {
         {
             rows.push((Choice::Pin, "Pin to Home".to_owned()));
         }
+        if matches!(id, Id::App(_)) && !app.is_system() && !own {
+            rows.extend(guard);
+        }
         self.tasks.menu = Some(Menu {
             id,
             rows,
@@ -1063,6 +1412,9 @@ impl PillApp {
             return;
         };
         self.tasks.focus = Spot::Row(menu.id);
+        if matches!(choice, Choice::Protect | Choice::Unprotect) {
+            return self.protect_task(menu.id, now);
+        }
         let Some(app) = self.tasks.app(menu.id) else {
             return;
         };
@@ -1093,6 +1445,7 @@ impl PillApp {
             Choice::Properties => self.about_task(),
             Choice::CopyId => self.copy(&number.to_string(), "Copied the process ID", now),
             Choice::CopyPath => self.copy(&path, "Copied the program's path", now),
+            Choice::Protect | Choice::Unprotect => {}
             Choice::Pin => {
                 if let Some(app) = self.tasks.known.get(&path.to_lowercase()).cloned() {
                     usage::set_pin(&self.data_dir, &app.id, true);
@@ -1172,6 +1525,22 @@ impl PillApp {
                 let to = page(Page::ALL.len() - 1, &self.tasks);
                 self.tasks.show(to);
             }
+            (Nav::Left | Nav::Right | Nav::Accept, Spot::Lists) => {
+                let now_on = self.tasks.lists.as_ref().map(|lists| lists.list);
+                let other = List::ALL.into_iter().find(|list| Some(*list) != now_on);
+                if let Some(other) = other {
+                    self.use_list(other, now);
+                }
+            }
+            (Nav::Accept, Spot::Go) if !self.enter_repeats => self.ask_to_close_chosen(now),
+            (Nav::Accept, Spot::Row(_))
+                if self.tasks.page == Page::Prepare && !self.enter_repeats =>
+            {
+                self.tick_task(now);
+            }
+            (Nav::Hide, _) if self.tasks.page == Page::Prepare => self.ask_to_close_chosen(now),
+            // Nothing is ended from the page that closes several.
+            (Nav::AlwaysAdmin, _) if self.tasks.page == Page::Prepare => {}
             (Nav::Right, _) => drop(self.tasks.unfold(Some(true))),
             (Nav::Left, Spot::Row(id)) => {
                 if !self.tasks.unfold(Some(false))
@@ -1315,7 +1684,7 @@ impl PillApp {
             self.wheel -= scroll;
             let steps = (self.wheel / super::WHEEL_STEP).trunc();
             self.wheel -= steps * super::WHEEL_STEP;
-            let last = self.tasks.rows.len().saturating_sub(ROOM);
+            let last = self.tasks.rows.len().saturating_sub(self.tasks.room());
             self.tasks.first = self
                 .tasks
                 .first
@@ -1331,6 +1700,20 @@ impl PillApp {
             if clicked {
                 self.tasks.show(*page);
                 self.tasks.focus = Spot::Pages;
+            }
+            return;
+        }
+        if let Some(list) = index.checked_sub(LISTS).and_then(|at| List::ALL.get(at)) {
+            if clicked {
+                self.tasks.focus = Spot::Lists;
+                self.use_list(*list, now);
+            }
+            return;
+        }
+        if index == GO {
+            if clicked {
+                self.tasks.focus = Spot::Go;
+                self.ask_to_close_chosen(now);
             }
             return;
         }
@@ -1364,6 +1747,9 @@ impl PillApp {
             .hits
             .iter()
             .any(|hit| hit.target == Target::Item(index) && pos.x < hit.rect.left() + 26.0);
+        if middle && self.tasks.page == Page::Prepare {
+            return;
+        }
         if middle || (clicked && on_close) {
             self.close_task(ctx, now);
         } else if menu_click {
@@ -1390,6 +1776,21 @@ impl PillApp {
             return vec![choose, ("B", "Esc", "Return")];
         }
         let sort = ("L3", "F3", "Sort");
+        if self.tasks.page == Page::Prepare {
+            let go = ("X", "Del", "Close Selected");
+            return match self.tasks.focus {
+                Spot::Row(_) => vec![
+                    ("A", "Enter", "Choose"),
+                    go,
+                    ("\u{2261}", "Shift+F10", "More"),
+                    sort,
+                    close,
+                ],
+                Spot::Go => vec![("A", "Enter", "Close Selected"), close],
+                Spot::Lists => vec![("D-pad", "\u{2190} \u{2192}", "List"), go, close],
+                Spot::Pages => vec![("D-pad", "\u{2190} \u{2192}", "Page"), go, close],
+            };
+        }
         match self.tasks.row().map(|row| row.id) {
             Some(Id::App(_)) if self.tasks.page == Page::Apps => vec![
                 ("A", "Enter", "Switch to"),
@@ -1436,10 +1837,19 @@ impl PillApp {
             ));
         }
         let Some(row) = tab.row() else {
-            return Some(format!("Page {}", tab.page.title()));
+            return Some(match tab.focus {
+                Spot::Lists => format!("List {}", tab.lists.as_ref()?.list.title()),
+                Spot::Go => format!("Close Selected: {}", tab.chosen().len()),
+                _ => format!("Page {}", tab.page.title()),
+            });
+        };
+        let tick = match row.tick {
+            Some(true) => "[x] ",
+            Some(false) => "[ ] ",
+            None => "",
         };
         Some(format!(
-            "{} | {} | {} rows",
+            "{tick}{} | {} | {} rows",
             row.name,
             row.note,
             tab.rows.len()
@@ -1704,7 +2114,11 @@ impl PillApp {
             self.draw_overview(frame);
         } else {
             self.draw_task_list(frame);
-            self.draw_totals(frame);
+            if self.tasks.page == Page::Prepare {
+                self.draw_prepare(frame);
+            } else {
+                self.draw_totals(frame);
+            }
         }
         self.draw_task_menu(frame, card);
         self.draw_task_sheet(frame, card);
@@ -1772,17 +2186,20 @@ impl PillApp {
         let small = || w::font(type_size::SMALL, Weight::Regular);
         let at = match tab.focus {
             Spot::Row(id) => tab.rows.iter().position(|row| row.id == id),
-            Spot::Pages => None,
+            _ => None,
         };
-        let last = tab.rows.len().saturating_sub(ROOM);
+        // The Prepare page has the names of the lists above it.
+        let room = tab.room();
+        let lower = if tab.page == Page::Prepare { STEP } else { 0.0 };
+        let last = tab.rows.len().saturating_sub(room);
         tab.first = match at {
-            Some(at) if !tab.free => tab.first.min(at).max((at + 1).saturating_sub(ROOM)),
+            Some(at) if !tab.free => tab.first.min(at).max((at + 1).saturating_sub(room)),
             _ => tab.first,
         }
         .min(last);
 
         // The columns' names, which sort by them.
-        let y = area.top() + 43.0;
+        let y = area.top() + 43.0 + lower;
         let mut head = |at: Pos2, anchor: Align2, name: &str, sort: Sort| {
             let on = tab.sort == sort;
             let name = match (on, tab.turned) {
@@ -1798,7 +2215,7 @@ impl PillApp {
                 target: Target::Item(HEADS + place),
             });
         };
-        let name = match (tab.rows.len() > ROOM, tab.query.is_empty()) {
+        let name = match (tab.rows.len() > room, tab.query.is_empty()) {
             (true, _) => format!("Name \u{b7} {} rows", tab.rows.len()),
             _ => "Name".to_owned(),
         };
@@ -1823,7 +2240,7 @@ impl PillApp {
             } else {
                 "Nothing that runs has that name."
             };
-            let at = Pos2::new(area.left() + 14.0, area.top() + TOP + 20.0);
+            let at = Pos2::new(area.left() + 14.0, area.top() + TOP + lower + 20.0);
             w::text(
                 &painter,
                 at,
@@ -1839,10 +2256,10 @@ impl PillApp {
             .iter()
             .enumerate()
             .skip(tab.first)
-            .take(ROOM)
+            .take(room)
             .enumerate()
         {
-            let min = Pos2::new(area.left(), area.top() + TOP + place as f32 * STEP);
+            let min = Pos2::new(area.left(), area.top() + TOP + lower + place as f32 * STEP);
             let rect = Rect::from_min_size(min, Vec2::new(area.width(), ROW));
             let focused = at == Some(index);
             let key = w::key("task", place);
@@ -1871,6 +2288,9 @@ impl PillApp {
                     open,
                     frame.c(theme.mid),
                 );
+            }
+            if let Some(on) = row.tick {
+                tick_box(&painter, Pos2::new(left + 14.0, middle), on, frame);
             }
             if !row.icon.as_os_str().is_empty() {
                 let bounds =
@@ -1956,6 +2376,80 @@ impl PillApp {
                 tab.closes.push((row.id, button));
             }
         }
+    }
+
+    /// The names of the lists above the Prepare page's rows, and below them
+    /// what is chosen and the button that closes it.
+    fn draw_prepare(&mut self, frame: &Frame<'_>) {
+        let painter = frame.clipped();
+        let theme = frame.theme;
+        let area = frame.area;
+        let small = || w::font(type_size::SMALL, Weight::Regular);
+        let list = self.tasks.lists.as_ref().map(|lists| lists.list);
+        let mut left = area.left();
+        for (place, one) in List::ALL.into_iter().enumerate() {
+            let on = list == Some(one);
+            let rect =
+                Rect::from_min_size(Pos2::new(left, area.top() + 36.0), Vec2::new(118.0, 30.0));
+            left = rect.right() + 6.0;
+            let fill = if on { theme.selected } else { theme.raised };
+            painter.rect_filled(rect, radius::ROW, frame.c(fill));
+            let focused = on && self.tasks.focus == Spot::Lists;
+            row_edge(&painter, frame, rect, if focused { 1.0 } else { 0.0 });
+            w::text(
+                &painter,
+                rect.center(),
+                Align2::CENTER_CENTER,
+                one.title(),
+                w::font(type_size::NOTE, Weight::Semibold),
+                frame.c(if on { theme.ink } else { theme.mid }),
+            );
+            self.hits.push(Hit {
+                rect,
+                target: Target::Item(LISTS + place),
+            });
+        }
+        w::text(
+            &painter,
+            Pos2::new(left + 10.0, area.top() + 51.0),
+            Align2::LEFT_CENTER,
+            "Tick the apps to close before a game. Each list is remembered.",
+            small(),
+            frame.c(theme.mid),
+        );
+        let chosen = self.tasks.chosen();
+        let load = Load::of(chosen.iter().flat_map(|app| &app.processes));
+        let text = match chosen.len() {
+            0 => "Nothing chosen".to_owned(),
+            some => format!("{some} chosen   \u{b7}   they use {} now", uses(&load)),
+        };
+        let any = !chosen.is_empty();
+        let size = Vec2::new(148.0, 34.0);
+        let rect = Rect::from_min_size(area.right_bottom() - size, size);
+        w::text(
+            &painter,
+            Pos2::new(area.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            &text,
+            small(),
+            frame.c(theme.mid),
+        );
+        let fill = if any { theme.selected } else { theme.raised };
+        painter.rect_filled(rect, radius::ROW, frame.c(fill));
+        let focused = self.tasks.focus == Spot::Go;
+        row_edge(&painter, frame, rect, if focused { 1.0 } else { 0.0 });
+        w::text(
+            &painter,
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Close Selected\u{2026}",
+            w::font(type_size::NOTE, Weight::Semibold),
+            frame.c(if any { theme.ink } else { theme.low }),
+        );
+        self.hits.push(Hit {
+            rect,
+            target: Target::Item(GO),
+        });
     }
 
     /// One line on what the whole PC uses, under the list.
@@ -2475,6 +2969,81 @@ mod tests {
         // An app of one window and one process holds nothing.
         tab.walk(1);
         assert!(!tab.unfold(None));
+    }
+
+    fn to_prepare() -> TasksTab {
+        let mut tab = tab();
+        tab.lists = Some(Lists::default());
+        tab.sort = Sort::Name;
+        tab.show(Page::Prepare);
+        tab
+    }
+
+    fn choose(tab: &mut TasksTab, place: usize) {
+        let entry = tab.entry(tab.rows[place].id).expect("a program");
+        tab.lists.as_mut().expect("the lists").choose(entry);
+        tab.fill();
+    }
+
+    #[test]
+    fn only_what_the_owner_ticks_is_closed_with_others() {
+        let mut tab = to_prepare();
+        // Only what has a window can be asked to close.
+        assert_eq!(names(&tab), ["browser.exe", "notes.exe"]);
+        assert!(tab.rows.iter().all(|row| row.tick == Some(false)));
+        assert!(tab.chosen().is_empty());
+        choose(&mut tab, 1);
+        assert_eq!(tab.rows[1].tick, Some(true));
+        let chosen: Vec<_> = tab.chosen().iter().map(|app| app.name()).collect();
+        assert_eq!(chosen, ["notes.exe"]);
+        // It is not asked a second time while it closes.
+        let key = tab.chosen()[0].main().key;
+        tab.busy.insert(key, "Closing");
+        assert!(tab.chosen().is_empty());
+    }
+
+    #[test]
+    fn a_game_and_a_protected_app_stay_though_they_are_ticked() {
+        let mut tab = to_prepare();
+        choose(&mut tab, 0);
+        choose(&mut tab, 1);
+        assert_eq!(tab.chosen().len(), 2);
+        let entry = tab.entry(tab.rows[0].id).expect("a program");
+        tab.lists.as_mut().expect("the lists").protect(entry);
+        tab.fill();
+        // What stays goes below what can be chosen, with the reason.
+        assert_eq!(names(&tab), ["notes.exe", "browser.exe"]);
+        assert_eq!(tab.rows[1].tick, None);
+        assert!(tab.rows[1].note.contains("You protect it"));
+        assert_eq!(tab.chosen().len(), 1);
+        let key = tab.chosen()[0].main().key;
+        tab.games.insert(key);
+        assert!(tab.chosen().is_empty());
+    }
+
+    #[test]
+    fn what_is_on_a_list_and_not_open_can_still_be_taken_off() {
+        let mut tab = to_prepare();
+        choose(&mut tab, 1);
+        tab.view.as_mut().expect("a view").apps.pop();
+        tab.fill();
+        assert_eq!(tab.rows[1].id, Id::Absent(0));
+        assert_eq!(tab.rows[1].tick, Some(true));
+        assert!(tab.chosen().is_empty());
+        choose(&mut tab, 1);
+        assert_eq!(names(&tab), ["browser.exe"]);
+    }
+
+    #[test]
+    fn the_focus_passes_the_lists_and_ends_on_the_button() {
+        let mut tab = to_prepare();
+        tab.focus = Spot::Pages;
+        tab.walk(1);
+        assert!(tab.focus == Spot::Lists);
+        for _ in 0..9 {
+            tab.walk(1);
+        }
+        assert!(tab.focus == Spot::Go);
     }
 
     #[test]
