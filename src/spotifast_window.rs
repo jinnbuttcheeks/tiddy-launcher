@@ -22,10 +22,11 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use windows::Win32::UI::WindowsAndMessaging::{
     GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetWindow, GetWindowLongPtrW,
-    GetWindowPlacement, HWND_NOTOPMOST, HWND_TOPMOST, IsHungAppWindow, IsIconic, SET_WINDOW_POS_FLAGS,
-    SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPlacement,
-    SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetWindowPlacement, HWND_NOTOPMOST, HWND_TOPMOST, IsHungAppWindow, IsIconic,
+    SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT,
+    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
 };
 
@@ -101,7 +102,10 @@ pub struct Status {
 enum Command {
     /// Shows the window exactly on `page`. With a shortcut, Spotifast may be
     /// asked for its window, or started, if there is none.
-    Show { page: Rect, shortcut: Option<PathBuf> },
+    Show {
+        page: Rect,
+        shortcut: Option<PathBuf>,
+    },
     /// Puts it away. If it had the keyboard, that goes to `return_to`.
     Park { return_to: isize },
     /// Gives it the keyboard.
@@ -123,14 +127,27 @@ impl Service {
         std::thread::Builder::new()
             .name("tiddy-spotifast".to_owned())
             .spawn(move || {
-                Worker { ctx, own, data_dir, status: shared, receiver, next: None, docked: None }.run();
+                Worker {
+                    ctx,
+                    own,
+                    data_dir,
+                    status: shared,
+                    receiver,
+                    next: None,
+                    postponed: None,
+                    docked: None,
+                }
+                .run();
             })
             .ok()?;
         Some(Self { sender, status })
     }
 
     pub fn status(&self) -> Status {
-        self.status.lock().map(|status| status.clone()).unwrap_or_default()
+        self.status
+            .lock()
+            .map(|status| status.clone())
+            .unwrap_or_default()
     }
 
     pub fn show(&self, page: Rect, shortcut: Option<PathBuf>) {
@@ -172,6 +189,8 @@ struct Worker {
     receiver: Receiver<Command>,
     /// A command that arrived while Spotifast was being waited for.
     next: Option<Command>,
+    /// What could not be shown yet, because a game covers the display.
+    postponed: Option<(Rect, Option<PathBuf>)>,
     docked: Option<Docked>,
 }
 
@@ -187,6 +206,12 @@ impl Worker {
                         self.follow();
                         continue;
                     }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else if let Some((page, shortcut)) = self.postponed.take() {
+                match self.receiver.recv_timeout(CORRECT) {
+                    Ok(command) => command,
+                    Err(RecvTimeoutError::Timeout) => Command::Show { page, shortcut },
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             } else {
@@ -216,12 +241,20 @@ impl Worker {
     }
 
     fn refuse(&self, why: &str) {
-        self.tell(|status| *status = Status { closed: Some(why.to_owned()), ..Status::default() });
+        self.tell(|status| {
+            *status = Status {
+                closed: Some(why.to_owned()),
+                ..Status::default()
+            }
+        });
     }
 
     fn show(&mut self, page: Rect, shortcut: Option<&Path>) {
         use crate::pill::fullscreen;
         if fullscreen::should_hide(fullscreen::read(self.own)) {
+            if self.docked.is_none() {
+                self.postponed = Some((page, shortcut.map(Path::to_owned)));
+            }
             return;
         }
         let front = window::foreground();
@@ -231,7 +264,12 @@ impl Worker {
             (None, None) => return self.refuse("Spotifast is closed"),
             (None, Some(shortcut)) => {
                 waited = true;
-                self.tell(|status| *status = Status { opening: true, ..Status::default() });
+                self.tell(|status| {
+                    *status = Status {
+                        opening: true,
+                        ..Status::default()
+                    }
+                });
                 match self.bring_up(shortcut) {
                     Ok(Some(target)) => target,
                     // The tab was left meanwhile.
@@ -240,7 +278,10 @@ impl Worker {
                 }
             }
         };
-        let new = self.docked.as_ref().is_none_or(|docked| docked.window != target);
+        let new = self
+            .docked
+            .as_ref()
+            .is_none_or(|docked| docked.window != target);
         if new {
             // One that was put away and is still hidden is remembered as it
             // was before; one that is seen is as its owner has it.
@@ -262,7 +303,11 @@ impl Worker {
             keyboard_of: (waited && front != 0 && front != target).then(|| (front, Instant::now())),
         });
         self.tell(|status| {
-            *status = Status { window: target, docked: Some(page), ..Status::default() };
+            *status = Status {
+                window: target,
+                docked: Some(page),
+                ..Status::default()
+            };
         });
     }
 
@@ -325,18 +370,29 @@ impl Worker {
         }
         let mut point = windows::Win32::Foundation::POINT::default();
         // SAFETY: a local the call writes to.
-        let on_page = unsafe { GetCursorPos(&mut point) }.is_ok() && dock::over(page, point.x, point.y);
+        let on_page =
+            unsafe { GetCursorPos(&mut point) }.is_ok() && dock::over(page, point.x, point.y);
         let down = mouse_button_down();
-        let click = dock::click_takes_keyboard(down, docked.button_down, on_page, window::foreground(), own);
+        let click = dock::click_takes_keyboard(
+            down,
+            docked.button_down,
+            on_page,
+            window::foreground(),
+            own,
+        );
         docked.button_down = down;
         // Minimized, say by a key for the whole desktop, it comes back: it
         // has nowhere else to be found.
         let minimized = is_minimized(target);
-        if (minimized || !is_laid(target, page)) && docked.corrected.elapsed() >= CORRECT {
+        if (minimized || !is_laid(target, page, own)) && docked.corrected.elapsed() >= CORRECT {
             docked.corrected = Instant::now();
             lay(target, page, own, minimized);
         }
-        if (down && on_page) || docked.keyboard_of.is_some_and(|(_, since)| since.elapsed() > SETTLE) {
+        if (down && on_page)
+            || docked
+                .keyboard_of
+                .is_some_and(|(_, since)| since.elapsed() > SETTLE)
+        {
             docked.keyboard_of = None;
         }
         if let Some((before, _)) = docked.keyboard_of
@@ -368,7 +424,8 @@ fn find() -> Option<isize> {
 /// The window Tiddy has, as long as it is the same one.
 fn held_window() -> Option<isize> {
     let held = HELD.lock().ok()?.as_ref()?.0;
-    (window::exists(held.window) && window::process_id(held.window) == held.process).then_some(held.window)
+    (window::exists(held.window) && window::process_id(held.window) == held.process)
+        .then_some(held.window)
 }
 
 fn find_on_desktop() -> Option<isize> {
@@ -450,11 +507,16 @@ fn hold(held: Held, data_dir: &Path) {
     }
 }
 
-/// Whether the window lies on `page` as Tiddy laid it.
-fn is_laid(target: isize, page: Rect) -> bool {
+/// Whether the window lies on `page` as Tiddy laid it, with nothing of
+/// Tiddy's over it but the window with the hole.
+fn is_laid(target: isize, page: Rect, own: isize) -> bool {
+    // SAFETY: GetWindow accepts any handle.
+    let blur =
+        unsafe { GetWindow(window::handle(own), GW_OWNER) }.map_or(0, |owner| owner.0 as isize);
     window::rect(target) == Some(page)
         && style(target) & WS_CAPTION.0 == 0
         && extended_style(target) & (CHANGED | WS_EX_TOPMOST.0) == IN_PANEL | WS_EX_TOPMOST.0
+        && (blur == 0 || !is_above(blur, target))
 }
 
 /// Lays the window on `page` without its frame, just below Tiddy's window,
@@ -481,15 +543,14 @@ fn lay(target: isize, page: Rect, own: isize, unseen: bool) {
             placed.rcNormalPosition = page.win32();
             let _ = SetWindowPlacement(hwnd, &placed);
         }
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-        );
+        // Windows can accept the request to keep it on top and still not do
+        // so, which leaves it beneath Tiddy's blur, out of sight. Asked not
+        // to first, it does.
+        if extended_style(target) & WS_EX_TOPMOST.0 == 0 {
+            let still = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, still);
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, still);
+        }
         let _ = SetWindowPos(
             hwnd,
             Some(window::handle(own)),
@@ -568,10 +629,26 @@ fn restore(held: Held, minimize: bool) -> bool {
             (style(target) & !WS_OVERLAPPEDWINDOW.0) | held.frame,
             (extended_style(target) & !CHANGED) | held.extended,
         );
-        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, still | SWP_FRAMECHANGED | SWP_NOZORDER);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            still | SWP_FRAMECHANGED | SWP_NOZORDER,
+        );
         if let Some(mut placed) = placement(target) {
-            placed.flags = if held.maximized { WPF_RESTORETOMAXIMIZED } else { Default::default() };
-            placed.showCmd = if minimize { SW_SHOWMINNOACTIVE.0 } else { SW_HIDE.0 } as u32;
+            placed.flags = if held.maximized {
+                WPF_RESTORETOMAXIMIZED
+            } else {
+                Default::default()
+            };
+            placed.showCmd = if minimize {
+                SW_SHOWMINNOACTIVE.0
+            } else {
+                SW_HIDE.0
+            } as u32;
             placed.rcNormalPosition = held.place.win32();
             let _ = SetWindowPlacement(hwnd, &placed);
         }
@@ -608,7 +685,12 @@ fn ask_for_a_click(own: isize, to: isize) {
     if let Some(display) = display {
         // The notice needs a thread that serves its window while it is up.
         std::thread::spawn(move || {
-            overlay::notice_to_its_end(display.rect, "Click the game to continue", display.scale, to);
+            overlay::notice_to_its_end(
+                display.rect,
+                "Click the game to continue",
+                display.scale,
+                to,
+            );
         });
     }
 }
@@ -629,7 +711,10 @@ mod tests {
             maximized: true,
         };
         crate::store::save(dir.path(), RECORD, &Some(held)).unwrap();
-        assert_eq!(crate::store::load::<Option<Held>>(dir.path(), RECORD), Some(held));
+        assert_eq!(
+            crate::store::load::<Option<Held>>(dir.path(), RECORD),
+            Some(held)
+        );
     }
 
     #[test]
