@@ -708,6 +708,8 @@ impl PillApp {
         // Switches the owner left on are applied again at start.
         if settings.hide_taskbar {
             taskbar::hide(settings.taskbar_auto_hide_before);
+        } else if launch.control.is_none() {
+            taskbar::undo_leftover();
         }
         if settings.keep_tidy {
             desktop::set_keep_tidy(true, data_dir.clone(), settings.clone());
@@ -2413,11 +2415,17 @@ impl PillApp {
         let (tx, rx) = channel();
         let data_dir = self.data_dir.clone();
         let games = self.game_index();
+        let explorer = self.desktop_backend == desktop::Backend::Explorer;
         std::thread::spawn(move || {
-            let result = if action == DesktopAction::PutBack {
-                desktop::put_back_rustyfiles(&data_dir)
-            } else {
-                desktop::tidy_rustyfiles(&data_dir, &games)
+            let result = match (explorer, action == DesktopAction::PutBack) {
+                (true, true) => {
+                    desktop::put_back_now(&data_dir).map(|count| format!("Put {count} icons back"))
+                }
+                (true, false) => {
+                    desktop::tidy(&data_dir, &games).map(|_| "Desktop tidied".to_owned())
+                }
+                (false, true) => desktop::put_back_rustyfiles(&data_dir),
+                (false, false) => desktop::tidy_rustyfiles(&data_dir, &games),
             };
             let _ = tx.send(result);
         });
@@ -2437,15 +2445,15 @@ impl PillApp {
         );
         if tidying && action != DesktopAction::KeepTidy {
             match self.desktop_backend.clone() {
-                desktop::Backend::Explorer => {}
+                desktop::Backend::Explorer => self.start_desktop_job(action, now),
                 desktop::Backend::RustyFiles => {
                     if self.desktop_confirmed(action, now) {
                         self.start_desktop_job(action, now);
                     }
-                    return;
                 }
-                desktop::Backend::Unsupported(reason) => return self.say(reason, now),
+                desktop::Backend::Unsupported(reason) => self.say(reason, now),
             }
+            return;
         }
         if action == DesktopAction::KeepTidy && self.desktop_backend != desktop::Backend::Explorer {
             return self.say(
@@ -2454,20 +2462,8 @@ impl PillApp {
             );
         }
         match action {
-            DesktopAction::Tidy => match desktop::tidy(&self.data_dir, &self.game_index()) {
-                Ok(summary) => {
-                    self.desktop_summary = summary;
-                    self.say("Desktop tidied", now);
-                }
-                Err(error) => self.complain(error, now),
-            },
-            DesktopAction::PutBack => match desktop::put_back_now(&self.data_dir) {
-                Ok(count) => {
-                    self.say(format!("Put {count} icons back"), now);
-                    self.desktop_focus = DesktopAction::Tidy;
-                }
-                Err(error) => self.complain(error, now),
-            },
+            // Started above.
+            DesktopAction::Tidy | DesktopAction::PutBack => {}
             DesktopAction::KeepTidy => {
                 self.settings.keep_tidy = !self.settings.keep_tidy;
                 self.save_settings();
@@ -5152,6 +5148,9 @@ impl eframe::App for PillApp {
             match result {
                 Ok(text) => {
                     self.say(text, now);
+                    if self.desktop_focus == DesktopAction::PutBack {
+                        self.desktop_focus = DesktopAction::Tidy;
+                    }
                     self.refresh_desktop_summary();
                 }
                 Err(error) => self.complain(error, now),

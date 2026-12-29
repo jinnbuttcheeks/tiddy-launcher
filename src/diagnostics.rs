@@ -141,6 +141,7 @@ pub fn start(data_dir: &Path, logging: bool) {
             format!("{} failed: {panic}", thread.name().unwrap_or("a thread"))
         });
         write_new();
+        crate::taskbar::restore_after_panic();
         before(panic);
     }));
     note(Kind::Life, || {
