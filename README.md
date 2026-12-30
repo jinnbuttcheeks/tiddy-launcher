@@ -9,7 +9,7 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 
 ![Rust](https://img.shields.io/badge/Rust-100%25-b7410e?style=flat-square)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078d4?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-494%20passing-2ea043?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-740%20passing-2ea043?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-8b949e?style=flat-square)
 ![Controller](https://img.shields.io/badge/controller-supported-6e40c9?style=flat-square)
 
@@ -459,7 +459,8 @@ other hands. If it is among your apps, Tiddy has a **Music** tab that holds
 Spotifast itself: its real window, playlists, search and all, in the panel.
 From then on Spotifast is seen in Tiddy only: it has no window on the desktop
 and no taskbar button, and it keeps playing while the panel is closed. When
-Tiddy closes, the window goes back to the desktop, minimized. If Spotifast is
+Tiddy closes, the window goes back to the desktop, minimized,
+and the next start puts it away again unless you have opened it. If Spotifast is
 not running, the tab starts it. While a game has the keyboard, the mouse works at once, and **Type in
 Spotifast** gives it the keyboard.
 
@@ -721,7 +722,7 @@ src/
 cargo test
 ```
 
-Nearly 600 unit tests.
+740 automated tests.
 
 ## License
 
