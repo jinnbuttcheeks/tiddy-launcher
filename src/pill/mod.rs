@@ -645,8 +645,6 @@ impl PillApp {
         crate::peek::close_old_window(&data_dir);
         // The sound a game's profile changed before a crash is put back.
         crate::profiles::keeper::start(&data_dir);
-        // So is Spotifast's window, if it was in the panel.
-        crate::spotifast_window::restore_after_crash(&data_dir);
 
         let (toggle_tx, toggles) = channel();
         let win = Win::new(cc).map(|win| win.with_home_requests(toggle_tx));
@@ -658,6 +656,9 @@ impl PillApp {
             win.remove_system_frame();
             win.keep_surface_black();
         }
+        // Spotifast's window, left behind by the last Tiddy, is put away.
+        let own = win.as_ref().map_or(0, Win::raw);
+        let music_tab = music_tab::MusicTab::resume(&cc.egui_ctx, own, &data_dir);
         let mut pad_input = None;
         let (tasks_tx, tasks_asked) = channel();
         let hang = hung::HangNotice::default();
@@ -819,7 +820,7 @@ impl PillApp {
             optimize: OptimizeState::default(),
             optimize_news: None,
             peek: peek_screen::PeekUi::default(),
-            music_tab: music_tab::MusicTab::default(),
+            music_tab,
             setup: None,
             time: 0.0,
             control_events: Vec::new(),

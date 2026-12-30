@@ -1,7 +1,7 @@
 //! The Music tab: Spotifast's own window in the panel, shown through a hole
 //! in it as Peek's pages are. See [`crate::spotifast_window`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Align2, Pos2, Rect, Vec2};
 
@@ -34,6 +34,15 @@ pub(super) struct MusicTab {
 }
 
 impl MusicTab {
+    /// The tab at Tiddy's start. The thread that moves the window runs already
+    /// if the last Tiddy left the window behind.
+    pub(super) fn resume(ctx: &egui::Context, own: isize, data_dir: &Path) -> Self {
+        Self {
+            service: Service::resume(ctx.clone(), own, data_dir.to_owned()),
+            ..Self::default()
+        }
+    }
+
     fn status(&self) -> Status {
         self.service.as_ref().map(Service::status).unwrap_or_default()
     }

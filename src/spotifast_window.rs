@@ -73,8 +73,8 @@ const LAST_WAIT: Duration = Duration::from_millis(700);
 /// button off the taskbar.
 const CYCLES: usize = 5;
 const CYCLE_TIME: Duration = Duration::from_secs(60);
-/// Remembers what the window was like while Tiddy has it, so a Tiddy that
-/// ended unexpectedly can give it back at the next start.
+/// Remembers what the window was like while Tiddy has it, and that Tiddy gave
+/// it back as it closed, so that the next Tiddy can put it away again.
 const RECORD: &str = "spotifast-window.json";
 
 /// The bits of its extended style that Tiddy changes: whether a click gives
@@ -102,6 +102,9 @@ struct Held {
     /// Its place on the desktop when it is neither minimized nor maximized.
     place: Rect,
     maximized: bool,
+    /// Tiddy closed and gave it back, minimized. As long as it stays so, it is
+    /// Tiddy's to put away again at the next start.
+    given_back: bool,
 }
 
 impl Held {
@@ -122,6 +125,38 @@ impl Held {
                 ..self
             },
         }
+    }
+}
+
+/// What a window that Tiddy has a record of looks like at Tiddy's start.
+#[derive(Debug, Clone, Copy)]
+struct Found {
+    seen: bool,
+    minimized: bool,
+    frame: u32,
+    extended: u32,
+}
+
+impl Found {
+    fn look(target: isize) -> Self {
+        Self {
+            seen: window::is_visible(target),
+            minimized: is_minimized(target),
+            frame: style(target) & WS_OVERLAPPEDWINDOW.0,
+            extended: extended_style(target),
+        }
+    }
+
+    /// Whether the window is still the way Tiddy left it. If not, its owner
+    /// has opened it since, and it is none of Tiddy's business any more.
+    fn is_as_left(self, held: Held) -> bool {
+        if held.given_back {
+            return self.seen && self.minimized;
+        }
+        // Tiddy was ended by force, with the window put away or in the panel.
+        let without_frame =
+            self.frame & WS_CAPTION.0 == 0 && held.frame & WS_CAPTION.0 == WS_CAPTION.0;
+        !self.seen || self.extended & CHANGED == IN_PANEL || without_frame
     }
 }
 
@@ -216,6 +251,19 @@ pub struct Service {
 impl Service {
     /// `own` is Tiddy's window; `ctx` is woken whenever the status changes.
     pub fn start(ctx: egui::Context, own: isize, data_dir: PathBuf) -> Option<Self> {
+        Self::spawn(ctx, own, data_dir, false)
+    }
+
+    /// Starts the thread at Tiddy's own start if the last Tiddy left a window
+    /// behind, to put that away again and to hear when its owner opens it.
+    pub fn resume(ctx: egui::Context, own: isize, data_dir: PathBuf) -> Option<Self> {
+        if !data_dir.join(RECORD).exists() {
+            return None;
+        }
+        Self::spawn(ctx, own, data_dir, true)
+    }
+
+    fn spawn(ctx: egui::Context, own: isize, data_dir: PathBuf, resume: bool) -> Option<Self> {
         let (sender, receiver) = channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let shared = Arc::clone(&status);
@@ -223,7 +271,7 @@ impl Service {
         std::thread::Builder::new()
             .name("tiddy-spotifast".to_owned())
             .spawn(move || {
-                Worker {
+                let mut worker = Worker {
                     ctx,
                     own,
                     data_dir,
@@ -236,8 +284,11 @@ impl Service {
                     watch: None,
                     unfinished: false,
                     cycles: Cycles::default(),
+                };
+                if resume {
+                    worker.resume();
                 }
-                .run();
+                worker.run();
             })
             .ok()?;
         Some(Self { sender, status })
@@ -360,6 +411,32 @@ impl Worker {
             }
         }
         self.park(0);
+    }
+
+    /// Takes back the window the last Tiddy left behind, out of sight and
+    /// without a button on the taskbar, unless its owner has opened it since.
+    fn resume(&mut self) {
+        let noted = crate::store::load::<Option<Held>>(&self.data_dir, RECORD);
+        let left =
+            noted.filter(|&held| is_there(held) && Found::look(held.window).is_as_left(held));
+        let Some(held) = left else {
+            let _ = std::fs::remove_file(self.data_dir.join(RECORD));
+            return;
+        };
+        diagnostics::note(Kind::Spotifast, || {
+            format!(
+                "window {:#x} was left behind by the last Tiddy (given back: {})",
+                held.window, held.given_back
+            )
+        });
+        hold(
+            Held {
+                given_back: false,
+                ..held
+            },
+            &self.data_dir,
+        );
+        self.put_away();
     }
 
     fn tell(&self, change: impl FnOnce(&mut Status)) {
@@ -542,6 +619,8 @@ impl Worker {
             return;
         };
         let (seen, front) = (window::is_visible(target), window::foreground() == target);
+        // One that was minimized when it was put away still is.
+        let minimized = is_minimized(target);
         if !seen && !front {
             return;
         }
@@ -549,7 +628,7 @@ impl Worker {
         diagnostics::note(Kind::Spotifast, || {
             format!("window {target:#x} was opened outside Tiddy (seen: {seen}, in front: {front})")
         });
-        let_go(!seen);
+        let_go(!seen || minimized);
         if front {
             window::bring_forward(target);
         }
@@ -727,6 +806,7 @@ fn look(target: isize) -> Option<Held> {
         extended: extended_style(target) & CHANGED,
         place: Rect::from_win32(placed.rcNormalPosition),
         maximized: to_maximized || placed.showCmd == SW_SHOWMAXIMIZED.0 as u32,
+        given_back: false,
     })
 }
 
@@ -870,13 +950,44 @@ fn give_back_from(mut place: MutexGuard<'static, Record>, minimize: bool) {
     }
 }
 
+/// Gives the window back as Tiddy closes: minimized, with a button on the
+/// taskbar, since without Tiddy it has nowhere else to be found. The record
+/// stays, so that the next Tiddy knows whose doing that is.
+fn give_back_for_now(mut place: MutexGuard<'static, Record>) {
+    let Some((held, record)) = place.take() else {
+        return;
+    };
+    // One that does not answer is still as it was, and so is its record.
+    if !restore(held, true) {
+        return;
+    }
+    let Some(record) = record else {
+        return;
+    };
+    let given_back = Held {
+        given_back: true,
+        ..held
+    };
+    let kept = is_there(held)
+        && record
+            .parent()
+            .is_some_and(|dir| crate::store::save(dir, RECORD, &Some(given_back)).is_ok());
+    if !kept {
+        let _ = std::fs::remove_file(record);
+    }
+}
+
+/// Whether the window there now is the one that was noted.
+fn is_there(held: Held) -> bool {
+    window::exists(held.window)
+        && window::process_id(held.window) == held.process
+        && window::class_name(held.window) == CLASS
+}
+
 /// Returns whether there is nothing left to do for the window.
 fn restore(held: Held, minimize: bool) -> bool {
     let target = held.window;
-    if !window::exists(target)
-        || window::process_id(target) != held.process
-        || window::class_name(target) != CLASS
-    {
+    if !is_there(held) {
         return true;
     }
     let hwnd = window::handle(target);
@@ -929,27 +1040,13 @@ fn restore(held: Held, minimize: bool) -> bool {
     true
 }
 
-/// Puts the window back at the start, if Tiddy ended with it in the panel.
-pub fn restore_after_crash(data_dir: &Path) {
-    let record = data_dir.join(RECORD);
-    if !record.exists() {
-        return;
-    }
-    if let Some(held) = crate::store::load::<Option<Held>>(data_dir, RECORD)
-        && !restore(held, true)
-    {
-        return;
-    }
-    let _ = std::fs::remove_file(record);
-}
-
 /// Puts the window back as Tiddy closes, from any thread.
 pub fn on_exit() {
     ENDING.store(true, Ordering::Release);
     // A window that does not answer may hold up the thread that moves it. What
     // it was like is in the file then, for the next start.
     if let Some(place) = lock_within(&HELD, LAST_WAIT) {
-        give_back_from(place, true);
+        give_back_for_now(place);
     }
 }
 
@@ -1075,6 +1172,7 @@ mod tests {
             extended: WS_EX_APPWINDOW.0,
             place: Rect::from_size(-1200, 40, 1256, 839),
             maximized: true,
+            given_back: true,
         };
         crate::store::save(dir.path(), RECORD, &Some(held)).unwrap();
         assert_eq!(
@@ -1091,6 +1189,7 @@ mod tests {
             extended,
             place: Rect::from_size(10, 20, 900, 700),
             maximized: false,
+            given_back: false,
         }
     }
 
@@ -1321,21 +1420,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         hold(look(target).unwrap(), dir.path());
         assert!(dir.path().join(RECORD).exists());
-        let (sender, receiver) = channel();
-        let mut worker = Worker {
-            ctx: egui::Context::default(),
-            own: 0,
-            data_dir: dir.path().to_owned(),
-            status: Arc::default(),
-            receiver,
-            next: None,
-            postponed: None,
-            docked: None,
-            stirred: sender,
-            watch: None,
-            unfinished: false,
-            cycles: Cycles::default(),
-        };
+        let mut worker = a_worker(dir.path());
         worker.put_away();
         assert!(!worker.unfinished && worker.watch.is_some());
         assert!(!window::is_visible(target));
@@ -1359,10 +1444,189 @@ mod tests {
     fn a_record_of_a_window_that_is_gone_is_thrown_away() {
         let dir = tempfile::tempdir().unwrap();
         crate::store::save(dir.path(), RECORD, &Some(Held::default())).unwrap();
-        restore_after_crash(dir.path());
+        a_worker(dir.path()).resume();
         assert!(!dir.path().join(RECORD).exists());
         // Nothing to do, and nothing made.
-        restore_after_crash(dir.path());
+        assert!(Service::resume(egui::Context::default(), 0, dir.path().to_owned()).is_none());
+        a_worker(dir.path()).resume();
         assert!(!dir.path().join(RECORD).exists());
+    }
+
+    fn a_worker(data_dir: &Path) -> Worker {
+        let (sender, receiver) = channel();
+        Worker {
+            ctx: egui::Context::default(),
+            own: 0,
+            data_dir: data_dir.to_owned(),
+            status: Arc::default(),
+            receiver,
+            next: None,
+            postponed: None,
+            docked: None,
+            stirred: sender,
+            watch: None,
+            unfinished: false,
+            cycles: Cycles::default(),
+        }
+    }
+
+    #[test]
+    fn a_window_the_owner_opened_since_is_not_taken_back() {
+        let ordinary = Found {
+            seen: true,
+            minimized: false,
+            frame: WS_OVERLAPPEDWINDOW.0,
+            extended: WS_EX_APPWINDOW.0,
+        };
+        let minimized = Found {
+            minimized: true,
+            ..ordinary
+        };
+        let hidden = Found {
+            seen: false,
+            ..ordinary
+        };
+        let in_panel = Found {
+            frame: 0,
+            extended: IN_PANEL | WS_EX_TOPMOST.0,
+            ..ordinary
+        };
+        let rewritten = Found {
+            frame: 0,
+            ..ordinary
+        };
+
+        // Tiddy closed and gave it back.
+        let ended = Held {
+            given_back: true,
+            ..a_window(WS_OVERLAPPEDWINDOW.0, WS_EX_APPWINDOW.0)
+        };
+        assert!(minimized.is_as_left(ended));
+        assert!(!ordinary.is_as_left(ended));
+        assert!(!hidden.is_as_left(ended));
+
+        // Tiddy was ended by force.
+        let killed = Held {
+            given_back: false,
+            ..ended
+        };
+        for left in [hidden, in_panel, rewritten] {
+            assert!(left.is_as_left(killed), "{left:?}");
+        }
+        assert!(!ordinary.is_as_left(killed));
+        assert!(!minimized.is_as_left(killed));
+        // One that never had a frame tells nothing by not having one.
+        let bare = Held { frame: 0, ..killed };
+        assert!(!rewritten.is_as_left(bare));
+    }
+
+    /// Tiddy closes and starts again, or is ended by force and starts again:
+    /// the window must not be left on the taskbar, unless its owner opened it.
+    #[test]
+    #[ignore = "shows a window for a moment"]
+    fn a_restart_does_not_leave_a_button_on_the_taskbar() {
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SW_RESTORE, SW_SHOWNA,
+            WNDCLASSW,
+        };
+        use windows::core::{PCWSTR, w};
+        unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            // SAFETY: passes on what Windows gave.
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(plain),
+            lpszClassName: w!("Window Class"),
+            ..Default::default()
+        };
+        // SAFETY: a window of this thread's own, destroyed at the end.
+        let window = unsafe {
+            RegisterClassW(&class);
+            CreateWindowExW(
+                WS_EX_APPWINDOW,
+                w!("Window Class"),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                -1800,
+                80,
+                320,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let target = window.0 as isize;
+        let show = |how| {
+            // SAFETY: as above.
+            let _ = unsafe { ShowWindow(window, how) };
+        };
+        show(SW_SHOWNA);
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join(RECORD);
+        let owners = look(target).unwrap();
+        hold(owners, dir.path());
+        let mut worker = a_worker(dir.path());
+        worker.put_away();
+        assert!(!window::is_visible(target));
+
+        // Tiddy closes: the window can be reached without it.
+        give_back_for_now(held());
+        assert_eq!(held_window(), None);
+        assert!(window::is_visible(target) && is_minimized(target));
+        assert!(on_taskbar(extended_style(target)));
+
+        // It starts again.
+        let mut worker = a_worker(dir.path());
+        worker.resume();
+        assert!(!window::is_visible(target), "left on the taskbar");
+        assert_eq!(held_window(), Some(target));
+        assert!(worker.watch.is_some() && record.exists());
+        let noted = crate::store::load::<Option<Held>>(dir.path(), RECORD);
+        assert_eq!(noted, Some(owners));
+
+        // Opened outside Tiddy, it is an ordinary window, and not a minimized
+        // one either.
+        show(SW_SHOWNA);
+        worker.stirred();
+        assert_eq!(held_window(), None);
+        assert!(window::is_visible(target) && !is_minimized(target));
+        assert_eq!(
+            placement(target).map(|p| Rect::from_win32(p.rcNormalPosition)),
+            Some(owners.place)
+        );
+        assert!(!record.exists());
+
+        // Ended by force with the window in the panel, and started again.
+        hold(owners, dir.path());
+        assert!(lay(
+            target,
+            Rect::from_size(-1700, 100, 300, 180),
+            0,
+            true,
+            false
+        ));
+        held().take();
+        let mut worker = a_worker(dir.path());
+        worker.resume();
+        assert!(!window::is_visible(target), "left after a forced end");
+        assert_eq!(held_window(), Some(target));
+        assert_eq!(style(target) & WS_OVERLAPPEDWINDOW.0, owners.frame);
+        assert_eq!(extended_style(target) & CHANGED, owners.extended);
+
+        // Tiddy closes, and the owner opens the window before it is back.
+        give_back_for_now(held());
+        show(SW_RESTORE);
+        let mut worker = a_worker(dir.path());
+        worker.resume();
+        assert!(window::is_visible(target) && !is_minimized(target));
+        assert_eq!(held_window(), None);
+        assert!(!record.exists());
+
+        // SAFETY: as above.
+        let _ = unsafe { DestroyWindow(window) };
     }
 }
