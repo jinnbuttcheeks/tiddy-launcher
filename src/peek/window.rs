@@ -2,6 +2,8 @@
 //! reference window, through plain Windows calls. Nothing here reads a
 //! window's contents beyond its title.
 
+use std::sync::atomic::{AtomicIsize, Ordering};
+
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::System::Threading::{
@@ -208,6 +210,31 @@ pub fn front_as(page: isize) -> isize {
         return page;
     }
     front
+}
+
+/// Another program's window that the panel holds, Peek's page or Spotifast's.
+/// Each has its own place here.
+#[derive(Debug, Clone, Copy)]
+pub enum Guest {
+    Peek,
+    Spotifast,
+}
+
+static GUESTS: [AtomicIsize; 2] = [const { AtomicIsize::new(0) }; 2];
+
+/// Notes the window the panel holds as `guest`, or 0 for none any more.
+pub fn set_guest(guest: Guest, window: isize) {
+    GUESTS[guest as usize].store(window, Ordering::Relaxed);
+}
+
+/// Whether the window in front is one the panel holds, or a menu of one.
+/// The owner is using Tiddy then, and the keyboard goes back to whatever they
+/// used before, never to such a window: it is hidden by then.
+pub fn guest_in_front() -> bool {
+    GUESTS.iter().any(|guest| {
+        let guest = guest.load(Ordering::Relaxed);
+        guest != 0 && front_as(guest) == guest
+    })
 }
 
 /// Asks Windows to put `window` in front. Windows allows it only while

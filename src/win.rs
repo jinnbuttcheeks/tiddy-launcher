@@ -14,7 +14,7 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
-    IsWindow, SHOW_WINDOW_CMD, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    SHOW_WINDOW_CMD, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
     SetForegroundWindow, ShowWindow, ShowWindowAsync,
 };
 
@@ -285,7 +285,7 @@ impl Win {
     pub fn note_foreground(&self) {
         // SAFETY: GetForegroundWindow takes no arguments.
         let front = unsafe { GetForegroundWindow() }.0 as isize;
-        if front != 0 && front != self.hwnd {
+        if front != 0 && front != self.hwnd && !crate::peek::window::guest_in_front() {
             self.shared.previous.store(front, Ordering::Relaxed);
         }
     }
@@ -330,8 +330,9 @@ impl Win {
         if previous == 0 || !self.is_in_front() {
             return;
         }
-        // SAFETY: IsWindow accepts any value.
-        if unsafe { IsWindow(Some(HWND(previous as *mut _))) }.as_bool() {
+        // A window that has been hidden since must not get the keyboard: what
+        // is typed would go nowhere anybody can see.
+        if crate::peek::window::exists(previous) && crate::peek::window::is_visible(previous) {
             // A full-screen game minimizes itself when it loses the
             // keyboard, so it is brought back up as well as put in front.
             bring_to_front(previous);

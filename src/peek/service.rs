@@ -727,6 +727,7 @@ impl State {
         browser::show(target, true);
         // The pinned panel would show the same page twice; it waits.
         self.panel = None;
+        window::set_guest(window::Guest::Peek, target);
         self.docked = Some(Docked { page });
         self.start_following();
         self.publish();

@@ -283,6 +283,7 @@ impl Service {
                     stirred,
                     watch: None,
                     unfinished: false,
+                    kept_keyboard: false,
                     cycles: Cycles::default(),
                 };
                 if resume {
@@ -358,6 +359,9 @@ struct Worker {
     watch: Option<Watch>,
     /// The window did not answer when it was to be put away.
     unfinished: bool,
+    /// It still had the keyboard when it was put away, since there was no
+    /// other window for it. That does not mean that its owner asked for it.
+    kept_keyboard: bool,
     cycles: Cycles,
 }
 
@@ -604,6 +608,7 @@ impl Worker {
             diagnostics::note(Kind::Spotifast, || {
                 format!("window {:#x} is put away", held.window)
             });
+            self.kept_keyboard = window::foreground() == held.window;
             self.watch = Watch::start(held.process, self.stirred.clone());
         }
     }
@@ -621,7 +626,8 @@ impl Worker {
         let (seen, front) = (window::is_visible(target), window::foreground() == target);
         // One that was minimized when it was put away still is.
         let minimized = is_minimized(target);
-        if !seen && !front {
+        self.kept_keyboard &= front;
+        if !was_asked_for(seen, front, self.kept_keyboard) {
             return;
         }
         self.watch = None;
@@ -728,6 +734,14 @@ impl Worker {
     }
 }
 
+/// Whether a window that was put away was asked for outside Tiddy: it is
+/// `seen`, or it is in `front` and did not merely keep the keyboard when it
+/// was hidden. Spotifast only asks for the front when its own icon is used,
+/// since it believes its window is visible.
+fn was_asked_for(seen: bool, front: bool, kept_keyboard: bool) -> bool {
+    seen || (front && !kept_keyboard)
+}
+
 /// Spotifast's main window, if it has one: the one Tiddy has hidden, or one
 /// on the desktop, minimized or not.
 fn find() -> Option<isize> {
@@ -819,6 +833,7 @@ fn hold(held: Held, data_dir: &Path) {
     if ENDING.load(Ordering::Acquire) {
         return;
     }
+    window::set_guest(window::Guest::Spotifast, held.window);
     let kept = crate::store::save(data_dir, RECORD, &Some(held)).is_ok();
     *place = Some((held, kept.then(|| data_dir.join(RECORD))));
 }
@@ -916,6 +931,7 @@ fn let_go(show: bool) {
     let Some((held, record)) = place.take() else {
         return;
     };
+    window::set_guest(window::Guest::Spotifast, 0);
     if show {
         let how = if held.maximized {
             SW_SHOWMAXIMIZED
@@ -943,6 +959,7 @@ fn give_back_from(mut place: MutexGuard<'static, Record>, minimize: bool) {
     let Some((held, record)) = place.take() else {
         return;
     };
+    window::set_guest(window::Guest::Spotifast, 0);
     if restore(held, minimize)
         && let Some(record) = record
     {
@@ -1466,8 +1483,20 @@ mod tests {
             stirred: sender,
             watch: None,
             unfinished: false,
+            kept_keyboard: false,
             cycles: Cycles::default(),
         }
+    }
+
+    #[test]
+    fn keeping_the_keyboard_while_hidden_is_no_wish_to_see_it() {
+        assert!(!was_asked_for(false, false, false));
+        // Hidden while it had the keyboard, and nothing else took it.
+        assert!(!was_asked_for(false, true, true));
+        // Its own icon, or the window itself.
+        assert!(was_asked_for(false, true, false));
+        assert!(was_asked_for(true, false, false));
+        assert!(was_asked_for(true, true, true));
     }
 
     #[test]
