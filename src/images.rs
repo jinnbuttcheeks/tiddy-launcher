@@ -13,8 +13,15 @@ use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
 
 const WORKERS: usize = 4;
 
-/// The size icons are kept at, in pixels.
-const ICON: u32 = 256;
+/// The sizes icons are kept at, in pixels: the smaller one is enough until a
+/// display shows more than two pixels for a point, and takes a quarter of
+/// the graphics memory.
+const ICON: u32 = 128;
+const LARGE_ICON: u32 = 256;
+
+/// How many bytes of textures are handed to the graphics card in one frame.
+/// What is on its way there takes memory of its own, which the driver keeps.
+const AT_ONCE: usize = 4 * 1024 * 1024;
 
 /// How many bytes of textures are kept. Well over what one screen of the
 /// panel shows; past it, the pictures not drawn for longest go first.
@@ -24,8 +31,9 @@ const KEEP: usize = 96 * 1024 * 1024;
 enum Job {
     /// Decode a picture file, scaled to at most this many pixels on its longer side.
     File(PathBuf, u32),
-    /// Get the Windows icon for a shortcut or program, caching it in this folder.
-    Icon(PathBuf, PathBuf),
+    /// Get the Windows icon for a shortcut or program, caching it in this
+    /// folder, scaled to at most this many pixels.
+    Icon(PathBuf, PathBuf, u32),
 }
 
 /// The jobs waiting for a worker.
@@ -151,14 +159,15 @@ impl Images {
         source: &Path,
         cache_dir: &Path,
     ) -> Option<TextureHandle> {
+        let size = icon_size(ctx.pixels_per_point());
         if source
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
         {
-            return self.get(ctx, source, ICON);
+            return self.get(ctx, source, size);
         }
-        self.find(ctx, source, ICON, || {
-            Job::Icon(source.to_owned(), cache_dir.to_owned())
+        self.find(ctx, source, size, || {
+            Job::Icon(source.to_owned(), cache_dir.to_owned(), size)
         })
     }
 
@@ -245,7 +254,11 @@ impl Images {
 
     fn collect(&mut self, ctx: &Context) {
         let mut added = false;
-        while let Ok(Done { path, size, image }) = self.done_rx.try_recv() {
+        let mut sent = 0;
+        while sent < AT_ONCE
+            && let Ok(Done { path, size, image }) = self.done_rx.try_recv()
+        {
+            sent += image.as_ref().map_or(0, |(image, _)| image.pixels().len() * 4);
             let Some(slot) = self
                 .slots
                 .get_mut(&path)
@@ -261,6 +274,10 @@ impl Images {
                 None => State::Failed,
             };
             added = true;
+        }
+        if sent >= AT_ONCE {
+            // The rest in the next frame.
+            ctx.request_repaint();
         }
         if added {
             self.make_room(ctx.cumulative_frame_nr());
@@ -296,6 +313,12 @@ impl Images {
     }
 }
 
+/// The size icons are kept at on a display with this many pixels to a point.
+/// They are drawn at about 64 points at most.
+fn icon_size(pixels_per_point: f32) -> u32 {
+    if pixels_per_point <= 2.0 { ICON } else { LARGE_ICON }
+}
+
 fn spawn_workers(ctx: &Context, done: &Sender<Done>) -> Arc<Queue> {
     let queue = Arc::new(Queue::default());
     for _ in 0..WORKERS {
@@ -309,9 +332,9 @@ fn spawn_workers(ctx: &Context, done: &Sender<Done>) -> Arc<Queue> {
                         let image = decode(&path, size);
                         (path, size, image)
                     }
-                    Job::Icon(source, cache_dir) => {
-                        let image = icon_image(&source, &cache_dir, crate::apps::icon_png);
-                        (source, ICON, image)
+                    Job::Icon(source, cache_dir, size) => {
+                        let image = icon_image(&source, &cache_dir, size, crate::apps::icon_png);
+                        (source, size, image)
                     }
                 };
                 if done.send(Done { path, size, image }).is_err() {
@@ -329,17 +352,18 @@ fn spawn_workers(ctx: &Context, done: &Sender<Done>) -> Arc<Queue> {
 fn icon_image(
     source: &Path,
     cache_dir: &Path,
+    size: u32,
     extract: impl Fn(&Path, &Path) -> Option<PathBuf>,
 ) -> Option<(ColorImage, [u8; 3])> {
     let kept = extract(source, cache_dir)?;
-    if let Some(image) = decode(&kept, ICON) {
+    if let Some(image) = decode(&kept, size) {
         return Some(image);
     }
     // Only ever a file of the cache, never the owner's own picture.
     if !kept.starts_with(cache_dir) || std::fs::remove_file(&kept).is_err() {
         return None;
     }
-    decode(&extract(source, cache_dir)?, ICON)
+    decode(&extract(source, cache_dir)?, size)
 }
 
 fn decode(path: &Path, max_px: u32) -> Option<(ColorImage, [u8; 3])> {
@@ -458,12 +482,12 @@ mod tests {
             }
             Some(kept.clone())
         };
-        assert!(icon_image(Path::new("a.lnk"), cache.path(), extract).is_some());
+        assert!(icon_image(Path::new("a.lnk"), cache.path(), ICON, extract).is_some());
         // The owner's own picture is left alone, however damaged.
         let elsewhere = tempfile::tempdir().unwrap();
         let own = elsewhere.path().join("mine.png");
         std::fs::write(&own, b"not a picture").unwrap();
-        assert!(icon_image(Path::new("a.lnk"), cache.path(), |_, _| Some(own.clone())).is_none());
+        assert!(icon_image(Path::new("a.lnk"), cache.path(), ICON, |_, _| Some(own.clone())).is_none());
         assert!(own.exists());
     }
 
@@ -545,6 +569,14 @@ mod tests {
         let mut picture = pixels([0, 0, 0, 0], 64);
         picture.extend(pixels([90, 180, 30, 255], 64));
         assert_eq!(average_colour(&picture), [90, 180, 30]);
+    }
+
+    #[test]
+    fn icons_are_kept_no_larger_than_the_display_shows() {
+        assert_eq!(icon_size(1.0), 128);
+        assert_eq!(icon_size(1.5), 128);
+        assert_eq!(icon_size(2.0), 128);
+        assert_eq!(icon_size(3.0), 256);
     }
 
     #[test]
