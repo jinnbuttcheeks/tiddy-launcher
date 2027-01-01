@@ -143,9 +143,15 @@ pub fn start(data_dir: &Path, logging: bool) {
         write_new();
         crate::taskbar::restore_after_panic();
         before(panic);
+        crate::graphics_reset::after_panic(panic);
     }));
     note(Kind::Life, || {
-        format!("Tiddy {} started", env!("CARGO_PKG_VERSION"))
+        let why = if crate::graphics_reset::follows_one() {
+            " again, after the graphics card was reset"
+        } else {
+            ""
+        };
+        format!("Tiddy {} started{why}", env!("CARGO_PKG_VERSION"))
     });
 }
 

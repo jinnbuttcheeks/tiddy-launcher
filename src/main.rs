@@ -394,6 +394,7 @@ fn main() -> eframe::Result {
     if let Some(process) = updated {
         tiddy::update::wait_for(process);
     }
+    tiddy::graphics_reset::begin(&args);
     if let Some(folder) = value_of("--control").map(PathBuf::from) {
         // A test copy never works on the owner's own settings and records.
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
@@ -511,11 +512,15 @@ fn main() -> eframe::Result {
         create.device_descriptor = std::sync::Arc::new(|_| tiddy::gpu::device_descriptor());
         options.wgpu_options.wgpu_setup = WgpuSetup::CreateNew(create);
     }
-    eframe::run_native(
+    let ended = eframe::run_native(
         "Tiddy",
         options,
         Box::new(move |cc| Ok(Box::new(PillApp::new(cc, launch)))),
-    )
+    );
+    if ended.is_err() {
+        tiddy::graphics_reset::after_failed_start();
+    }
+    ended
 }
 
 /// The words that follow `flag` on the command line, up to the next flag.

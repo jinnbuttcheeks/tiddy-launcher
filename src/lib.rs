@@ -15,6 +15,7 @@ pub mod diagnostics;
 pub mod extras;
 pub mod fetch;
 pub mod gpu;
+pub mod graphics_reset;
 pub mod hotkeys;
 pub mod images;
 pub mod installer;

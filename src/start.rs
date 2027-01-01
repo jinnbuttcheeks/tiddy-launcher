@@ -2,11 +2,11 @@
 
 use std::path::Path;
 
-use crate::{installer, setup_window, update};
+use crate::{graphics_reset, installer, setup_window, update};
 
 /// The flags with which Tiddy stays running, or opens a window, instead of
 /// printing something and ending.
-fn stays() -> [&'static str; 7] {
+fn stays() -> [&'static str; 8] {
     [
         "--control",
         "--welcome",
@@ -15,6 +15,7 @@ fn stays() -> [&'static str; 7] {
         installer::REMOVE_FLAG,
         setup_window::EXTRAS_FLAG,
         update::AFTER_FLAG,
+        graphics_reset::FLAG,
     ]
 }
 
