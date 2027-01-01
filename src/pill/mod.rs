@@ -17,8 +17,10 @@ mod opening;
 mod others;
 pub mod panel;
 pub mod peek_screen;
+mod picking;
 mod quick;
 mod reopen;
+mod settings_page;
 mod setup_page;
 pub mod shell;
 mod song;
@@ -53,6 +55,7 @@ use crate::ui::{fonts, grid};
 use crate::win::Win;
 use crate::{admin, autostart, desktop, hotkeys, launch, library, store, taskbar, trimmer, usage};
 use hit::{Hit, Target};
+use picking::Purpose;
 use panel::{DesktopRow, Found, Frame, HomeFocus, INK, MUTED, Zone};
 use state::{Phase, Shell};
 
@@ -591,8 +594,20 @@ pub struct PillApp {
     shown_games: Vec<Game>,
     /// The control in focus on the Settings screen.
     settings_focus: DesktopAction,
+    /// The section of Settings in use, and whether the focus is on the
+    /// sections rather than on the choices of that one.
+    section: settings_page::Section,
+    on_sections: bool,
     /// Settings shows the hidden games and apps instead, from this one on.
     hidden_page: Option<usize>,
+    /// The window for choosing a file, while it is open.
+    picking: Option<picking::Picking>,
+    /// The name of what was just added to that tab, until it is listed there
+    /// and gets the focus.
+    added: Option<(Screen, String)>,
+    /// Test hook: where the answer of that window goes, which a test copy
+    /// does not open.
+    control_choice: Option<Sender<Option<PathBuf>>>,
     /// What the Desktop tab says about the icons, or why it cannot tidy.
     desktop_summary: String,
     /// Which desktop the Desktop tab works on, as last looked at.
@@ -628,6 +643,8 @@ pub struct PillApp {
     /// The test hook held a modifier down last frame; it is let go now.
     control_modifiers: bool,
     snapshots: (Sender<String>, Receiver<String>),
+    /// Test hook: take the graphics device away, as a reset of the card does.
+    lose_graphics: bool,
     /// A timing run asked for through the test hook.
     bench: Option<bench::Bench>,
 }
@@ -810,7 +827,12 @@ impl PillApp {
             library_filter: screens::LibraryFilter::All,
             shown_games: Vec::new(),
             settings_focus: DesktopAction::Look,
+            section: settings_page::Section::default(),
+            on_sections: true,
             hidden_page: None,
+            picking: None,
+            control_choice: None,
+            added: None,
             desktop_summary: String::new(),
             desktop_backend: desktop::Backend::Explorer,
             desktop_confirm: None,
@@ -826,6 +848,7 @@ impl PillApp {
             control_events: Vec::new(),
             control_modifiers: false,
             snapshots: channel(),
+            lose_graphics: false,
             bench: None,
         };
         app.place_tray_icon();
@@ -1018,6 +1041,7 @@ impl PillApp {
         if self.content.games.is_empty() && !self.content.apps.is_empty() {
             self.home.zone = Zone::Apps;
         }
+        self.focus_added();
         self.search_index = search::Index::new(
             self.content.all_games.iter().map(|game| game.name.as_str()),
             self.content.all_apps.iter().map(|app| app.name.as_str()),
@@ -1934,27 +1958,6 @@ impl PillApp {
         self.choose_cover(&game, ctx, now);
     }
 
-    fn choose_cover(&mut self, game: &Game, ctx: &egui::Context, now: f64) {
-        if game.id.starts_with("steam:") {
-            return self.say("Steam games keep Steam's own cover", now);
-        }
-        let (id, name) = (game.id.clone(), game.name.clone());
-        let picked = rfd::FileDialog::new()
-            .set_title(format!("Choose a cover picture for {name}"))
-            .add_filter("Pictures", &["jpg", "jpeg", "png"])
-            .pick_file();
-        let Some(path) = picked else {
-            return;
-        };
-        match crate::artwork::set_own(&self.data_dir, &id, &path) {
-            Ok(()) => {
-                self.say(format!("Cover set for {name}"), now);
-                self.start_loading(ctx);
-            }
-            Err(error) => self.complain(error, now),
-        }
-    }
-
     /// Takes in a finished cover change: says what the cover is now and
     /// reads the library again so it shows.
     fn finish_cover_change(&mut self, ctx: &egui::Context, now: f64) {
@@ -2032,7 +2035,7 @@ impl PillApp {
                 let game = game.clone();
                 self.start_game(&game, now);
             }
-            Some(LibraryItem::Add) => self.add_game(ctx, now),
+            Some(LibraryItem::Add) => self.pick(Purpose::Game, ctx),
             None => {}
         }
     }
@@ -2045,33 +2048,6 @@ impl PillApp {
         };
         library::set_hidden(&self.data_dir, &game.id, true);
         self.say(item_menu::hidden_line(&game.name), now);
-        self.start_loading(ctx);
-    }
-
-    /// Asks for a program with the Windows file picker and adds it as a game.
-    fn add_game(&mut self, ctx: &egui::Context, now: f64) {
-        let picked = rfd::FileDialog::new()
-            .set_title("Choose the game's program")
-            .add_filter("Programs", &["exe"])
-            .pick_file();
-        let Some(exe) = picked else {
-            return;
-        };
-        let name = exe
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Game".to_owned());
-        let added = library::add_manual(
-            &self.data_dir,
-            library::NewGame {
-                name,
-                exe,
-                args: Vec::new(),
-                cover: None,
-                process_name: None,
-            },
-        );
-        self.say(format!("Added {}", added.name), now);
         self.start_loading(ctx);
     }
 
@@ -2100,21 +2076,6 @@ impl PillApp {
             usage::set_pin(&self.data_dir, &app.id, false);
         }
         self.say(item_menu::hidden_line(&app.name), now);
-        self.start_loading(ctx);
-    }
-
-    /// Asks for a program or a shortcut with the Windows file picker and
-    /// adds it to the apps.
-    fn add_app(&mut self, ctx: &egui::Context, now: f64) {
-        let picked = rfd::FileDialog::new()
-            .set_title("Choose the app's program or shortcut")
-            .add_filter("Programs and shortcuts", &["exe", "lnk"])
-            .pick_file();
-        let Some(path) = picked else {
-            return;
-        };
-        let name = crate::apps::add(&self.data_dir, &path);
-        self.say(format!("Added {name}"), now);
         self.start_loading(ctx);
     }
 
@@ -2156,17 +2117,23 @@ impl PillApp {
     fn set_list_focus(&mut self, action: DesktopAction) {
         if self.browse.screen == Screen::Settings {
             self.settings_focus = action;
+            self.on_sections = false;
         } else {
             self.desktop_focus = action;
         }
     }
 
-    /// The rows of the Settings screen, in order: how Tiddy looks and
-    /// moves, how it opens, what it shows, and how it starts.
+    /// The rows of the Settings screen: those of the section in use, or the
+    /// page of hidden items.
     fn settings_rows(&self) -> Vec<(DesktopAction, DesktopRow)> {
-        if let Some(from) = self.hidden_page {
-            return self.hidden_rows(from);
+        match self.hidden_page {
+            Some(from) => self.hidden_rows(from),
+            None => settings_page::rows_of(self.section, self.all_settings()),
         }
+    }
+
+    /// The rows of every section, in the order each section shows its own.
+    fn all_settings(&self) -> Vec<(DesktopAction, DesktopRow)> {
         let choice = |title: &'static str, value: &'static str| DesktopRow {
             title: title.into(),
             on: None,
@@ -2939,7 +2906,7 @@ impl PillApp {
                         if let Some(app) = self.content.all_apps.get(state.focus).cloned() {
                             self.open_app(&app, now);
                         } else {
-                            self.add_app(ctx, now);
+                            self.pick(Purpose::App, ctx);
                         }
                     }
                     Nav::Menu => self.toggle_pin(ctx, now),
@@ -2960,6 +2927,17 @@ impl PillApp {
                 Nav::Back => self.close(true),
                 _ => {}
             },
+            Screen::Settings if self.has_sections() && self.on_sections => match nav {
+                Nav::Up | Nav::Down => self.show_section(self.section.step(nav == Nav::Down)),
+                Nav::Right | Nav::Accept => {
+                    if let Some((action, _)) = self.list_rows().first() {
+                        self.set_list_focus(*action);
+                    }
+                }
+                Nav::Back => self.close(true),
+                _ => {}
+            },
+            Screen::Settings if self.has_sections() && nav == Nav::Left => self.on_sections = true,
             Screen::Desktop | Screen::Settings => {
                 let rows = self.list_rows();
                 let at = self.desktop_focus_index();
@@ -3045,6 +3023,7 @@ impl PillApp {
         self.moving_pin = false;
         self.pin_drag = None;
         self.leave_hidden_page();
+        self.on_sections = true;
         self.browse.go(screen);
     }
 
@@ -3122,8 +3101,13 @@ impl PillApp {
         if !self.shell.accepts_input() {
             // Closed: the pill grows under the pointer, and the panel opens
             // on a click, or once the pointer has rested there a moment.
-            self.hovering = self.peek_forced.unwrap_or(pointer_on);
-            if !pointer_on {
+            self.hovering = self.peek_forced.unwrap_or(pointer_on) && self.picking.is_none();
+            if self.picking.is_some() {
+                // The pill stays small and out of the way of the window for
+                // choosing a file; a click still opens the panel.
+                self.hover_since = None;
+                self.dwell_armed = false;
+            } else if !pointer_on {
                 self.hover_since = None;
                 self.dwell_armed = true;
             }
@@ -3624,6 +3608,11 @@ impl PillApp {
                     self.next_library_filter(now);
                 }
             }
+            Some(Target::Section(index)) => {
+                if clicked && let Some(section) = settings_page::Section::ALL.get(index) {
+                    self.show_section(*section);
+                }
+            }
             Some(Target::Setup) => {
                 if clicked {
                     self.open_setup(ctx, now);
@@ -3663,7 +3652,7 @@ impl PillApp {
             let after = self.peek.click(index, &self.data_dir);
             self.peek_after(after, now);
         } else if self.browse.screen != Screen::Sound
-            && target.is_some_and(|target| !matches!(target, Target::Tab(_) | Target::Filter | Target::Setup | Target::Song(_)))
+            && target.is_some_and(|target| !matches!(target, Target::Tab(_) | Target::Filter | Target::Setup | Target::Section(_) | Target::Song(_)))
         {
             if clicked {
                 self.act(Nav::Accept, ctx, now);
@@ -3906,7 +3895,12 @@ impl PillApp {
             Screen::Settings if self.hidden_page.is_some() => {
                 vec![key("A", "Enter", "Choose"), key("B", "Esc", "Back")]
             }
-            Screen::Settings => vec![key("A", "Enter", "Change"), close],
+            Screen::Settings if self.on_sections => vec![key("A", "Enter", "Open"), close],
+            Screen::Settings => vec![
+                key("A", "Enter", "Change"),
+                key("\u{25c0}", "Left", "Sections"),
+                close,
+            ],
             Screen::Peek => self
                 .peek
                 .hints()
@@ -4256,10 +4250,25 @@ impl PillApp {
                     .into_iter()
                     .map(|(_, row)| row)
                     .collect();
-                let focus = self.desktop_focus_index();
-                let about = about_line(self.settings.look, self.blur_state());
+                let mut focus = self.desktop_focus_index();
+                let about = self.section_line(&about_line(self.settings.look, self.blur_state()));
+                let mut area = frame.area;
+                if self.has_sections() {
+                    let news = self.newer_version_row().map(|_| settings_page::Section::Help);
+                    area = settings_page::draw(
+                        &frame,
+                        self.section,
+                        self.on_sections,
+                        news,
+                        &mut self.springs,
+                        &mut self.hits,
+                    );
+                    if self.on_sections {
+                        focus = usize::MAX;
+                    }
+                }
                 panel::desktop(
-                    &frame,
+                    &Frame { area, ..frame },
                     &rows,
                     focus,
                     if self.hidden_page.is_some() {
@@ -4477,6 +4486,9 @@ impl PillApp {
             Screen::Tasks => self.tasks_focused_name(),
             Screen::Music => None,
             Screen::Peek => Some(format!("{:?}", self.peek.focused())),
+            Screen::Settings if self.has_sections() && self.on_sections => {
+                Some(format!("Section: {}", self.section.title()))
+            }
             Screen::Desktop | Screen::Settings => {
                 self.list_rows()
                     .get(self.desktop_focus_index())
@@ -4712,6 +4724,16 @@ impl PillApp {
                             crate::quiet::report()
                         );
                         let _ = std::fs::write(dir.join("wakes.txt"), report);
+                    }
+                    "lose" => self.lose_graphics = rest == "graphics",
+                    // `choose <path>` answers the window for choosing a
+                    // file, and `choose` closes it with nothing chosen.
+                    "choose" => {
+                        if let Some(answer) = self.control_choice.take() {
+                            let path = Some(PathBuf::from(rest)).filter(|_| !rest.is_empty());
+                            let _ = answer.send(path);
+                            ctx.request_repaint();
+                        }
                     }
                     "peek" => {
                         self.peek_forced = match rest {
@@ -5134,6 +5156,7 @@ impl eframe::App for PillApp {
         }
         self.look_for_artwork(&ctx);
         self.finish_cover_change(&ctx, now);
+        self.finish_picking(&ctx, now);
         if let Some(answer) = self
             .autostart_check
             .as_ref()
@@ -5251,6 +5274,12 @@ impl eframe::App for PillApp {
             self.step_bench(&ctx, began, frame.info().cpu_usage);
         }
         self.run_control(&ctx, progress);
+        if std::mem::take(&mut self.lose_graphics)
+            && let Some(state) = frame.wgpu_render_state()
+        {
+            state.device.destroy();
+            ctx.request_repaint();
+        }
     }
 }
 

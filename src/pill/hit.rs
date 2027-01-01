@@ -19,6 +19,8 @@ pub enum Target {
     Item(usize),
     /// The row of Home's pane that opens the focused game's own page.
     Setup,
+    /// A section of Settings, by position.
+    Section(usize),
     /// The Library's filter, which a click moves on to the next.
     Filter,
     /// A button of the player's in the top bar.

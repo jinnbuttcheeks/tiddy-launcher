@@ -709,7 +709,10 @@ fn prepare_grid(
         // The wheel put it here: leave it, within the ends of the grid.
         state.scroll.clamp(0.0, grid.max_scroll(len, 6.0))
     } else {
+        // Within the ends here too: while the panel opens it is small, and
+        // what was right then can be past the end once it is open.
         grid.scroll_to_show(state.focus, state.scroll, 6.0)
+            .min(grid.max_scroll(len, 6.0))
     };
     let scroll = springs.value(w::key(scroll_key, 0), state.scroll, frame.dt);
     (grid, scroll)
@@ -1049,7 +1052,7 @@ pub fn desktop(
     }
     let two = rows.len() > fit;
     let size = Vec2::new(
-        if two { (frame.area.width() - 12.0) / 2.0 } else { 480.0 },
+        if two { (frame.area.width() - 12.0) / 2.0 } else { frame.area.width().min(480.0) },
         step - 6.0,
     );
     for (index, row) in rows.iter().enumerate() {

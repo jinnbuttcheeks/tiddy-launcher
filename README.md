@@ -9,7 +9,7 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 
 ![Rust](https://img.shields.io/badge/Rust-100%25-b7410e?style=flat-square)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078d4?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-740%20passing-2ea043?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-749%20passing-2ea043?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-8b949e?style=flat-square)
 ![Controller](https://img.shields.io/badge/controller-supported-6e40c9?style=flat-square)
 
@@ -65,7 +65,8 @@ Move away and it is gone. Written entirely in Rust for Windows 11.
 - **Optimize**: switch off background services and sign-in tasks you do not use, each one undoable
 - **Desktop**: arrange icons into groups, keep them tidy, hide the taskbar
 - **Power**: a menu beside the Power button for sleep, restart, shut down, sign out and closing Tiddy
-- **Settings**: the look, the animation, how it opens, what it shows and how it starts, all in one list
+- **Settings**: the look, the animation, how it opens, what it shows and how it starts, in seven
+  sections
 
 </td>
 </tr>
@@ -121,7 +122,7 @@ Needs a current stable Rust toolchain on Windows 10 or 11.
 
 When you open the panel, at most once a day and never over a game, Tiddy asks
 GitHub which version is the latest. If yours is older, **Update to …** appears
-in the top bar and at the top of Settings. Nothing is installed until you
+in the top bar and at the top of **Updates and help** in Settings. Nothing is installed until you
 press it. Then Tiddy downloads the new version, compares it with the release's
 checksums, puts it in place and restarts. A download that does not match is
 thrown away.
@@ -552,7 +553,10 @@ Some items cannot be started this way, and Tiddy says why when you ask:
 
 ## Make it yours
 
-Everything here is on the **Settings** tab, and every choice is kept.
+Everything here is on the **Settings** tab, in the sections on its left: Look and
+pill, Home and Library, During games, Tasks, Peek and Music, Startup, and
+Updates and help. Every choice is kept. Left and right move between the sections
+and the choices.
 
 - **Look.** Luxury Dark, a deep neutral charcoal; AMOLED Black, true black
   with nothing lit that need not be; and Liquid Glass, a capsule of dark
@@ -722,7 +726,7 @@ src/
 cargo test
 ```
 
-740 automated tests.
+749 automated tests.
 
 ## License
 
